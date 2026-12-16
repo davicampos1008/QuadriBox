@@ -16,6 +16,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: quadribox-apk-build
+  cancel-in-progress: false
+
 jobs:
   build-apk:
     name: Compilar QuadriBox APK
@@ -54,6 +58,7 @@ jobs:
       - name: Preparar keystore fixa de assinatura do APK
         id: keystore
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
@@ -63,9 +68,45 @@ jobs:
             tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
             echo "Usando keystore fixa do repositório (debug.keystore.base64)"
           else
-            echo "::error::Keystore fixa (debug.keystore.base64) não encontrada! Sem a mesma chave fixa de assinatura, o Android exibe conflito de pacote ao tentar atualizar. Mantenha debug.keystore.base64 no repositório ou defina o Secret ANDROID_KEYSTORE_BASE64."
-            exit 1
+            KEY_TAG="quadribox-signing-key"
+            ASSET_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq ".[] | select(.tag_name == \"${KEY_TAG}\") | .assets[] | select(.name == \"debug.keystore\") | .id" | head -n1 || true)
+
+            if [ -n "${ASSET_ID:-}" ]; then
+              echo "Reutilizando keystore fixa salva no GitHub (asset #${ASSET_ID})..."
+              curl -fsSL \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/octet-stream" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}" \
+                -o debug.keystore
+            else
+              echo "Gerando keystore fixa permanente (apenas na primeira vez)..."
+              keytool -genkey -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=QuadriBox,O=QuadriBox,C=BR"
+
+              OLD_RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                --jq ".[] | select(.tag_name == \"${KEY_TAG}\") | .id" | head -n1 || true)
+              if [ -n "${OLD_RELEASE_ID:-}" ]; then
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${OLD_RELEASE_ID}" || true
+              fi
+
+              gh release create "${KEY_TAG}" debug.keystore \
+                --draft \
+                --title "QuadriBox Assinatura Fixa (Automático - Não Apagar)" \
+                --notes "Chave fixa gerada automaticamente uma única vez para garantir que todos os futuros APKs do QuadriBox atualizem por cima da versão instalada sem erro de conflito."
+              echo "Keystore fixa salva permanentemente para todos os próximos builds!"
+            fi
           fi
+
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey > /dev/null
           SHA256=$(keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 -E 'SHA-?256' | awk '{print $NF}')
           echo "sha256=${SHA256:-confirmada}" >> "$GITHUB_OUTPUT"
           echo "Impressão digital SHA-256 fixa: ${SHA256:-confirmada}"

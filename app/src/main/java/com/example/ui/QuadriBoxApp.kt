@@ -1,0 +1,402 @@
+package com.example.ui
+
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.example.data.notifications.DownloadNotificationHelper
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddToDrive
+import androidx.compose.material.icons.filled.CollectionsBookmark
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Route
+import androidx.compose.material.icons.outlined.AddToDrive
+import androidx.compose.material.icons.outlined.CollectionsBookmark
+import androidx.compose.material.icons.outlined.Explore
+import androidx.compose.material.icons.outlined.Route
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.example.R
+import com.example.ui.screens.ComicReaderScreen
+import com.example.ui.screens.DiscoverScreen
+import com.example.ui.screens.DriveHubScreen
+import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.TrailsScreen
+import com.example.ui.viewmodel.DiscoverViewModel
+import com.example.ui.viewmodel.DriveViewModel
+import com.example.ui.viewmodel.LibraryViewModel
+import com.example.ui.viewmodel.OnlineStreamRequest
+import com.example.ui.viewmodel.ReaderViewModel
+import com.example.ui.viewmodel.TrailsViewModel
+
+object QuadriBoxRoutes {
+    const val ROUTE_LIBRARY = "library"
+    const val ROUTE_TRAILS = "trails"
+    const val ROUTE_DRIVE = "drive"
+    const val ROUTE_DISCOVER = "discover"
+    const val ROUTE_READER = "reader/{comicId}"
+    const val ROUTE_ONLINE_READER = "online_reader"
+
+    fun readerRoute(comicId: Long): String = "reader/$comicId"
+}
+
+private data class TopDestination(
+    val route: String,
+    val labelRes: Int,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+)
+
+private val topDestinations = listOf(
+    TopDestination(
+        route = QuadriBoxRoutes.ROUTE_LIBRARY,
+        labelRes = R.string.nav_library,
+        selectedIcon = Icons.Filled.CollectionsBookmark,
+        unselectedIcon = Icons.Outlined.CollectionsBookmark,
+        testTag = "nav_tab_library"
+    ),
+    TopDestination(
+        route = QuadriBoxRoutes.ROUTE_TRAILS,
+        labelRes = R.string.nav_trails,
+        selectedIcon = Icons.Filled.Route,
+        unselectedIcon = Icons.Outlined.Route,
+        testTag = "nav_tab_trails"
+    ),
+    TopDestination(
+        route = QuadriBoxRoutes.ROUTE_DRIVE,
+        labelRes = R.string.nav_drive,
+        selectedIcon = Icons.Filled.AddToDrive,
+        unselectedIcon = Icons.Outlined.AddToDrive,
+        testTag = "nav_tab_drive"
+    ),
+    TopDestination(
+        route = QuadriBoxRoutes.ROUTE_DISCOVER,
+        labelRes = R.string.nav_discover,
+        selectedIcon = Icons.Filled.Explore,
+        unselectedIcon = Icons.Outlined.Explore,
+        testTag = "nav_tab_discover"
+    )
+)
+
+@Composable
+fun QuadriBoxApp(
+    libraryViewModel: LibraryViewModel,
+    trailsViewModel: TrailsViewModel,
+    driveViewModel: DriveViewModel,
+    discoverViewModel: DiscoverViewModel,
+    readerViewModel: ReaderViewModel,
+    darkTheme: Boolean,
+    androidExportFolderLabel: String?,
+    onToggleTheme: () -> Unit,
+    incomingFileUri: Uri?,
+    onConsumedIncomingUri: () -> Unit
+) {
+    val navController = rememberNavController()
+    val context = LocalContext.current
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = backStackEntry?.destination?.route
+    val isReaderScreen = currentRoute?.startsWith("reader/") == true ||
+        currentRoute == QuadriBoxRoutes.ROUTE_ONLINE_READER
+
+    var pendingDiscoverQuery by remember { mutableStateOf<String?>(null) }
+
+    // Android 13+ (API 33+) runtime notification permission launcher for background download alerts
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            DownloadNotificationHelper.ensureChannel(context)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !DownloadNotificationHelper.hasNotificationPermission(context)
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // SAF Multi-document picker (opens Android native file & Google Drive picker — zero permissions needed)
+    val comicFilesPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            if (currentRoute == QuadriBoxRoutes.ROUTE_DRIVE) {
+                driveViewModel.importFromSystemPicker(uris)
+            } else {
+                libraryViewModel.importUris(uris, sourceLabel = "Google Drive / Local")
+            }
+        }
+    }
+
+    // SAF Folder Tree picker for batch offline import
+    val folderTreePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            driveViewModel.importFromFolderTree(treeUri)
+        }
+    }
+
+    // SAF Folder Tree picker for persistent Android destination folder (auto-creates series subfolders!)
+    val androidDestFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            driveViewModel.onAndroidExportFolderPicked(treeUri)
+        }
+    }
+
+    val launchComicPicker = {
+        comicFilesPicker.launch(
+            arrayOf(
+                "application/vnd.comicbook+zip",
+                "application/vnd.comicbook-rar",
+                "application/x-cbz",
+                "application/x-cbr",
+                "application/zip",
+                "application/x-rar-compressed",
+                "application/octet-stream",
+                "*/*"
+            )
+        )
+    }
+
+    val openOnlineStream: (OnlineStreamRequest, Boolean) -> Unit = { request, autoBgDownload ->
+        readerViewModel.openOnlineStream(request, autoStartBackgroundDownload = autoBgDownload)
+        navController.navigate(QuadriBoxRoutes.ROUTE_ONLINE_READER)
+    }
+
+    // Handle external ACTION_VIEW intents for .cbr / .cbz files
+    LaunchedEffect(incomingFileUri) {
+        if (incomingFileUri != null) {
+            libraryViewModel.importSingleExternalUri(incomingFileUri) { comicId ->
+                navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
+            }
+            onConsumedIncomingUri()
+        }
+    }
+
+    val navigateTopLevel: (String) -> Unit = { route ->
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useNavigationRail = maxWidth >= 640.dp
+
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            bottomBar = {
+                if (!isReaderScreen && !useNavigationRail) {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        windowInsets = WindowInsets.navigationBars
+                    ) {
+                        topDestinations.forEach { dest ->
+                            val selected = currentRoute == dest.route
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { navigateTopLevel(dest.route) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                        contentDescription = stringResource(dest.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(dest.labelRes)) },
+                                modifier = Modifier.testTag(dest.testTag)
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = if (!isReaderScreen && !useNavigationRail) innerPadding.calculateBottomPadding() else 0.dp)
+            ) {
+                if (!isReaderScreen && useNavigationRail) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.statusBarsPadding()
+                    ) {
+                        topDestinations.forEach { dest ->
+                            val selected = currentRoute == dest.route
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { navigateTopLevel(dest.route) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                        contentDescription = stringResource(dest.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(dest.labelRes)) },
+                                modifier = Modifier.testTag(dest.testTag)
+                            )
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f)) {
+                    NavHost(
+                        navController = navController,
+                        startDestination = QuadriBoxRoutes.ROUTE_LIBRARY
+                    ) {
+                        composable(QuadriBoxRoutes.ROUTE_LIBRARY) {
+                            LibraryScreen(
+                                viewModel = libraryViewModel,
+                                darkTheme = darkTheme,
+                                androidExportFolderLabel = androidExportFolderLabel,
+                                onToggleTheme = onToggleTheme,
+                                onRequestAndroidFolderAccess = { androidDestFolderPicker.launch(null) },
+                                onOpenReader = { comicId ->
+                                    navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
+                                },
+                                onPickComicFiles = launchComicPicker,
+                                onGoToDriveTab = { navigateTopLevel(QuadriBoxRoutes.ROUTE_DRIVE) },
+                                onGoToDiscoverTab = { query ->
+                                    pendingDiscoverQuery = query
+                                    navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
+                                }
+                            )
+                        }
+
+                        composable(QuadriBoxRoutes.ROUTE_TRAILS) {
+                            TrailsScreen(
+                                viewModel = trailsViewModel,
+                                onOpenOfflineComic = { comicId ->
+                                    navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
+                                },
+                                onOpenOnlineStream = openOnlineStream,
+                                onSearchInDiscover = { query ->
+                                    pendingDiscoverQuery = query
+                                    navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
+                                }
+                            )
+                        }
+
+                        composable(QuadriBoxRoutes.ROUTE_DRIVE) {
+                            DriveHubScreen(
+                                viewModel = driveViewModel,
+                                onPickFromDriveDocuments = launchComicPicker,
+                                onPickFolderTree = { folderTreePicker.launch(null) },
+                                onPickAndroidDestinationFolder = { androidDestFolderPicker.launch(null) },
+                                onOpenReader = { comicId ->
+                                    navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
+                                },
+                                onOpenOnlineStream = openOnlineStream
+                            )
+                        }
+
+                        composable(QuadriBoxRoutes.ROUTE_DISCOVER) {
+                            DiscoverScreen(
+                                viewModel = discoverViewModel,
+                                initialSearchQuery = pendingDiscoverQuery,
+                                onConsumeInitialQuery = { pendingDiscoverQuery = null },
+                                onOpenReader = { comicId ->
+                                    navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
+                                },
+                                onOpenOnlineStream = openOnlineStream
+                            )
+                        }
+
+                        composable(
+                            route = QuadriBoxRoutes.ROUTE_READER,
+                            arguments = listOf(navArgument("comicId") { type = NavType.LongType })
+                        ) { entry ->
+                            val comicId = entry.arguments?.getLong("comicId") ?: -1L
+                            ComicReaderScreen(
+                                comicId = comicId,
+                                isOnlineStreamMode = false,
+                                viewModel = readerViewModel,
+                                onNavigateBack = { navController.popBackStack() },
+                                onOpenAnotherComic = { nextComicId ->
+                                    navController.navigate(QuadriBoxRoutes.readerRoute(nextComicId)) {
+                                        popUpTo(QuadriBoxRoutes.ROUTE_READER) { inclusive = true }
+                                    }
+                                },
+                                onSearchNextInDiscover = { query ->
+                                    pendingDiscoverQuery = query
+                                    navController.popBackStack()
+                                    navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
+                                },
+                                onOpenOnlineStreamStep = { request, autoBg ->
+                                    readerViewModel.openOnlineStream(request, autoStartBackgroundDownload = autoBg)
+                                    navController.navigate(QuadriBoxRoutes.ROUTE_ONLINE_READER) {
+                                        popUpTo(QuadriBoxRoutes.ROUTE_READER) { inclusive = true }
+                                    }
+                                }
+                            )
+                        }
+
+                        composable(QuadriBoxRoutes.ROUTE_ONLINE_READER) {
+                            ComicReaderScreen(
+                                comicId = -1L,
+                                isOnlineStreamMode = true,
+                                viewModel = readerViewModel,
+                                onNavigateBack = { navController.popBackStack() },
+                                onSearchNextInDiscover = { query ->
+                                    pendingDiscoverQuery = query
+                                    navController.popBackStack()
+                                    navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

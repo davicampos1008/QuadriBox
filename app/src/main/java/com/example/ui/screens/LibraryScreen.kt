@@ -1,0 +1,798 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import com.example.R
+import com.example.data.archive.ComicMetadataParser
+import com.example.data.local.BuiltInRepositories
+import com.example.data.local.ComicEntity
+import com.example.data.local.ComicRepositorySource
+import com.example.ui.components.ActiveTransfersBanner
+import com.example.ui.components.AndroidPermissionsSheet
+import com.example.ui.components.ComicCoverCard
+import com.example.ui.components.ComicEditBottomSheet
+import com.example.ui.components.CoverSearchBottomSheet
+import com.example.ui.components.NextVolumesBottomSheet
+import com.example.ui.components.StorageCleanupBottomSheet
+import com.example.ui.components.openSafeHttpsInBrowser
+import com.example.ui.viewmodel.LibraryFilter
+import com.example.ui.viewmodel.LibrarySort
+import com.example.ui.viewmodel.LibraryViewModel
+import java.io.File
+
+@Composable
+fun LibraryScreen(
+    viewModel: LibraryViewModel,
+    darkTheme: Boolean,
+    androidExportFolderLabel: String? = null,
+    onToggleTheme: () -> Unit,
+    onRequestAndroidFolderAccess: () -> Unit = {},
+    onOpenReader: (Long) -> Unit,
+    onPickComicFiles: () -> Unit,
+    onGoToDriveTab: () -> Unit,
+    onGoToDiscoverTab: (String?) -> Unit
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    var showStorageSheet by remember { mutableStateOf(false) }
+    var showPermissionsSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.snackbarMessage) {
+        uiState.snackbarMessage?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearSnackbar()
+        }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        floatingActionButton = {
+            if (uiState.allComics.isNotEmpty()) {
+                ExtendedFloatingActionButton(
+                    onClick = onPickComicFiles,
+                    icon = { Icon(Icons.Default.Add, contentDescription = null) },
+                    text = { Text("Importar CBR/CBZ") },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.testTag("library_fab_import")
+                )
+            }
+        }
+    ) { innerPadding ->
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 156.dp),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 8.dp,
+                bottom = innerPadding.calculateBottomPadding() + 92.dp
+            ),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+        ) {
+            // Editorial Header
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.headlineLarge,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Text(
+                            text = if (uiState.allComics.isEmpty()) {
+                                stringResource(R.string.library_subtitle)
+                            } else {
+                                "${uiState.allComics.size} HQ(s) offline • ${ComicMetadataParser.formatFileSize(uiState.totalStorageBytes)}"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { showPermissionsSheet = true },
+                            modifier = Modifier.testTag("library_permissions_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VerifiedUser,
+                                contentDescription = "Permissões e acesso do Android",
+                                tint = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { showStorageSheet = true },
+                            modifier = Modifier.testTag("library_storage_cleanup_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CleaningServices,
+                                contentDescription = "Liberar memória apagando HQs lidas"
+                            )
+                        }
+
+                        Box {
+                            IconButton(
+                                onClick = { sortMenuExpanded = true },
+                                modifier = Modifier.testTag("library_sort_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Sort,
+                                    contentDescription = "Ordenar coleção"
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = sortMenuExpanded,
+                                onDismissRequest = { sortMenuExpanded = false }
+                            ) {
+                                LibrarySort.entries.forEach { sortOption ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = sortOption.labelPt,
+                                                fontWeight = if (uiState.sort == sortOption) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (uiState.sort == sortOption) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                }
+                                            )
+                                        },
+                                        onClick = {
+                                            sortMenuExpanded = false
+                                            viewModel.onSortChange(sortOption)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        IconButton(
+                            onClick = onToggleTheme,
+                            modifier = Modifier.testTag("library_theme_toggle")
+                        ) {
+                            Icon(
+                                imageVector = if (darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                contentDescription = if (darkTheme) "Mudar para tema claro" else "Mudar para tema escuro"
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Active transfers progress
+            if (uiState.activeTransfers.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ActiveTransfersBanner(transfers = uiState.activeTransfers)
+                }
+            }
+
+            // Always-accessible smart search bar (searches local shelf + auto-fallback to Google repositories!)
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                OutlinedTextField(
+                    value = uiState.searchQuery,
+                    onValueChange = viewModel::onSearchChange,
+                    placeholder = { Text(stringResource(R.string.library_search_hint)) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (uiState.searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { viewModel.onSearchChange("") }) {
+                                Icon(Icons.Default.Close, contentDescription = "Limpar busca")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = MaterialTheme.shapes.large,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("library_search_input")
+                )
+            }
+
+            // Empty Library Showcase (when library has no comics and user isn't searching)
+            if (uiState.allComics.isEmpty() && uiState.searchQuery.isBlank()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    EmptyLibraryShowcase(
+                        onPickComicFiles = onPickComicFiles,
+                        onGoToDriveTab = onGoToDriveTab,
+                        onGoToDiscoverTab = { onGoToDiscoverTab(null) }
+                    )
+                }
+            } else if (uiState.allComics.isNotEmpty()) {
+                // Featured "Continue Reading" Hero Card (hide while actively searching)
+                if (uiState.searchQuery.isBlank()) {
+                    uiState.continueReadingComic?.let { heroComic ->
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            ContinueReadingHeroCard(
+                                comic = heroComic,
+                                onContinue = { onOpenReader(heroComic.id) },
+                                onFindNextVolumes = { viewModel.openNextVolumesSearch(heroComic) }
+                            )
+                        }
+                    }
+                }
+
+                // Filter chips
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        LibraryFilter.entries.forEach { filter ->
+                            FilterChip(
+                                selected = uiState.filter == filter,
+                                onClick = { viewModel.onFilterChange(filter) },
+                                label = { Text(filter.labelPt) },
+                                modifier = Modifier.testTag("library_filter_${filter.name.lowercase()}")
+                            )
+                        }
+                        FilterChip(
+                            selected = uiState.groupBySeries,
+                            onClick = viewModel::toggleGroupBySeries,
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.Layers,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text("Por Série") },
+                            modifier = Modifier.testTag("library_group_series_chip")
+                        )
+                    }
+                }
+
+                // Comics Grid (Grouped by Series or Flat)
+                if (uiState.filteredComics.isNotEmpty()) {
+                    if (uiState.groupBySeries) {
+                        val grouped = uiState.filteredComics.groupBy { it.seriesName.ifBlank { "Avulsos" } }
+                        grouped.forEach { (seriesName, itemsInSeries) ->
+                            item(span = { GridItemSpan(maxLineSpan) }, key = "series_header_$seriesName") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = seriesName,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "${itemsInSeries.size} vol.",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                }
+                            }
+                            items(itemsInSeries, key = { it.id }) { comic ->
+                                ComicCoverCard(
+                                    comic = comic,
+                                    onOpenReader = { onOpenReader(comic.id) },
+                                    onToggleFavorite = { viewModel.toggleFavorite(comic) },
+                                    onSearchCover = { viewModel.openCoverSearch(comic) },
+                                    onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
+                                    onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
+                                    onEditDetails = { viewModel.openEditComic(comic) },
+                                    onDelete = { viewModel.deleteComic(comic) }
+                                )
+                            }
+                        }
+                    } else {
+                        items(uiState.filteredComics, key = { it.id }) { comic ->
+                            ComicCoverCard(
+                                comic = comic,
+                                onOpenReader = { onOpenReader(comic.id) },
+                                onToggleFavorite = { viewModel.toggleFavorite(comic) },
+                                onSearchCover = { viewModel.openCoverSearch(comic) },
+                                onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
+                                onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
+                                onEditDetails = { viewModel.openEditComic(comic) },
+                                onDelete = { viewModel.deleteComic(comic) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Automatic Google site-scoped search fallback when searching for a volume not in library
+            if (uiState.searchQuery.isNotBlank()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LibraryGoogleFallbackCard(
+                        query = uiState.searchQuery.trim(),
+                        hasLocalMatches = uiState.filteredComics.isNotEmpty(),
+                        repositories = uiState.repositories,
+                        onOpenCombinedGoogleSearch = {
+                            val url = BuiltInRepositories.buildCombinedGoogleSearchUrl(
+                                uiState.searchQuery.trim(),
+                                uiState.repositories
+                            )
+                            openSafeHttpsInBrowser(context, url)
+                        },
+                        onOpenSiteGoogleSearch = { repo ->
+                            openSafeHttpsInBrowser(context, repo.buildGoogleSiteSearchUrl(uiState.searchQuery.trim()))
+                        },
+                        onSearchInDiscover = { onGoToDiscoverTab(uiState.searchQuery.trim()) }
+                    )
+                }
+            }
+        }
+    }
+
+    // Bottom Sheets for Cover Search, Next Volumes, and Metadata Editing
+    if (uiState.coverSearch.comic != null) {
+        CoverSearchBottomSheet(
+            state = uiState.coverSearch,
+            onQueryChange = viewModel::updateCoverSearchQuery,
+            onSubmitSearch = viewModel::submitCoverSearch,
+            onSelectCover = viewModel::applyCoverCandidate,
+            onDismiss = viewModel::dismissCoverSearch
+        )
+    }
+
+    if (uiState.nextVolumeSearch.comic != null) {
+        NextVolumesBottomSheet(
+            state = uiState.nextVolumeSearch,
+            onDownloadVolume = viewModel::downloadNextVolume,
+            onExploreSeries = { series ->
+                viewModel.dismissNextVolumesSearch()
+                onGoToDiscoverTab(series)
+            },
+            onSearchGoogleRepos = { query ->
+                val url = BuiltInRepositories.buildCombinedGoogleSearchUrl(query, uiState.repositories)
+                openSafeHttpsInBrowser(context, url)
+            },
+            onDismiss = viewModel::dismissNextVolumesSearch
+        )
+    }
+
+    uiState.editingComic?.let { comicToEdit ->
+        ComicEditBottomSheet(
+            comic = comicToEdit,
+            onSave = { title, series, vol, author, mode ->
+                viewModel.saveComicMetadata(comicToEdit, title, series, vol, author, mode)
+            },
+            onDelete = { viewModel.deleteComic(comicToEdit) },
+            onDismiss = viewModel::dismissEditComic
+        )
+    }
+
+    if (showStorageSheet) {
+        StorageCleanupBottomSheet(
+            allComics = uiState.allComics,
+            cbrCacheBytes = uiState.cbrCacheBytes,
+            onDeleteComics = viewModel::deleteComicsBatch,
+            onClearCbrCache = viewModel::clearCbrCache,
+            onDismiss = { showStorageSheet = false }
+        )
+    }
+
+    if (showPermissionsSheet) {
+        AndroidPermissionsSheet(
+            persistedFolderLabel = androidExportFolderLabel,
+            onRequestAndroidFolderAccess = onRequestAndroidFolderAccess,
+            onDismiss = { showPermissionsSheet = false }
+        )
+    }
+}
+
+@Composable
+private fun LibraryGoogleFallbackCard(
+    query: String,
+    hasLocalMatches: Boolean,
+    repositories: List<ComicRepositorySource>,
+    onOpenCombinedGoogleSearch: () -> Unit,
+    onOpenSiteGoogleSearch: (ComicRepositorySource) -> Unit,
+    onSearchInDiscover: () -> Unit
+) {
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f),
+                MaterialTheme.shapes.large
+            )
+            .testTag("library_google_fallback_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Public,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary
+                )
+                Text(
+                    text = if (hasLocalMatches) {
+                        "Procurar mais volumes de \"$query\" online"
+                    } else {
+                        "\"$query\" não está na sua estante offline"
+                    },
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+            Text(
+                text = "Pesquise diretamente no Google dentro dos repertórios PT-BR configurados ou busque arquivos .CBZ/.CBR abertos para baixar e salvar automaticamente em pasta.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Button(
+                onClick = onOpenCombinedGoogleSearch,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("library_google_all_repos_button")
+            ) {
+                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Pesquisar no Google nestes Repertórios")
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                repositories.forEach { repo ->
+                    AssistChip(
+                        onClick = { onOpenSiteGoogleSearch(repo) },
+                        label = { Text(repo.name) }
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = onSearchInDiscover,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("library_fallback_discover_button")
+            ) {
+                Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Buscar Download .CBZ/.CBR no Explorar")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContinueReadingHeroCard(
+    comic: ComicEntity,
+    onContinue: () -> Unit,
+    onFindNextVolumes: () -> Unit
+) {
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 4.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant,
+                MaterialTheme.shapes.large
+            )
+            .clip(MaterialTheme.shapes.large)
+            .clickable(onClick = onContinue)
+            .testTag("library_continue_hero")
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(
+                            MaterialTheme.colorScheme.surfaceContainer,
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                        )
+                    )
+                )
+                .padding(14.dp)
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(86.dp)
+                        .aspectRatio(0.68f)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                ) {
+                    if (!comic.coverPath.isNullOrBlank() && File(comic.coverPath).exists()) {
+                        AsyncImage(
+                            model = File(comic.coverPath),
+                            contentDescription = comic.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_continue_reading).uppercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = comic.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val pct = (comic.progressFraction * 100).toInt()
+                    Text(
+                        text = "Página ${comic.currentPage + 1} de ${comic.totalPages.coerceAtLeast(1)} • $pct%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LinearProgressIndicator(
+                        progress = { comic.progressFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+
+                    Row(
+                        modifier = Modifier.padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onContinue,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("hero_continue_button")
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Ler Agora")
+                        }
+                        OutlinedButton(
+                            onClick = onFindNextVolumes,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("hero_next_volumes_button")
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Próx. Vol.")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyLibraryShowcase(
+    onPickComicFiles: () -> Unit,
+    onGoToDriveTab: () -> Unit,
+    onGoToDiscoverTab: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Surface(
+            shape = MaterialTheme.shapes.extraLarge,
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.extraLarge)
+        ) {
+            Column {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.img_empty_shelf_1797429898567),
+                        contentDescription = stringResource(R.string.cd_empty_shelf_art),
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, Color(0xCC12141C))
+                                )
+                            )
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(14.dp)
+                    ) {
+                        Text(
+                            text = "CBR & CBZ OFFLINE",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.library_empty_title),
+                        style = MaterialTheme.typography.headlineMedium
+                    )
+                    Text(
+                        text = stringResource(R.string.library_empty_subtitle),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Button(
+                        onClick = onPickComicFiles,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("empty_import_button")
+                    ) {
+                        Icon(Icons.Default.FolderZip, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.action_import_files))
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onGoToDriveTab,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("empty_drive_button")
+                        ) {
+                            Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Google Drive")
+                        }
+                        OutlinedButton(
+                            onClick = onGoToDiscoverTab,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("empty_discover_button")
+                        ) {
+                            Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Explorar")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

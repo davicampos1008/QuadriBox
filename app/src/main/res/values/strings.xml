@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">QuadriBox</string>
+    <string name="nav_library">Estante</string>
+    <string name="nav_trails">Trilhas</string>
+    <string name="nav_drive">Drive</string>
+    <string name="nav_discover">Explorar</string>
+    <string name="library_title">Minha Coleção</string>
+    <string name="library_subtitle">Leitura offline • CBR e CBZ</string>
+    <string name="library_search_hint">Buscar por título, série ou autor…</string>
+    <string name="library_empty_title">Sua estante offline está pronta</string>
+    <string name="library_empty_subtitle">Importe arquivos CBR ou CBZ do Google Drive, do aparelho ou baixe clássicos abertos na aba Explorar.</string>
+    <string name="action_import_files">Importar CBR / CBZ</string>
+    <string name="action_explore_comics">Explorar na Internet</string>
+    <string name="action_open_drive">Puxar do Google Drive</string>
+    <string name="action_continue_reading">Continuar leitura</string>
+    <string name="drive_title">Google Drive</string>
+    <string name="drive_subtitle">Traga seus quadrinhos da nuvem para ler offline</string>
+    <string name="discover_title">Explorar e Capas</string>
+    <string name="discover_subtitle">Pesquise capas, próximos volumes e HQs abertas</string>
+    <string name="reader_back">Voltar para biblioteca</string>
+    <string name="reader_settings">Ajustes do leitor</string>
+    <string name="reader_pages_grid">Grade de páginas</string>
+    <string name="reader_bookmark">Marcar página</string>
+    <string name="cd_comic_cover">Capa do quadrinho</string>
+    <string name="cd_empty_shelf_art">Ilustração de estante de quadrinhos</string>
+    <string name="cd_drive_banner">Ilustração de sincronização com Google Drive</string>
+</resources>

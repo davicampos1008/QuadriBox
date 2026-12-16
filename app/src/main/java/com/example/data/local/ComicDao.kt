@@ -1,0 +1,65 @@
+package com.example.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface ComicDao {
+    @Query("SELECT * FROM comics ORDER BY COALESCE(lastReadAt, addedAt) DESC")
+    fun observeAllComics(): Flow<List<ComicEntity>>
+
+    @Query("SELECT * FROM comics WHERE id = :comicId")
+    fun observeComicById(comicId: Long): Flow<ComicEntity?>
+
+    @Query("SELECT * FROM comics WHERE id = :comicId")
+    suspend fun getComicById(comicId: Long): ComicEntity?
+
+    @Query("SELECT * FROM comics WHERE filePath = :filePath LIMIT 1")
+    suspend fun getComicByFilePath(filePath: String): ComicEntity?
+
+    @Query("SELECT * FROM comics WHERE driveFileId = :driveFileId LIMIT 1")
+    suspend fun getComicByDriveFileId(driveFileId: String): ComicEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertComic(comic: ComicEntity): Long
+
+    @Update
+    suspend fun updateComic(comic: ComicEntity)
+
+    @Query(
+        """
+        UPDATE comics 
+        SET currentPage = :currentPage, 
+            totalPages = CASE WHEN :totalPages > 0 THEN :totalPages ELSE totalPages END,
+            isCompleted = :isCompleted, 
+            lastReadAt = :lastReadAt 
+        WHERE id = :comicId
+        """
+    )
+    suspend fun updateReadingProgress(
+        comicId: Long,
+        currentPage: Int,
+        totalPages: Int,
+        isCompleted: Boolean,
+        lastReadAt: Long
+    )
+
+    @Query("UPDATE comics SET coverPath = :coverPath WHERE id = :comicId")
+    suspend fun updateCoverPath(comicId: Long, coverPath: String)
+
+    @Query("UPDATE comics SET isFavorite = :isFavorite WHERE id = :comicId")
+    suspend fun updateFavorite(comicId: Long, isFavorite: Boolean)
+
+    @Query("UPDATE comics SET readingMode = :readingMode WHERE id = :comicId")
+    suspend fun updateReadingMode(comicId: Long, readingMode: String)
+
+    @Query("UPDATE comics SET bookmarkedPagesCsv = :bookmarksCsv WHERE id = :comicId")
+    suspend fun updateBookmarks(comicId: Long, bookmarksCsv: String)
+
+    @Query("DELETE FROM comics WHERE id = :comicId")
+    suspend fun deleteComicById(comicId: Long)
+}

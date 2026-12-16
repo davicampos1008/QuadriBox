@@ -1,0 +1,258 @@
+package com.example.data.remote
+
+import com.squareup.moshi.Json
+import retrofit2.http.GET
+import retrofit2.http.Header
+import retrofit2.http.Path
+import retrofit2.http.Query
+
+// --- Internet Archive API (Public Domain / Open Access CBZ & CBR) ---
+
+interface InternetArchiveApi {
+    @GET("advancedsearch.php")
+    suspend fun searchComics(
+        @Query("q") query: String,
+        @Query("fl[]") fields: List<String> = listOf("identifier", "title", "creator", "year", "description", "downloads"),
+        @Query("sort[]") sort: String = "downloads desc",
+        @Query("rows") rows: Int = 18,
+        @Query("page") page: Int = 1,
+        @Query("output") output: String = "json"
+    ): ArchiveSearchResponse
+
+    @GET("metadata/{identifier}")
+    suspend fun getItemMetadata(
+        @Path("identifier") identifier: String
+    ): ArchiveMetadataResponse
+}
+
+data class ArchiveSearchResponse(
+    val response: ArchiveSearchBody? = null
+)
+
+data class ArchiveSearchBody(
+    val docs: List<ArchiveDoc> = emptyList()
+)
+
+data class ArchiveDoc(
+    val identifier: String? = null,
+    val title: String? = null,
+    val creator: Any? = null,
+    val year: String? = null,
+    val description: Any? = null,
+    val downloads: Long? = null
+) {
+    val creatorText: String
+        get() = when (creator) {
+            is String -> creator
+            is List<*> -> creator.filterIsInstance<String>().joinToString(", ")
+            else -> ""
+        }
+
+    val descriptionText: String
+        get() = when (description) {
+            is String -> description
+            is List<*> -> description.filterIsInstance<String>().firstOrNull().orEmpty()
+            else -> ""
+        }
+}
+
+data class ArchiveMetadataResponse(
+    val files: List<ArchiveFileEntry> = emptyList()
+)
+
+data class ArchiveFileEntry(
+    val name: String? = null,
+    val format: String? = null,
+    val size: String? = null
+)
+
+// --- Open Library API (Western Comics / Graphic Novels Covers & Volumes) ---
+
+interface OpenLibraryApi {
+    @GET("search.json")
+    suspend fun searchWorks(
+        @Query("q") query: String,
+        @Query("limit") limit: Int = 15,
+        @Query("fields") fields: String = "key,title,author_name,first_publish_year,cover_i,publisher,edition_count"
+    ): OpenLibrarySearchResponse
+}
+
+data class OpenLibrarySearchResponse(
+    val docs: List<OpenLibraryDoc> = emptyList()
+)
+
+data class OpenLibraryDoc(
+    val key: String? = null,
+    val title: String? = null,
+    @Json(name = "author_name") val authorName: List<String>? = null,
+    @Json(name = "first_publish_year") val firstPublishYear: Int? = null,
+    @Json(name = "cover_i") val coverId: Long? = null,
+    val publisher: List<String>? = null,
+    @Json(name = "edition_count") val editionCount: Int? = null
+)
+
+// --- Jikan v4 API (Manga & Graphic Novel High-Res Covers & Volume Counts) ---
+
+interface JikanApi {
+    @GET("manga")
+    suspend fun searchManga(
+        @Query("q") query: String,
+        @Query("limit") limit: Int = 12,
+        @Query("sfw") sfw: Boolean = true
+    ): JikanSearchResponse
+}
+
+data class JikanSearchResponse(
+    val data: List<JikanMangaDto> = emptyList()
+)
+
+data class JikanMangaDto(
+    @Json(name = "mal_id") val malId: Long = 0L,
+    val title: String? = null,
+    @Json(name = "title_english") val titleEnglish: String? = null,
+    val volumes: Int? = null,
+    val chapters: Int? = null,
+    val status: String? = null,
+    val score: Double? = null,
+    val synopsis: String? = null,
+    val images: JikanImagesDto? = null,
+    val authors: List<JikanAuthorDto> = emptyList()
+)
+
+data class JikanImagesDto(
+    val jpg: JikanImageSetDto? = null
+)
+
+data class JikanImageSetDto(
+    @Json(name = "image_url") val imageUrl: String? = null,
+    @Json(name = "large_image_url") val largeImageUrl: String? = null
+)
+
+data class JikanAuthorDto(
+    val name: String? = null
+)
+
+// --- Google Drive REST API v3 ---
+
+interface GoogleDriveApi {
+    @GET("drive/v3/files")
+    suspend fun listComicFiles(
+        @Header("Authorization") authorization: String,
+        @Query("q") query: String,
+        @Query("fields") fields: String = "files(id,name,mimeType,size,modifiedTime,thumbnailLink)",
+        @Query("orderBy") orderBy: String = "modifiedTime desc",
+        @Query("pageSize") pageSize: Int = 50
+    ): DriveFilesResponse
+
+    @GET("drive/v3/files")
+    suspend fun listFolders(
+        @Header("Authorization") authorization: String,
+        @Query("q") query: String,
+        @Query("fields") fields: String = "files(id,name,mimeType)",
+        @Query("pageSize") pageSize: Int = 100
+    ): DriveFilesResponse
+
+    @retrofit2.http.POST("drive/v3/files")
+    suspend fun createFolder(
+        @Header("Authorization") authorization: String,
+        @retrofit2.http.Body body: DriveCreateFolderRequest
+    ): DriveFileDto
+}
+
+data class DriveCreateFolderRequest(
+    val name: String,
+    val mimeType: String = "application/vnd.google-apps.folder",
+    val parents: List<String>? = null
+)
+
+data class DriveFilesResponse(
+    val files: List<DriveFileDto> = emptyList()
+)
+
+data class DriveFileDto(
+    val id: String = "",
+    val name: String = "",
+    val mimeType: String? = null,
+    val size: String? = null,
+    val modifiedTime: String? = null,
+    val thumbnailLink: String? = null
+) {
+    val sizeBytes: Long
+        get() = size?.toLongOrNull() ?: 0L
+}
+
+// --- Wikipedia MediaWiki API (PT-BR & EN for live Comic Campaign / Storyline Reading Orders) ---
+
+interface WikipediaApi {
+    @GET("api.php")
+    suspend fun searchArticles(
+        @Query("action") action: String = "query",
+        @Query("list") list: String = "search",
+        @Query("srsearch") search: String,
+        @Query("srlimit") limit: Int = 5,
+        @Query("format") format: String = "json"
+    ): WikiSearchResponse
+
+    @GET("api.php")
+    suspend fun getArticleExtract(
+        @Query("action") action: String = "query",
+        @Query("prop") prop: String = "extracts|pageimages",
+        @Query("exintro") exintro: Int = 1,
+        @Query("explaintext") explaintext: Int = 1,
+        @Query("pithumbsize") thumbSize: Int = 500,
+        @Query("pageids") pageId: Long,
+        @Query("format") format: String = "json",
+        @Query("formatversion") formatVersion: Int = 2
+    ): WikiExtractResponse
+
+    @GET("api.php")
+    suspend fun getArticleWikitext(
+        @Query("action") action: String = "parse",
+        @Query("pageid") pageId: Long,
+        @Query("prop") prop: String = "wikitext",
+        @Query("format") format: String = "json",
+        @Query("formatversion") formatVersion: Int = 2
+    ): WikiParseResponse
+}
+
+data class WikiSearchResponse(
+    val query: WikiSearchQuery? = null
+)
+
+data class WikiSearchQuery(
+    val search: List<WikiSearchHit> = emptyList()
+)
+
+data class WikiSearchHit(
+    val pageid: Long = 0L,
+    val title: String = "",
+    val snippet: String = ""
+)
+
+data class WikiExtractResponse(
+    val query: WikiExtractQuery? = null
+)
+
+data class WikiExtractQuery(
+    val pages: List<WikiPageDetail> = emptyList()
+)
+
+data class WikiPageDetail(
+    val pageid: Long = 0L,
+    val title: String = "",
+    val extract: String? = null,
+    val thumbnail: WikiThumbnail? = null
+)
+
+data class WikiThumbnail(
+    val source: String? = null
+)
+
+data class WikiParseResponse(
+    val parse: WikiParseBody? = null
+)
+
+data class WikiParseBody(
+    val title: String = "",
+    val wikitext: String? = null
+)

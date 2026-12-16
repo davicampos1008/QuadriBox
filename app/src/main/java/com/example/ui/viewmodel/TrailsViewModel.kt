@@ -1,0 +1,154 @@
+package com.example.ui.viewmodel
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.BuiltInRepositories
+import com.example.data.local.ComicEntity
+import com.example.data.local.ComicRepositorySource
+import com.example.data.local.ReaderPreferences
+import com.example.data.local.ReadingTrailStepEntity
+import com.example.data.local.ReadingTrailWithSteps
+import com.example.data.repository.ComicRepository
+import com.example.data.repository.DiscoveredReadingTrail
+import com.example.data.repository.TrailDiscoveryRepository
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class TrailsTabMode(val labelPt: String) {
+    SEARCH("Pesquisar Campanhas"),
+    SAVED("Minhas Trilhas")
+}
+
+data class TrailsUiState(
+    val tabMode: TrailsTabMode = TrailsTabMode.SEARCH,
+    val searchQuery: String = "",
+    val isSearching: Boolean = false,
+    val discoveredTrail: DiscoveredReadingTrail? = null,
+    val searchError: String? = null,
+    val savedTrails: List<ReadingTrailWithSteps> = emptyList(),
+    val selectedSavedTrailId: Long? = null,
+    val offlineComics: List<ComicEntity> = emptyList(),
+    val repositories: List<ComicRepositorySource> = BuiltInRepositories.officialAndOpenSources,
+    val snackbarMessage: String? = null
+) {
+    val selectedSavedTrail: ReadingTrailWithSteps?
+        get() = savedTrails.firstOrNull { it.trail.id == selectedSavedTrailId }
+            ?: savedTrails.firstOrNull()
+}
+
+class TrailsViewModel(
+    private val trailRepository: TrailDiscoveryRepository,
+    private val comicRepository: ComicRepository,
+    private val readerPreferences: ReaderPreferences
+) : ViewModel() {
+
+    private val localState = MutableStateFlow(TrailsUiState())
+
+    val uiState: StateFlow<TrailsUiState> = combine(
+        localState,
+        trailRepository.savedTrailsFlow,
+        comicRepository.allComicsFlow,
+        readerPreferences.settingsFlow
+    ) { state, savedTrails, offlineComics, settings ->
+        state.copy(
+            savedTrails = savedTrails,
+            offlineComics = offlineComics,
+            repositories = BuiltInRepositories.officialAndOpenSources + settings.customRepositories
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = TrailsUiState()
+    )
+
+    fun onTabModeChange(mode: TrailsTabMode) {
+        localState.update { it.copy(tabMode = mode) }
+    }
+
+    fun onQueryChange(value: String) {
+        localState.update { it.copy(searchQuery = value) }
+    }
+
+    fun selectSavedTrail(trailId: Long) {
+        localState.update { it.copy(selectedSavedTrailId = trailId) }
+    }
+
+    fun clearSnackbar() {
+        localState.update { it.copy(snackbarMessage = null) }
+    }
+
+    fun searchCampaign(customQuery: String? = null) {
+        val query = (customQuery ?: localState.value.searchQuery).trim()
+        if (query.isBlank()) {
+            localState.update { it.copy(searchError = "Digite o nome de uma saga ou campanha (ex: Guerras Secretas Marvel).") }
+            return
+        }
+        if (customQuery != null) {
+            localState.update { it.copy(searchQuery = customQuery) }
+        }
+        viewModelScope.launch {
+            localState.update {
+                it.copy(
+                    tabMode = TrailsTabMode.SEARCH,
+                    isSearching = true,
+                    searchError = null
+                )
+            }
+            val currentOffline = uiState.value.offlineComics
+            val res = trailRepository.searchCampaignTrailOnline(query, currentOffline)
+            res.onSuccess { trail ->
+                localState.update {
+                    it.copy(
+                        isSearching = false,
+                        discoveredTrail = trail,
+                        searchError = null
+                    )
+                }
+            }.onFailure { err ->
+                localState.update {
+                    it.copy(
+                        isSearching = false,
+                        searchError = err.message ?: "Não foi possível pesquisar esta campanha agora."
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveDiscoveredTrail() {
+        val trail = localState.value.discoveredTrail ?: return
+        viewModelScope.launch {
+            val savedId = trailRepository.saveTrailOffline(trail)
+            localState.update {
+                it.copy(
+                    tabMode = TrailsTabMode.SAVED,
+                    selectedSavedTrailId = savedId,
+                    snackbarMessage = "Trilha \"${trail.title}\" salva! Acompanhe o próximo volume na aba Minhas Trilhas."
+                )
+            }
+        }
+    }
+
+    fun toggleStepRead(step: ReadingTrailStepEntity) {
+        viewModelScope.launch {
+            trailRepository.toggleStepRead(step.trailId, step.id, !step.isRead)
+        }
+    }
+
+    fun deleteSavedTrail(trailId: Long, title: String) {
+        viewModelScope.launch {
+            trailRepository.deleteTrail(trailId)
+            localState.update {
+                it.copy(
+                    selectedSavedTrailId = null,
+                    snackbarMessage = "Trilha \"$title\" removida."
+                )
+            }
+        }
+    }
+}

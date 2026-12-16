@@ -1,0 +1,6 @@
+{
+  "name": "QuadriBox",
+  "description": "Leitor de quadrinhos digitais CBR e CBZ com importação do Google Drive, descoberta de capas e próximos volumes, e gestão de coleção offline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

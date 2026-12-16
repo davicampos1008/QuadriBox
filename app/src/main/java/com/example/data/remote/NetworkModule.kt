@@ -1,0 +1,101 @@
+package com.example.data.remote
+
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import retrofit2.Retrofit
+import retrofit2.converter.moshi.MoshiConverterFactory
+import java.util.concurrent.TimeUnit
+
+object NetworkModule {
+
+    val moshi: Moshi by lazy {
+        Moshi.Builder()
+            .addLast(KotlinJsonAdapterFactory())
+            .build()
+    }
+
+    val okHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .addInterceptor { chain ->
+                val request = chain.request().newBuilder()
+                    .header("User-Agent", "QuadriBox-Android/1.0")
+                    .build()
+                chain.proceed(request)
+            }
+            .build()
+    }
+
+    val internetArchiveApi: InternetArchiveApi by lazy {
+        Retrofit.Builder()
+            .baseUrl("https://archive.org/")
+            .client(okHttpClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(InternetArchiveApi::class.java)
+    }
+
+    val openLibraryApi: OpenLibraryApi by lazy {
+        Retrofit.Builder()
+            .baseUrl("https://openlibrary.org/")
+            .client(okHttpClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(OpenLibraryApi::class.java)
+    }
+
+    val jikanApi: JikanApi by lazy {
+        Retrofit.Builder()
+            .baseUrl("https://api.jikan.moe/v4/")
+            .client(okHttpClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(JikanApi::class.java)
+    }
+
+    val googleDriveApi: GoogleDriveApi by lazy {
+        Retrofit.Builder()
+            .baseUrl("https://www.googleapis.com/")
+            .client(okHttpClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(GoogleDriveApi::class.java)
+    }
+
+    val ptWikipediaApi: WikipediaApi by lazy {
+        Retrofit.Builder()
+            .baseUrl("https://pt.wikipedia.org/w/")
+            .client(okHttpClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(WikipediaApi::class.java)
+    }
+
+    val enWikipediaApi: WikipediaApi by lazy {
+        Retrofit.Builder()
+            .baseUrl("https://en.wikipedia.org/w/")
+            .client(okHttpClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(WikipediaApi::class.java)
+    }
+
+    /**
+     * Validates that external remote URLs strictly use HTTPS and non-local hosts.
+     */
+    fun isSafeHttpsUrl(rawUrl: String): Boolean {
+        val parsed = rawUrl.toHttpUrlOrNull() ?: return false
+        if (parsed.scheme != "https") return false
+        val host = parsed.host.lowercase()
+        if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host.endsWith(".local")) {
+            return false
+        }
+        return true
+    }
+}

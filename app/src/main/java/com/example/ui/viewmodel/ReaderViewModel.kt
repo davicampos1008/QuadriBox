@@ -1,0 +1,371 @@
+package com.example.ui.viewmodel
+
+import android.graphics.Bitmap
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.archive.IndexedComicArchive
+import com.example.data.archive.OnlineCbzStreamer
+import com.example.data.archive.OnlineStreamIndex
+import com.example.data.local.ComicEntity
+import com.example.data.local.PageFitMode
+import com.example.data.local.ReaderOrientation
+import com.example.data.local.ReaderPreferences
+import com.example.data.local.ReaderSettings
+import com.example.data.local.ReaderTintMode
+import com.example.data.local.ReadingMode
+import com.example.data.local.ReadingTrailStepEntity
+import com.example.data.repository.ComicRepository
+import com.example.data.repository.OnlineDownloadableComic
+import com.example.data.repository.TrailDiscoveryRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+data class OnlineStreamRequest(
+    val title: String,
+    val archiveUrl: String,
+    val format: String = "CBZ",
+    val archiveIdentifier: String? = null,
+    val useDriveAuth: Boolean = false,
+    val downloadableComic: OnlineDownloadableComic? = null
+)
+
+sealed interface ReaderLoadState {
+    data object Loading : ReaderLoadState
+    data class Ready(
+        val title: String,
+        val formatLabel: String,
+        val totalPages: Int,
+        val currentPage: Int,
+        val readingMode: ReadingMode,
+        val bookmarkedPages: Set<Int>,
+        val isOnlineStream: Boolean,
+        val isBackgroundDownloading: Boolean = false,
+        val backgroundSavedMessage: String? = null,
+        val canSaveOffline: Boolean = false,
+        val comic: ComicEntity? = null,
+        val nextTrailStep: ReadingTrailStepEntity? = null
+    ) : ReaderLoadState
+    data class Error(val message: String) : ReaderLoadState
+}
+
+class ReaderViewModel(
+    private val comicRepository: ComicRepository,
+    private val readerPreferences: ReaderPreferences,
+    private val trailRepository: TrailDiscoveryRepository
+) : ViewModel() {
+
+    private val onlineStreamer = OnlineCbzStreamer()
+
+    private val _state = MutableStateFlow<ReaderLoadState>(ReaderLoadState.Loading)
+    val state: StateFlow<ReaderLoadState> = _state.asStateFlow()
+
+    val readerSettings: StateFlow<ReaderSettings> = readerPreferences.settingsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = ReaderSettings()
+    )
+
+    private var activeComicFile: File? = null
+    private var activeArchive: IndexedComicArchive? = null
+    private var activeOnlineIndex: OnlineStreamIndex? = null
+    private var activeStreamRequest: OnlineStreamRequest? = null
+
+    fun openComic(comicId: Long) {
+        viewModelScope.launch {
+            _state.value = ReaderLoadState.Loading
+            activeOnlineIndex = null
+            activeStreamRequest = null
+            val comic = comicRepository.getComic(comicId)
+            if (comic == null) {
+                _state.value = ReaderLoadState.Error("Quadrinho não encontrado na coleção offline.")
+                return@launch
+            }
+            val file = File(comic.filePath)
+            try {
+                val indexed = comicRepository.archiveEngine.indexArchive(file)
+                activeComicFile = file
+                activeArchive = indexed
+
+                val clampedPage = comic.currentPage.coerceIn(0, (indexed.pageEntries.size - 1).coerceAtLeast(0))
+                val mode = ReadingMode.fromString(comic.readingMode)
+                val nextStep = trailRepository.findNextStepForComic(comic.id)
+
+                _state.value = ReaderLoadState.Ready(
+                    title = comic.title,
+                    formatLabel = comic.format,
+                    totalPages = indexed.pageEntries.size,
+                    currentPage = clampedPage,
+                    readingMode = mode,
+                    bookmarkedPages = comic.bookmarkedPages,
+                    isOnlineStream = false,
+                    comic = comic.copy(totalPages = indexed.pageEntries.size),
+                    nextTrailStep = nextStep
+                )
+                comicRepository.updateReadingProgress(comic.id, clampedPage, indexed.pageEntries.size)
+                readerPreferences.setLastReadComicId(comic.id)
+                if (indexed.pageEntries.isNotEmpty() && clampedPage >= indexed.pageEntries.size - 1) {
+                    trailRepository.markLinkedComicAsRead(comic.id)
+                }
+                prefetchAround(clampedPage)
+            } catch (t: Throwable) {
+                _state.value = ReaderLoadState.Error(
+                    t.message ?: "Não foi possível abrir o arquivo CBR/CBZ."
+                )
+            }
+        }
+    }
+
+    /**
+     * Opens a remote CBZ or Internet Archive comic for immediate page-by-page online reading
+     * without downloading the full archive first. Restores the exact last page memorized!
+     */
+    fun openOnlineStream(request: OnlineStreamRequest, autoStartBackgroundDownload: Boolean = false) {
+        viewModelScope.launch {
+            _state.value = ReaderLoadState.Loading
+            activeComicFile = null
+            activeArchive = null
+            activeStreamRequest = request
+            try {
+                val authHeader = if (request.useDriveAuth) {
+                    val token = comicRepository.driveAccessToken.value.trim()
+                    if (token.isNotBlank()) "Bearer $token" else null
+                } else null
+
+                val streamIndex = onlineStreamer.openOnlineStream(
+                    archiveUrl = request.archiveUrl,
+                    archiveIdentifier = request.archiveIdentifier,
+                    authHeader = authHeader
+                )
+                activeOnlineIndex = streamIndex
+                val defaultMode = readerPreferences.settingsFlow.first().defaultReadingMode
+                val streamKey = request.archiveIdentifier?.takeIf { it.isNotBlank() } ?: request.archiveUrl
+                val savedOnlinePage = readerPreferences.getOnlineStreamPage(streamKey)
+                    .coerceIn(0, (streamIndex.totalPages - 1).coerceAtLeast(0))
+
+                _state.value = ReaderLoadState.Ready(
+                    title = request.title,
+                    formatLabel = "${request.format} • ONLINE",
+                    totalPages = streamIndex.totalPages,
+                    currentPage = savedOnlinePage,
+                    readingMode = defaultMode,
+                    bookmarkedPages = emptySet(),
+                    isOnlineStream = true,
+                    canSaveOffline = request.downloadableComic != null || !request.useDriveAuth,
+                    comic = null,
+                    nextTrailStep = null
+                )
+                prefetchAround(savedOnlinePage)
+
+                if (autoStartBackgroundDownload) {
+                    saveCurrentStreamOfflineInBackground()
+                }
+            } catch (t: Throwable) {
+                _state.value = ReaderLoadState.Error(
+                    t.message ?: "Não foi possível iniciar o streaming online. Verifique sua conexão ou baixe para leitura offline."
+                )
+            }
+        }
+    }
+
+    /**
+     * Downloads the currently streamed comic in the background while the user keeps reading.
+     */
+    fun saveCurrentStreamOfflineInBackground() {
+        val ready = _state.value as? ReaderLoadState.Ready ?: return
+        if (!ready.isOnlineStream || ready.isBackgroundDownloading) return
+        val req = activeStreamRequest ?: return
+
+        _state.update {
+            (it as? ReaderLoadState.Ready)?.copy(
+                isBackgroundDownloading = true,
+                backgroundSavedMessage = "Baixando em segundo plano enquanto você lê…"
+            ) ?: it
+        }
+
+        viewModelScope.launch {
+            val res = if (req.downloadableComic != null) {
+                comicRepository.downloadOnlineComic(req.downloadableComic)
+            } else {
+                comicRepository.downloadDirectSafeArchiveUrl(req.archiveUrl, req.title)
+            }
+            res.onSuccess { saved ->
+                _state.update {
+                    (it as? ReaderLoadState.Ready)?.copy(
+                        isBackgroundDownloading = false,
+                        canSaveOffline = false,
+                        backgroundSavedMessage = "Salvo! ${saved.folderSummary}",
+                        comic = saved.comic
+                    ) ?: it
+                }
+            }.onFailure { err ->
+                _state.update {
+                    (it as? ReaderLoadState.Ready)?.copy(
+                        isBackgroundDownloading = false,
+                        backgroundSavedMessage = err.message ?: "Falha ao salvar offline."
+                    ) ?: it
+                }
+            }
+        }
+    }
+
+    fun clearBackgroundMessage() {
+        _state.update {
+            (it as? ReaderLoadState.Ready)?.copy(backgroundSavedMessage = null) ?: it
+        }
+    }
+
+    fun onPageChanged(newPage: Int) {
+        val ready = _state.value as? ReaderLoadState.Ready ?: return
+        val total = ready.totalPages
+        val clamped = newPage.coerceIn(0, (total - 1).coerceAtLeast(0))
+        if (clamped == ready.currentPage) return
+
+        _state.update {
+            (it as? ReaderLoadState.Ready)?.copy(currentPage = clamped) ?: it
+        }
+        persistProgressAsync(ready.copy(currentPage = clamped))
+        prefetchAround(clamped)
+    }
+
+    /**
+     * Flushes the exact current page to Room & DataStore inside a NonCancellable IO scope
+     * when the app is paused, backgrounded, or closed so reading position is never lost.
+     */
+    fun flushCurrentProgress() {
+        val ready = _state.value as? ReaderLoadState.Ready ?: return
+        persistProgressAsync(ready)
+    }
+
+    private fun persistProgressAsync(ready: ReaderLoadState.Ready) {
+        val streamReq = activeStreamRequest
+        CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+            withContext(NonCancellable) {
+                ready.comic?.let { savedComic ->
+                    comicRepository.updateReadingProgress(savedComic.id, ready.currentPage, ready.totalPages)
+                    readerPreferences.setLastReadComicId(savedComic.id)
+                    if (ready.totalPages > 0 && ready.currentPage >= ready.totalPages - 1) {
+                        trailRepository.markLinkedComicAsRead(savedComic.id)
+                    }
+                }
+                if (ready.isOnlineStream && streamReq != null) {
+                    val streamKey = streamReq.archiveIdentifier?.takeIf { it.isNotBlank() } ?: streamReq.archiveUrl
+                    readerPreferences.saveOnlineStreamPage(streamKey, ready.currentPage)
+                }
+            }
+        }
+    }
+
+    fun setReadingMode(mode: ReadingMode) {
+        val ready = _state.value as? ReaderLoadState.Ready ?: return
+        _state.update { (it as? ReaderLoadState.Ready)?.copy(readingMode = mode) ?: it }
+        viewModelScope.launch {
+            ready.comic?.let { comicRepository.updateReadingMode(it.id, mode) }
+            readerPreferences.setDefaultReadingMode(mode)
+        }
+    }
+
+    fun toggleBookmarkCurrentPage() {
+        val ready = _state.value as? ReaderLoadState.Ready ?: return
+        val comic = ready.comic
+        if (comic == null) {
+            val next = ready.bookmarkedPages.toMutableSet()
+            if (!next.add(ready.currentPage)) next.remove(ready.currentPage)
+            _state.update { (it as? ReaderLoadState.Ready)?.copy(bookmarkedPages = next) ?: it }
+            return
+        }
+        viewModelScope.launch {
+            val updated = comicRepository.toggleBookmark(comic, ready.currentPage)
+            _state.update {
+                (it as? ReaderLoadState.Ready)?.copy(
+                    bookmarkedPages = updated,
+                    comic = comic.copy(bookmarkedPagesCsv = updated.sorted().joinToString(","))
+                ) ?: it
+            }
+        }
+    }
+
+    fun deleteCurrentOfflineComic(onDeleted: () -> Unit) {
+        val comic = (_state.value as? ReaderLoadState.Ready)?.comic ?: return
+        viewModelScope.launch {
+            comicRepository.deleteComic(comic)
+            activeComicFile = null
+            activeArchive = null
+            onDeleted()
+        }
+    }
+
+    fun setPageFitMode(fitMode: PageFitMode) {
+        viewModelScope.launch { readerPreferences.setPageFitMode(fitMode) }
+    }
+
+    fun setTintMode(mode: ReaderTintMode) {
+        viewModelScope.launch { readerPreferences.setTintMode(mode) }
+    }
+
+    fun setReaderBrightness(brightness: Float) {
+        viewModelScope.launch { readerPreferences.setReaderBrightness(brightness) }
+    }
+
+    fun setReaderDimLevel(level: Float) {
+        viewModelScope.launch { readerPreferences.setReaderDimLevel(level) }
+    }
+
+    fun setSplitDoublePages(enabled: Boolean) {
+        viewModelScope.launch { readerPreferences.setSplitDoublePages(enabled) }
+    }
+
+    fun setShowMiniProgressBar(enabled: Boolean) {
+        viewModelScope.launch { readerPreferences.setShowMiniProgressBar(enabled) }
+    }
+
+    fun setOrientationLock(orientation: ReaderOrientation) {
+        viewModelScope.launch { readerPreferences.setOrientationLock(orientation) }
+    }
+
+    fun setKeepScreenOn(enabled: Boolean) {
+        viewModelScope.launch { readerPreferences.setKeepScreenOn(enabled) }
+    }
+
+    suspend fun loadPageBitmap(pageIndex: Int, targetWidthPx: Int = 1440): Bitmap? {
+        val online = activeOnlineIndex
+        if (online != null) {
+            return onlineStreamer.loadOnlinePageBitmap(online, pageIndex, targetWidthPx)
+        }
+        val file = activeComicFile ?: return null
+        val archive = activeArchive ?: return null
+        return comicRepository.archiveEngine.loadPageBitmap(file, archive, pageIndex, targetWidthPx)
+    }
+
+    suspend fun loadThumbnailBitmap(pageIndex: Int): Bitmap? {
+        val online = activeOnlineIndex
+        if (online != null) {
+            return onlineStreamer.loadOnlinePageBitmap(online, pageIndex, targetWidthPx = 220)
+        }
+        val file = activeComicFile ?: return null
+        val archive = activeArchive ?: return null
+        return comicRepository.archiveEngine.loadThumbnailBitmap(file, archive, pageIndex)
+    }
+
+    private fun prefetchAround(pageIndex: Int) {
+        val ready = _state.value as? ReaderLoadState.Ready ?: return
+        val total = ready.totalPages
+        viewModelScope.launch(Dispatchers.IO) {
+            listOf(pageIndex + 1, pageIndex + 2, pageIndex - 1)
+                .filter { it in 0 until total }
+                .forEach { idx ->
+                    loadPageBitmap(idx, targetWidthPx = 1320)
+                }
+        }
+    }
+}

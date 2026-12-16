@@ -644,32 +644,81 @@ class ComicRepository(
 
     suspend fun downloadOnlineComic(item: OnlineDownloadableComic): Result<SavedComicResult> =
         withContext(Dispatchers.IO) {
-            if (!NetworkModule.isSafeHttpsUrl(item.downloadUrl)) {
-                return@withContext Result.failure(ComicArchiveException("URL de download não permitida."))
-            }
-            val transferKey = "online_${item.id}"
-            updateTransfer(transferKey, item.title, 0f, "Baixando ${item.format} com verificação segura…")
-
-            runCatching {
-                val parsed = ComicMetadataParser.parseFilename(item.title)
-                downloadArchiveToOffline(
-                    transferKey = transferKey,
-                    url = item.downloadUrl,
-                    authorizationHeader = null,
-                    fallbackTitle = item.fileName,
-                    explicitSeries = parsed.seriesName,
-                    explicitVolume = parsed.volumeNumber,
-                    explicitAuthor = item.author,
-                    sourceLabel = item.source,
-                    driveFileId = "ia_${item.id}",
-                    overrideTitle = item.title,
-                    overrideSynopsis = item.description,
-                    applyExternalDestinationSync = true
+            val candidates: List<ComicDownloadOption> = if (item.downloadOptions.isNotEmpty()) {
+                item.downloadOptions
+            } else if (NetworkModule.isSafeHttpsUrl(item.downloadUrl)) {
+                listOf(
+                    ComicDownloadOption(
+                        label = item.fileName,
+                        format = item.format,
+                        fileName = item.fileName,
+                        downloadUrl = item.downloadUrl,
+                        fileSizeBytes = item.fileSizeBytes
+                    )
                 )
-            }.also {
-                removeTransfer(transferKey)
+            } else {
+                emptyList()
             }
+
+            if (candidates.isEmpty()) {
+                return@withContext Result.failure(ComicArchiveException("Nenhum link público de download disponível para esta HQ."))
+            }
+
+            var lastError: Throwable? = null
+            for ((index, option) in candidates.take(4).withIndex()) {
+                val res = downloadComicOption(
+                    item = item,
+                    option = option,
+                    externalId = if (index == 0) "ia_${item.id}" else "ia_${item.id}_${option.fileName.hashCode()}"
+                )
+                if (res.isSuccess) return@withContext res
+                lastError = res.exceptionOrNull()
+            }
+            Result.failure(
+                lastError ?: ComicArchiveException("Não foi possível baixar esta HQ. Tente outra opção de formato ou abra a página no app.")
+            )
         }
+
+    suspend fun downloadComicOption(
+        item: OnlineDownloadableComic,
+        option: ComicDownloadOption,
+        externalId: String = "ia_${item.id}_${option.fileName.hashCode()}"
+    ): Result<SavedComicResult> = withContext(Dispatchers.IO) {
+        if (!NetworkModule.isSafeHttpsUrl(option.downloadUrl)) {
+            return@withContext Result.failure(ComicArchiveException("URL de download não permitida."))
+        }
+        val transferKey = "online_${item.id}_${option.fileName.hashCode()}"
+        val displayTitle = if (item.downloadOptions.size > 1) {
+            "${item.title} (${option.format})"
+        } else {
+            item.title
+        }
+        updateTransfer(transferKey, displayTitle, 0f, "Baixando ${option.format} com verificação segura…")
+
+        runCatching {
+            val parsed = ComicMetadataParser.parseFilename(option.fileName.ifBlank { item.title })
+            downloadArchiveToOffline(
+                transferKey = transferKey,
+                url = option.downloadUrl,
+                authorizationHeader = null,
+                fallbackTitle = option.fileName,
+                explicitSeries = ComicMetadataParser.parseFilename(item.title).seriesName,
+                explicitVolume = parsed.volumeNumber,
+                explicitAuthor = item.author,
+                sourceLabel = item.source,
+                driveFileId = externalId,
+                overrideTitle = if (item.downloadOptions.size > 1) {
+                    option.fileName.replace(Regex("""(?i)\.(cbz|cbr|pdf)$"""), "")
+                } else {
+                    item.title
+                },
+                overrideSynopsis = item.description,
+                applyExternalDestinationSync = true
+            )
+        }.also {
+            removeTransfer(transferKey)
+        }
+    }
 
     /**
      * Packages an online multi-page comic/manga chapter (e.g. from MangaDex) into a standard
@@ -907,7 +956,10 @@ class ComicRepository(
         overrideSynopsis: String = "",
         applyExternalDestinationSync: Boolean = true
     ): SavedComicResult {
-        val reqBuilder = Request.Builder().url(url)
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", "QuadriBox/1.1 (Android Comic Reader)")
+            .header("Accept", "*/*")
         if (!authorizationHeader.isNullOrBlank()) {
             reqBuilder.header("Authorization", authorizationHeader)
         }
@@ -918,10 +970,13 @@ class ComicRepository(
         try {
             NetworkModule.okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
                 if (!response.isSuccessful) {
-                    val hint = if (response.code == 401 || response.code == 403) {
-                        "Acesso negado (HTTP ${response.code}). Verifique se o link está liberado ou se o token é válido."
-                    } else {
-                        "Falha no download (HTTP ${response.code})."
+                    val hint = when {
+                        (response.code == 401 || response.code == 403) && !authorizationHeader.isNullOrBlank() ->
+                            "Acesso negado no Drive (HTTP ${response.code}). Verifique o token OAuth2 na aba Drive."
+                        response.code == 401 || response.code == 403 ->
+                            "Este arquivo é restrito ou exige empréstimo no site de origem (HTTP ${response.code}). Toque em \"Opções\" para escolher outro formato ou abrir a página no app."
+                        else ->
+                            "Falha no download (HTTP ${response.code}). Tente outro formato em \"Opções\"."
                     }
                     throw ComicArchiveException(hint)
                 }
@@ -932,7 +987,7 @@ class ComicRepository(
                 val contentType = response.header("Content-Type").orEmpty().lowercase()
                 if (contentType.contains("text/html")) {
                     throw ComicArchiveException(
-                        "O link retornou uma página HTML em vez de um arquivo .CBR/.CBZ válido."
+                        "O link retornou uma página HTML em vez de um arquivo .CBR, .CBZ ou .PDF válido."
                     )
                 }
 

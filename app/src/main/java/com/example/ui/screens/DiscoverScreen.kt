@@ -78,6 +78,7 @@ import com.example.data.repository.CatalogComicItem
 import com.example.data.repository.OnlineDownloadableComic
 import com.example.ui.components.ActiveTransfersBanner
 import com.example.ui.components.ChapterPickerBottomSheet
+import com.example.ui.components.DownloadOptionsBottomSheet
 import com.example.ui.components.InAppCatalogViewerDialog
 import com.example.ui.viewmodel.DiscoverMode
 import com.example.ui.viewmodel.DiscoverViewModel
@@ -375,6 +376,10 @@ fun DiscoverScreen(
                             item = comic,
                             downloadedComicId = savedId,
                             onOpenChapters = { viewModel.openChaptersForSeries(comic) },
+                            onOpenDownloadOptions = { viewModel.openDownloadOptions(comic) },
+                            onOpenWebInApp = comic.webViewerUrl?.let { webUrl ->
+                                { inAppViewer = InAppViewerState(title = comic.title, url = webUrl) }
+                            },
                             onDownload = { viewModel.downloadComic(comic) },
                             onStreamOnline = {
                                 onOpenOnlineStream(
@@ -404,18 +409,57 @@ fun DiscoverScreen(
                         )
                     }
 
-                    // Quick shortcut at bottom to browse even more platforms directly inside the app
+                    // Quick 1-tap in-app search across ALL 10+ repositories for the active query
                     item {
-                        OutlinedButton(
-                            onClick = { viewModel.onModeChange(DiscoverMode.REPOSITORIES) },
+                        val activeQuery = uiState.query.trim()
+                        Surface(
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("discover_more_sites_in_app")
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
                         ) {
-                            Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Ver mais ${uiState.repositories.size} sites e repertórios dentro do app")
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (activeQuery.isBlank()) {
+                                        "Mais opções de sites e acervos no app"
+                                    } else {
+                                        "Mais opções para \"$activeQuery\" direto no app"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "Abra qualquer catálogo abaixo dentro do próprio QuadriBox — downloads .CBZ, .CBR e .PDF são capturados automaticamente.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    uiState.repositories.forEach { repo ->
+                                        AssistChip(
+                                            onClick = {
+                                                val targetUrl = if (activeQuery.isNotBlank()) {
+                                                    repo.buildDirectSearchUrl(activeQuery)
+                                                } else {
+                                                    repo.baseUrl
+                                                }
+                                                inAppViewer = InAppViewerState(title = repo.name, url = targetUrl)
+                                            },
+                                            leadingIcon = {
+                                                Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            },
+                                            label = { Text(repo.name) }
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -643,6 +687,32 @@ fun DiscoverScreen(
         )
     }
 
+    // Multi-format download & reading options sheet (CBZ, CBR, PDF, Stream, In-App Page)
+    uiState.selectedComicForDownloadOptions?.let { comicForOpts ->
+        DownloadOptionsBottomSheet(
+            comic = comicForOpts,
+            onDownloadOption = { opt ->
+                viewModel.downloadSpecificOption(comicForOpts, opt)
+            },
+            onStreamOnline = {
+                onOpenOnlineStream(
+                    OnlineStreamRequest(
+                        title = comicForOpts.title,
+                        archiveUrl = comicForOpts.downloadUrl,
+                        format = comicForOpts.format,
+                        archiveIdentifier = comicForOpts.id,
+                        downloadableComic = comicForOpts
+                    ),
+                    false
+                )
+            },
+            onOpenWebPageInApp = comicForOpts.webViewerUrl?.let { webUrl ->
+                { inAppViewer = InAppViewerState(title = comicForOpts.title, url = webUrl) }
+            },
+            onDismiss = viewModel::dismissDownloadOptions
+        )
+    }
+
     // In-App HTTPS Repository Viewer (NEVER leaves the app or opens Google!)
     inAppViewer?.let { viewer ->
         InAppCatalogViewerDialog(
@@ -834,6 +904,8 @@ private fun DownloadableComicRowCard(
     item: OnlineDownloadableComic,
     downloadedComicId: Long?,
     onOpenChapters: () -> Unit,
+    onOpenDownloadOptions: () -> Unit,
+    onOpenWebInApp: (() -> Unit)?,
     onDownload: () -> Unit,
     onStreamOnline: () -> Unit,
     onStreamWhileDownloading: () -> Unit,
@@ -841,6 +913,9 @@ private fun DownloadableComicRowCard(
 ) {
     val isMangaDexSeries = !item.mangaDexMangaId.isNullOrBlank()
     val isPdfArchive = item.format.equals("PDF", ignoreCase = true)
+    val formatSummary = remember(item.downloadOptions) {
+        item.downloadOptions.map { it.format }.distinct().joinToString(" • ")
+    }
 
     Surface(
         shape = MaterialTheme.shapes.medium,
@@ -853,6 +928,7 @@ private fun DownloadableComicRowCard(
                 when {
                     downloadedComicId != null -> onOpenOffline()
                     isMangaDexSeries -> onOpenChapters()
+                    item.downloadOptions.size > 1 -> onOpenDownloadOptions()
                     isPdfArchive -> onDownload()
                     else -> onStreamOnline()
                 }
@@ -908,10 +984,15 @@ private fun DownloadableComicRowCard(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    text = item.source.uppercase(),
+                    text = listOfNotNull(
+                        item.source.uppercase(),
+                        formatSummary.takeIf { it.isNotBlank() && item.downloadOptions.size > 1 }
+                    ).joinToString(" • "),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.secondary,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = item.title,
@@ -944,47 +1025,94 @@ private fun DownloadableComicRowCard(
 
                 when {
                     downloadedComicId != null -> {
-                        Button(
-                            onClick = onOpenOffline,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.secondary,
-                                contentColor = MaterialTheme.colorScheme.onSecondary
-                            ),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            modifier = Modifier.testTag("discover_open_${item.id}")
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Ler Offline")
+                            Button(
+                                onClick = onOpenOffline,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.secondary,
+                                    contentColor = MaterialTheme.colorScheme.onSecondary
+                                ),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier.testTag("discover_open_${item.id}")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Ler Offline")
+                            }
+                            if (item.downloadOptions.size > 1) {
+                                OutlinedButton(
+                                    onClick = onOpenDownloadOptions,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Text("Opções (${item.downloadOptions.size})")
+                                }
+                            }
                         }
                     }
 
                     isMangaDexSeries -> {
-                        Button(
-                            onClick = onOpenChapters,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            modifier = Modifier.testTag("discover_chapters_${item.id}")
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Ver Capítulos e Ler")
+                            Button(
+                                onClick = onOpenChapters,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier.testTag("discover_chapters_${item.id}")
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Capítulos e Baixar")
+                            }
+                            if (onOpenWebInApp != null) {
+                                OutlinedButton(
+                                    onClick = onOpenWebInApp,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Abrir Site")
+                                }
+                            }
                         }
                     }
 
                     isPdfArchive -> {
-                        Button(
-                            onClick = onDownload,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            modifier = Modifier.testTag("discover_download_${item.id}")
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Baixar PDF para Ler")
+                            Button(
+                                onClick = onDownload,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.testTag("discover_download_${item.id}")
+                            ) {
+                                Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Baixar PDF")
+                            }
+                            OutlinedButton(
+                                onClick = onOpenDownloadOptions,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier.testTag("discover_options_${item.id}")
+                            ) {
+                                Text(
+                                    if (item.downloadOptions.size > 1) {
+                                        "Opções (${item.downloadOptions.size})"
+                                    } else {
+                                        "Mais Opções"
+                                    }
+                                )
+                            }
                         }
                     }
 
                     else -> {
                         Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Button(
@@ -1004,8 +1132,21 @@ private fun DownloadableComicRowCard(
                                 ) {
                                     Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(5.dp))
-                                    Text("Baixar")
+                                    Text("Baixar ${item.format}")
                                 }
+                            }
+                            OutlinedButton(
+                                onClick = onOpenDownloadOptions,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier.testTag("discover_options_${item.id}")
+                            ) {
+                                Text(
+                                    if (item.downloadOptions.size > 1) {
+                                        "+${item.downloadOptions.size} Opções"
+                                    } else {
+                                        "Opções"
+                                    }
+                                )
                             }
                         }
                     }

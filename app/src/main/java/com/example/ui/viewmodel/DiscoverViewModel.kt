@@ -8,6 +8,7 @@ import com.example.data.local.ReaderPreferences
 import com.example.data.local.SaveDestination
 import com.example.data.repository.ActiveTransfer
 import com.example.data.repository.CatalogComicItem
+import com.example.data.repository.ComicDownloadOption
 import com.example.data.repository.ComicRepository
 import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.OnlineChapterItem
@@ -45,6 +46,7 @@ data class DiscoverUiState(
     val selectedSeriesForChapters: OnlineDownloadableComic? = null,
     val chaptersForSeries: List<OnlineChapterItem> = emptyList(),
     val isLoadingChapters: Boolean = false,
+    val selectedComicForDownloadOptions: OnlineDownloadableComic? = null,
     val error: String? = null,
     val snackbarMessage: String? = null
 ) {
@@ -305,6 +307,32 @@ class DiscoverViewModel(
                         isLoading = false,
                         error = "Sem conexão ou serviço temporariamente indisponível."
                     )
+                }
+            }
+        }
+    }
+
+    fun openDownloadOptions(item: OnlineDownloadableComic) {
+        localState.update { it.copy(selectedComicForDownloadOptions = item) }
+    }
+
+    fun dismissDownloadOptions() {
+        localState.update { it.copy(selectedComicForDownloadOptions = null) }
+    }
+
+    fun downloadSpecificOption(item: OnlineDownloadableComic, option: ComicDownloadOption) {
+        viewModelScope.launch {
+            localState.update {
+                it.copy(snackbarMessage = "Baixando ${option.format}: \"${option.label}\"…")
+            }
+            val result = comicRepository.downloadComicOption(item, option)
+            result.onSuccess { saved ->
+                localState.update {
+                    it.copy(snackbarMessage = "\"${saved.comic.title}\" salvo! ${saved.folderSummary}")
+                }
+            }.onFailure { err ->
+                localState.update {
+                    it.copy(snackbarMessage = err.message ?: "Não foi possível baixar este arquivo.")
                 }
             }
         }

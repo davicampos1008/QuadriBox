@@ -57,14 +57,41 @@ data class ArchiveDoc(
 }
 
 data class ArchiveMetadataResponse(
-    val files: List<ArchiveFileEntry> = emptyList()
-)
+    val files: List<ArchiveFileEntry> = emptyList(),
+    @Json(name = "is_dark") val isDark: Boolean? = null,
+    val metadata: Map<String, Any?>? = null
+) {
+    val isAccessRestricted: Boolean
+        get() {
+            if (isDark == true) return true
+            val meta = metadata ?: return false
+            val restrictedFlag = meta["access-restricted-item"]?.toString()?.equals("true", ignoreCase = true) == true
+            if (restrictedFlag) return true
+
+            val collections = when (val col = meta["collection"]) {
+                is String -> listOf(col)
+                is List<*> -> col.filterIsInstance<String>()
+                else -> emptyList()
+            }
+            return collections.any { c ->
+                val lower = c.lowercase()
+                lower == "inlibrary" ||
+                    lower == "printdisabled" ||
+                    lower == "internetarchivebooks" ||
+                    lower.contains("lending")
+            }
+        }
+}
 
 data class ArchiveFileEntry(
     val name: String? = null,
     val format: String? = null,
-    val size: String? = null
-)
+    val size: String? = null,
+    val private: String? = null
+) {
+    val isPrivateFile: Boolean
+        get() = private.equals("true", ignoreCase = true)
+}
 
 // --- Open Library API (Western Comics / Graphic Novels Covers & Volumes) ---
 

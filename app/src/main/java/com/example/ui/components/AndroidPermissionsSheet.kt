@@ -21,7 +21,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.widget.Toast
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -52,6 +54,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.notifications.DownloadNotificationHelper
+import com.example.data.shortcuts.HomeShortcutHelper
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -180,6 +183,26 @@ fun AndroidPermissionsSheet(
                 actionLabel = null,
                 actionTestTag = "permissions_intent_status",
                 onAction = {}
+            )
+
+            // 5. Home Screen Shortcut (Área de Trabalho)
+            PermissionStatusCard(
+                icon = Icons.Default.AddToHomeScreen,
+                title = "Atalho na Tela Inicial (Área de Trabalho)",
+                subtitle = "Crie ou recrie o ícone do QuadriBox diretamente na tela inicial do seu Android.",
+                isGranted = false,
+                actionLabel = "Criar Atalho na Tela Inicial",
+                actionTestTag = "permissions_create_shortcut_button",
+                onAction = {
+                    val ok = HomeShortcutHelper.requestPinAppShortcut(context)
+                    if (!ok) {
+                        Toast.makeText(
+                            context,
+                            "Seu launcher atual não suporta fixar atalho automaticamente.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

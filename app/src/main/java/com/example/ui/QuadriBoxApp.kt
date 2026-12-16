@@ -4,9 +4,9 @@ import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import com.example.data.notifications.DownloadNotificationHelper
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddToDrive
+import androidx.compose.material.icons.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Route
@@ -24,6 +25,8 @@ import androidx.compose.material.icons.outlined.AddToDrive
 import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Route
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -32,6 +35,9 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import com.example.data.notifications.DownloadNotificationHelper
+import com.example.data.shortcuts.HomeShortcutHelper
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -123,6 +129,8 @@ fun QuadriBoxApp(
     readerViewModel: ReaderViewModel,
     darkTheme: Boolean,
     androidExportFolderLabel: String?,
+    showFirstRunShortcutPrompt: Boolean,
+    onDismissFirstRunShortcutPrompt: () -> Unit,
     onToggleTheme: () -> Unit,
     incomingFileUri: Uri?,
     onConsumedIncomingUri: () -> Unit
@@ -151,6 +159,50 @@ fun QuadriBoxApp(
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    // First-use prompt offering to create the QuadriBox shortcut icon on the home screen (área de trabalho)
+    if (showFirstRunShortcutPrompt && !isReaderScreen) {
+        AlertDialog(
+            onDismissRequest = onDismissFirstRunShortcutPrompt,
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.AddToHomeScreen,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text("Criar atalho na tela inicial?") },
+            text = {
+                Text("Adicione o ícone do QuadriBox diretamente na área de trabalho do seu Android para abrir seus quadrinhos e trilhas com um toque.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val dispatched = HomeShortcutHelper.requestPinAppShortcut(context)
+                        if (!dispatched) {
+                            Toast.makeText(
+                                context,
+                                "Seu launcher atual não permite fixar atalhos automaticamente.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        onDismissFirstRunShortcutPrompt()
+                    },
+                    modifier = Modifier.testTag("first_run_create_shortcut_button")
+                ) {
+                    Text("Criar Atalho")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onDismissFirstRunShortcutPrompt,
+                    modifier = Modifier.testTag("first_run_skip_shortcut_button")
+                ) {
+                    Text("Agora não")
+                }
+            }
+        )
     }
 
     // SAF Multi-document picker (opens Android native file & Google Drive picker — zero permissions needed)

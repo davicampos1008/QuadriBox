@@ -74,9 +74,11 @@ class MainActivity : ComponentActivity() {
         val readerViewModel = ViewModelProvider(this, factory)[ReaderViewModel::class.java]
 
         setContent {
-            val settings by readerPreferences.settingsFlow.collectAsStateWithLifecycle(
-                initialValue = ReaderSettings()
+            val loadedSettings by readerPreferences.settingsFlow.collectAsStateWithLifecycle(
+                initialValue = null
             )
+            val settings = loadedSettings ?: ReaderSettings()
+            val showFirstRunShortcutPrompt = loadedSettings != null && !settings.homeShortcutPromptShown
             val scope = rememberCoroutineScope()
 
             QuadriBoxTheme(darkTheme = settings.darkTheme) {
@@ -88,6 +90,12 @@ class MainActivity : ComponentActivity() {
                     readerViewModel = readerViewModel,
                     darkTheme = settings.darkTheme,
                     androidExportFolderLabel = settings.androidExportFolderLabel,
+                    showFirstRunShortcutPrompt = showFirstRunShortcutPrompt,
+                    onDismissFirstRunShortcutPrompt = {
+                        scope.launch {
+                            readerPreferences.markHomeShortcutPromptShown()
+                        }
+                    },
                     onToggleTheme = {
                         scope.launch {
                             readerPreferences.setDarkTheme(!settings.darkTheme)

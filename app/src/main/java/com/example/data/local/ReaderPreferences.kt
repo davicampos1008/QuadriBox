@@ -55,7 +55,8 @@ data class ReaderSettings(
     val androidExportTreeUri: String? = null,
     val androidExportFolderLabel: String? = null,
     val driveRootFolderName: String = "QuadriBox",
-    val customRepositories: List<ComicRepositorySource> = emptyList()
+    val customRepositories: List<ComicRepositorySource> = emptyList(),
+    val homeShortcutPromptShown: Boolean = false
 )
 
 class ReaderPreferences(private val context: Context) {
@@ -79,6 +80,7 @@ class ReaderPreferences(private val context: Context) {
         val CUSTOM_REPOSITORIES_SERIALIZED = stringPreferencesKey("custom_repositories_v1")
         val LAST_READ_COMIC_ID = longPreferencesKey("last_read_comic_id")
         val ONLINE_STREAM_PROGRESS = stringPreferencesKey("online_stream_progress_v1")
+        val HOME_SHORTCUT_PROMPT_SHOWN = booleanPreferencesKey("home_shortcut_prompt_shown")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.quadriBoxDataStore.data.map { prefs ->
@@ -98,7 +100,8 @@ class ReaderPreferences(private val context: Context) {
             androidExportTreeUri = prefs[Keys.ANDROID_EXPORT_TREE_URI],
             androidExportFolderLabel = prefs[Keys.ANDROID_EXPORT_FOLDER_LABEL],
             driveRootFolderName = prefs[Keys.DRIVE_ROOT_FOLDER_NAME]?.takeIf { it.isNotBlank() } ?: "QuadriBox",
-            customRepositories = deserializeCustomRepos(prefs[Keys.CUSTOM_REPOSITORIES_SERIALIZED].orEmpty())
+            customRepositories = deserializeCustomRepos(prefs[Keys.CUSTOM_REPOSITORIES_SERIALIZED].orEmpty()),
+            homeShortcutPromptShown = prefs[Keys.HOME_SHORTCUT_PROMPT_SHOWN] ?: false
         )
     }
 
@@ -205,6 +208,10 @@ class ReaderPreferences(private val context: Context) {
 
     suspend fun setLastReadComicId(comicId: Long) {
         context.quadriBoxDataStore.edit { it[Keys.LAST_READ_COMIC_ID] = comicId }
+    }
+
+    suspend fun markHomeShortcutPromptShown() {
+        context.quadriBoxDataStore.edit { it[Keys.HOME_SHORTCUT_PROMPT_SHOWN] = true }
     }
 
     suspend fun saveOnlineStreamPage(streamKey: String, pageIndex: Int) {

@@ -1,0 +1,85 @@
+name: Gerar APK Android (QuadriBox)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publicar APK direto na aba Releases para baixar no celular sem descompactar"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Compilar QuadriBox APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Configurar Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Aceitar licenças do Android SDK
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
+      - name: Preparar keystore de assinatura do APK
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkey -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Compilar APK Android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk QuadriBox-Android.apk
+          ls -lh QuadriBox-Android.apk
+
+      - name: Disponibilizar APK nos Artifacts do GitHub Actions
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuadriBox-Android-APK
+          path: QuadriBox-Android.apk
+          retention-days: 30
+
+      - name: Publicar APK direto na aba Releases
+        if: ${{ github.event_name == 'push' || inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-apk"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" QuadriBox-Android.apk --clobber
+          else
+            gh release create "$TAG" QuadriBox-Android.apk \
+              --title "QuadriBox Android APK (Última Versão)" \
+              --notes "APK compilado automaticamente pelo GitHub Actions. Baixe o arquivo QuadriBox-Android.apk direto no seu celular ou tablet Android para instalar."
+          fi

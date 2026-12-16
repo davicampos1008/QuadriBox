@@ -1,6 +1,10 @@
 package com.example.ui
 
 import android.Manifest
+import android.accounts.AccountManager
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -9,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,8 +41,6 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import com.example.data.notifications.DownloadNotificationHelper
-import com.example.data.shortcuts.HomeShortcutHelper
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,6 +53,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -58,6 +62,14 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.R
+import com.example.data.local.ComicEntity
+import com.example.data.notifications.DownloadNotificationHelper
+import com.example.data.remote.GoogleDriveAuthManager
+import com.example.data.service.BackgroundImportService
+import com.example.data.service.BackgroundImportTask
+import com.example.data.shortcuts.HomeShortcutHelper
+import com.example.ui.components.CloudComicActionSheet
+import com.example.ui.components.GlobalBackgroundImportBar
 import com.example.ui.screens.ComicReaderScreen
 import com.example.ui.screens.DiscoverScreen
 import com.example.ui.screens.DriveHubScreen
@@ -137,14 +149,19 @@ fun QuadriBoxApp(
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
     val isReaderScreen = currentRoute?.startsWith("reader/") == true ||
         currentRoute == QuadriBoxRoutes.ROUTE_ONLINE_READER
 
-    var pendingDiscoverQuery by remember { mutableStateOf<String?>(null) }
+    val backgroundProgress by BackgroundImportService.progress.collectAsStateWithLifecycle()
 
-    // Android 13+ (API 33+) runtime notification permission launcher for background download alerts
+    var pendingDiscoverQuery by remember { mutableStateOf<String?>(null) }
+    var pendingDriveAuthEmail by remember { mutableStateOf<String?>(null) }
+    var selectedCloudComic by remember { mutableStateOf<ComicEntity?>(null) }
+
+    // Android 13+ (API 33+) runtime notification permission launcher for top-bar background progress
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -158,6 +175,96 @@ fun QuadriBoxApp(
             !DownloadNotificationHelper.hasNotificationPermission(context)
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // Listen to background service completions (shows toast + auto-opens on-demand comic when ready!)
+    LaunchedEffect(Unit) {
+        BackgroundImportService.outcomes.collect { outcome ->
+            Toast.makeText(
+                context,
+                outcome.message,
+                if (outcome.isError) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+            ).show()
+            outcome.openComicId?.let { readyComicId ->
+                navController.navigate(QuadriBoxRoutes.readerRoute(readyComicId))
+            }
+        }
+    }
+
+    // Native In-App Google Drive OAuth2 Consent Launcher (multi-account!)
+    val googleDriveConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val hostActivity = activity
+        if (hostActivity == null) {
+            driveViewModel.reportError("Não foi possível concluir a autorização do Google Drive.")
+            return@rememberLauncherForActivityResult
+        }
+        GoogleDriveAuthManager.handleConsentResult(
+            activity = hostActivity,
+            resultCode = result.resultCode,
+            data = result.data,
+            pendingEmail = pendingDriveAuthEmail,
+            onAuthorized = { accessToken, email ->
+                driveViewModel.onGoogleAccountAuthorized(email ?: pendingDriveAuthEmail, accessToken)
+                pendingDriveAuthEmail = null
+            },
+            onError = { message ->
+                driveViewModel.reportError(message)
+                pendingDriveAuthEmail = null
+            }
+        )
+    }
+
+    val startDriveAuthorizationForEmail: (String?) -> Unit = { email ->
+        pendingDriveAuthEmail = email
+        GoogleDriveAuthManager.authorizeDriveAccount(
+            context = context,
+            accountEmail = email,
+            onAuthorized = { accessToken, resolvedEmail ->
+                driveViewModel.onGoogleAccountAuthorized(resolvedEmail ?: email, accessToken)
+                pendingDriveAuthEmail = null
+            },
+            onNeedsConsent = { intentSenderRequest, resolvedEmail ->
+                pendingDriveAuthEmail = resolvedEmail ?: email
+                runCatching {
+                    googleDriveConsentLauncher.launch(intentSenderRequest)
+                }.onFailure { err ->
+                    driveViewModel.reportError(
+                        err.localizedMessage ?: "Não foi possível abrir a tela de autorização do Google Drive."
+                    )
+                }
+            },
+            onError = { message ->
+                driveViewModel.reportError(message)
+                pendingDriveAuthEmail = null
+            }
+        )
+    }
+
+    // Native Android Google Account Picker (lets user pick any Google account OR add a new one)
+    val googleAccountPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val chosenEmail = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+            startDriveAuthorizationForEmail(chosenEmail)
+        }
+    }
+
+    val authorizeGoogleDriveInApp: (String?) -> Unit = { specificEmail ->
+        if (!specificEmail.isNullOrBlank()) {
+            startDriveAuthorizationForEmail(specificEmail)
+        } else {
+            runCatching {
+                googleAccountPickerLauncher.launch(
+                    GoogleDriveAuthManager.createChooseGoogleAccountIntent()
+                )
+            }.onFailure {
+                // Fallback directly to Play Services Drive authorization dialog
+                startDriveAuthorizationForEmail(null)
+            }
         }
     }
 
@@ -205,25 +312,21 @@ fun QuadriBoxApp(
         )
     }
 
-    // SAF Multi-document picker (opens Android native file & Google Drive picker — zero permissions needed)
+    // SAF Multi-document picker (runs in BackgroundImportService with automatic ZIP/RAR unpacking!)
     val comicFilesPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            if (currentRoute == QuadriBoxRoutes.ROUTE_DRIVE) {
-                driveViewModel.importFromSystemPicker(uris)
-            } else {
-                libraryViewModel.importUris(uris, sourceLabel = "Google Drive / Local")
-            }
+            driveViewModel.importFromSystemPickerInBackground(uris)
         }
     }
 
-    // SAF Folder Tree picker for batch offline import
+    // SAF Folder Tree picker for recursive folder + subfolders + ZIP/RAR unpack in background
     val folderTreePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
         if (treeUri != null) {
-            driveViewModel.importFromFolderTree(treeUri)
+            driveViewModel.importFromFolderTreeInBackground(treeUri)
         }
     }
 
@@ -250,8 +353,12 @@ fun QuadriBoxApp(
                 "application/x-cbz",
                 "application/x-cbr",
                 "application/pdf",
+                "application/x-mobipocket-ebook",
+                "application/vnd.amazon.ebook",
+                "application/epub+zip",
                 "application/zip",
                 "application/x-rar-compressed",
+                "application/vnd.rar",
                 "application/octet-stream",
                 "*/*"
             )
@@ -263,7 +370,16 @@ fun QuadriBoxApp(
         navController.navigate(QuadriBoxRoutes.ROUTE_ONLINE_READER)
     }
 
-    // Handle external ACTION_VIEW intents for .cbr / .cbz files
+    // Unified handler for tapping ANY comic (offline opens directly; online opens CloudComicActionSheet!)
+    val openComicOrCloud: (ComicEntity) -> Unit = { comic ->
+        if (!comic.isCloudOnly) {
+            navController.navigate(QuadriBoxRoutes.readerRoute(comic.id))
+        } else {
+            selectedCloudComic = comic
+        }
+    }
+
+    // Handle external ACTION_VIEW intents for .cbr / .cbz / .pdf / .mobi / .epub / .zip / .rar files
     LaunchedEffect(incomingFileUri) {
         if (incomingFileUri != null) {
             libraryViewModel.importSingleExternalUri(incomingFileUri) { comicId ->
@@ -314,142 +430,191 @@ fun QuadriBoxApp(
                 }
             }
         ) { innerPadding ->
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(bottom = if (!isReaderScreen && !useNavigationRail) innerPadding.calculateBottomPadding() else 0.dp)
             ) {
-                if (!isReaderScreen && useNavigationRail) {
-                    NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.statusBarsPadding()
-                    ) {
-                        topDestinations.forEach { dest ->
-                            val selected = currentRoute == dest.route
-                            NavigationRailItem(
-                                selected = selected,
-                                onClick = { navigateTopLevel(dest.route) },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                        contentDescription = stringResource(dest.labelRes)
-                                    )
-                                },
-                                label = { Text(stringResource(dest.labelRes)) },
-                                modifier = Modifier.testTag(dest.testTag)
-                            )
-                        }
-                    }
+                // Global Top Background Progress Bar (visible across all tabs while importing/scanning/unpacking)
+                if (!isReaderScreen) {
+                    GlobalBackgroundImportBar(
+                        progress = backgroundProgress,
+                        onCancel = { BackgroundImportService.cancelAll(context) }
+                    )
                 }
 
-                Box(modifier = Modifier.weight(1f)) {
-                    NavHost(
-                        navController = navController,
-                        startDestination = QuadriBoxRoutes.ROUTE_LIBRARY
-                    ) {
-                        composable(QuadriBoxRoutes.ROUTE_LIBRARY) {
-                            LibraryScreen(
-                                viewModel = libraryViewModel,
-                                darkTheme = darkTheme,
-                                androidExportFolderLabel = androidExportFolderLabel,
-                                onToggleTheme = onToggleTheme,
-                                onRequestAndroidFolderAccess = { androidDestFolderPicker.launch(null) },
-                                onOpenReader = { comicId ->
-                                    navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
-                                },
-                                onPickComicFiles = launchComicPicker,
-                                onGoToDriveTab = { navigateTopLevel(QuadriBoxRoutes.ROUTE_DRIVE) },
-                                onGoToDiscoverTab = { query ->
-                                    pendingDiscoverQuery = query
-                                    navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
-                                }
-                            )
+                Row(modifier = Modifier.weight(1f)) {
+                    if (!isReaderScreen && useNavigationRail) {
+                        NavigationRail(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.statusBarsPadding()
+                        ) {
+                            topDestinations.forEach { dest ->
+                                val selected = currentRoute == dest.route
+                                NavigationRailItem(
+                                    selected = selected,
+                                    onClick = { navigateTopLevel(dest.route) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                            contentDescription = stringResource(dest.labelRes)
+                                        )
+                                    },
+                                    label = { Text(stringResource(dest.labelRes)) },
+                                    modifier = Modifier.testTag(dest.testTag)
+                                )
+                            }
                         }
+                    }
 
-                        composable(QuadriBoxRoutes.ROUTE_TRAILS) {
-                            TrailsScreen(
-                                viewModel = trailsViewModel,
-                                onOpenOfflineComic = { comicId ->
-                                    navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
-                                },
-                                onOpenOnlineStream = openOnlineStream,
-                                onSearchInDiscover = { query ->
-                                    pendingDiscoverQuery = query
-                                    navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
-                                }
-                            )
-                        }
-
-                        composable(QuadriBoxRoutes.ROUTE_DRIVE) {
-                            DriveHubScreen(
-                                viewModel = driveViewModel,
-                                onPickFromDriveDocuments = launchComicPicker,
-                                onPickFolderTree = { folderTreePicker.launch(null) },
-                                onPickAndroidDestinationFolder = { androidDestFolderPicker.launch(null) },
-                                onOpenReader = { comicId ->
-                                    navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
-                                },
-                                onOpenOnlineStream = openOnlineStream
-                            )
-                        }
-
-                        composable(QuadriBoxRoutes.ROUTE_DISCOVER) {
-                            DiscoverScreen(
-                                viewModel = discoverViewModel,
-                                initialSearchQuery = pendingDiscoverQuery,
-                                onConsumeInitialQuery = { pendingDiscoverQuery = null },
-                                onOpenReader = { comicId ->
-                                    navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
-                                },
-                                onOpenOnlineStream = openOnlineStream
-                            )
-                        }
-
-                        composable(
-                            route = QuadriBoxRoutes.ROUTE_READER,
-                            arguments = listOf(navArgument("comicId") { type = NavType.LongType })
-                        ) { entry ->
-                            val comicId = entry.arguments?.getLong("comicId") ?: -1L
-                            ComicReaderScreen(
-                                comicId = comicId,
-                                isOnlineStreamMode = false,
-                                viewModel = readerViewModel,
-                                onNavigateBack = { navController.popBackStack() },
-                                onOpenAnotherComic = { nextComicId ->
-                                    navController.navigate(QuadriBoxRoutes.readerRoute(nextComicId)) {
-                                        popUpTo(QuadriBoxRoutes.ROUTE_READER) { inclusive = true }
+                    Box(modifier = Modifier.weight(1f)) {
+                        NavHost(
+                            navController = navController,
+                            startDestination = QuadriBoxRoutes.ROUTE_LIBRARY
+                        ) {
+                            composable(QuadriBoxRoutes.ROUTE_LIBRARY) {
+                                LibraryScreen(
+                                    viewModel = libraryViewModel,
+                                    darkTheme = darkTheme,
+                                    androidExportFolderLabel = androidExportFolderLabel,
+                                    onToggleTheme = onToggleTheme,
+                                    onRequestAndroidFolderAccess = { androidDestFolderPicker.launch(null) },
+                                    onOpenComic = openComicOrCloud,
+                                    onPickComicFiles = launchComicPicker,
+                                    onGoToDriveTab = { navigateTopLevel(QuadriBoxRoutes.ROUTE_DRIVE) },
+                                    onGoToDiscoverTab = { query ->
+                                        pendingDiscoverQuery = query
+                                        navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
                                     }
-                                },
-                                onSearchNextInDiscover = { query ->
-                                    pendingDiscoverQuery = query
-                                    navController.popBackStack()
-                                    navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
-                                },
-                                onOpenOnlineStreamStep = { request, autoBg ->
-                                    readerViewModel.openOnlineStream(request, autoStartBackgroundDownload = autoBg)
-                                    navController.navigate(QuadriBoxRoutes.ROUTE_ONLINE_READER) {
-                                        popUpTo(QuadriBoxRoutes.ROUTE_READER) { inclusive = true }
-                                    }
-                                }
-                            )
-                        }
+                                )
+                            }
 
-                        composable(QuadriBoxRoutes.ROUTE_ONLINE_READER) {
-                            ComicReaderScreen(
-                                comicId = -1L,
-                                isOnlineStreamMode = true,
-                                viewModel = readerViewModel,
-                                onNavigateBack = { navController.popBackStack() },
-                                onSearchNextInDiscover = { query ->
-                                    pendingDiscoverQuery = query
-                                    navController.popBackStack()
-                                    navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
-                                }
-                            )
+                            composable(QuadriBoxRoutes.ROUTE_TRAILS) {
+                                TrailsScreen(
+                                    viewModel = trailsViewModel,
+                                    onOpenOfflineComic = { comicId ->
+                                        navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
+                                    },
+                                    onOpenOnlineStream = openOnlineStream,
+                                    onSearchInDiscover = { query ->
+                                        pendingDiscoverQuery = query
+                                        navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
+                                    }
+                                )
+                            }
+
+                            composable(QuadriBoxRoutes.ROUTE_DRIVE) {
+                                DriveHubScreen(
+                                    viewModel = driveViewModel,
+                                    onAuthorizeGoogleAccount = authorizeGoogleDriveInApp,
+                                    onPickFromDriveDocuments = launchComicPicker,
+                                    onPickFolderTree = { folderTreePicker.launch(null) },
+                                    onPickAndroidDestinationFolder = { androidDestFolderPicker.launch(null) },
+                                    onOpenComicOrCloud = openComicOrCloud,
+                                    onOpenOnlineStream = openOnlineStream
+                                )
+                            }
+
+                            composable(QuadriBoxRoutes.ROUTE_DISCOVER) {
+                                DiscoverScreen(
+                                    viewModel = discoverViewModel,
+                                    initialSearchQuery = pendingDiscoverQuery,
+                                    onConsumeInitialQuery = { pendingDiscoverQuery = null },
+                                    onOpenReader = { comicId ->
+                                        navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
+                                    },
+                                    onOpenOnlineStream = openOnlineStream
+                                )
+                            }
+
+                            composable(
+                                route = QuadriBoxRoutes.ROUTE_READER,
+                                arguments = listOf(navArgument("comicId") { type = NavType.LongType })
+                            ) { entry ->
+                                val comicId = entry.arguments?.getLong("comicId") ?: -1L
+                                ComicReaderScreen(
+                                    comicId = comicId,
+                                    isOnlineStreamMode = false,
+                                    viewModel = readerViewModel,
+                                    onNavigateBack = { navController.popBackStack() },
+                                    onOpenAnotherComic = { nextComicId ->
+                                        navController.navigate(QuadriBoxRoutes.readerRoute(nextComicId)) {
+                                            popUpTo(QuadriBoxRoutes.ROUTE_READER) { inclusive = true }
+                                        }
+                                    },
+                                    onSearchNextInDiscover = { query ->
+                                        pendingDiscoverQuery = query
+                                        navController.popBackStack()
+                                        navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
+                                    },
+                                    onOpenOnlineStreamStep = { request, autoBg ->
+                                        readerViewModel.openOnlineStream(request, autoStartBackgroundDownload = autoBg)
+                                        navController.navigate(QuadriBoxRoutes.ROUTE_ONLINE_READER) {
+                                            popUpTo(QuadriBoxRoutes.ROUTE_READER) { inclusive = true }
+                                        }
+                                    }
+                                )
+                            }
+
+                            composable(QuadriBoxRoutes.ROUTE_ONLINE_READER) {
+                                ComicReaderScreen(
+                                    comicId = -1L,
+                                    isOnlineStreamMode = true,
+                                    viewModel = readerViewModel,
+                                    onNavigateBack = { navController.popBackStack() },
+                                    onSearchNextInDiscover = { query ->
+                                        pendingDiscoverQuery = query
+                                        navController.popBackStack()
+                                        navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    // On-Demand Cloud Comic Action Sheet (Stream CBZ online OR Download/Unpack in background!)
+    selectedCloudComic?.let { cloudComic ->
+        CloudComicActionSheet(
+            comic = cloudComic,
+            onReadOnlineNow = {
+                val url = cloudComic.remoteUrl.orEmpty()
+                selectedCloudComic = null
+                if (url.isNotBlank()) {
+                    openOnlineStream(
+                        OnlineStreamRequest(
+                            title = cloudComic.title,
+                            archiveUrl = url,
+                            format = cloudComic.format,
+                            useDriveAuth = cloudComic.isDriveAuthRequired,
+                            driveAccountEmail = cloudComic.driveAccountEmail,
+                            seriesTitle = cloudComic.seriesName.ifBlank { null }
+                        ),
+                        false
+                    )
+                }
+            },
+            onDownloadAndOpen = {
+                selectedCloudComic = null
+                BackgroundImportService.enqueue(
+                    context,
+                    BackgroundImportTask.DownloadOrUnpackCloudComic(
+                        comicId = cloudComic.id,
+                        comicTitle = cloudComic.title,
+                        openWhenReady = true
+                    )
+                )
+            },
+            onDismiss = { selectedCloudComic = null }
+        )
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

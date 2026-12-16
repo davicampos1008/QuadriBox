@@ -14,14 +14,8 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.data.archive.ComicArchiveEngine
-import com.example.data.local.QuadriBoxDatabase
-import com.example.data.local.ReaderPreferences
 import com.example.data.local.ReaderSettings
 import com.example.data.notifications.DownloadNotificationHelper
-import com.example.data.repository.ComicRepository
-import com.example.data.repository.DiscoveryRepository
-import com.example.data.repository.TrailDiscoveryRepository
 import com.example.ui.QuadriBoxApp
 import com.example.ui.theme.QuadriBoxTheme
 import com.example.ui.viewmodel.DiscoverViewModel
@@ -41,14 +35,13 @@ class MainActivity : ComponentActivity() {
 
         incomingUri = extractIncomingComicUri(intent)
 
-        val appContext = applicationContext
-        DownloadNotificationHelper.ensureChannel(appContext)
-        val database = QuadriBoxDatabase.getInstance(appContext)
-        val archiveEngine = ComicArchiveEngine(appContext)
-        val readerPreferences = ReaderPreferences(appContext)
-        val comicRepository = ComicRepository(appContext, database.comicDao(), archiveEngine, readerPreferences)
-        val discoveryRepository = DiscoveryRepository()
-        val trailRepository = TrailDiscoveryRepository(database.readingTrailDao(), discoveryRepository)
+        val app = QuadriBoxApplication.getInstance(applicationContext)
+        DownloadNotificationHelper.ensureChannel(applicationContext)
+
+        val comicRepository = app.comicRepository
+        val discoveryRepository = app.discoveryRepository
+        val trailRepository = app.trailRepository
+        val readerPreferences = app.readerPreferences
 
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -58,7 +51,7 @@ class MainActivity : ComponentActivity() {
                 modelClass.isAssignableFrom(TrailsViewModel::class.java) ->
                     TrailsViewModel(trailRepository, comicRepository, readerPreferences) as T
                 modelClass.isAssignableFrom(DriveViewModel::class.java) ->
-                    DriveViewModel(comicRepository, readerPreferences) as T
+                    DriveViewModel(applicationContext, comicRepository, readerPreferences) as T
                 modelClass.isAssignableFrom(DiscoverViewModel::class.java) ->
                     DiscoverViewModel(comicRepository, discoveryRepository, readerPreferences) as T
                 modelClass.isAssignableFrom(ReaderViewModel::class.java) ->

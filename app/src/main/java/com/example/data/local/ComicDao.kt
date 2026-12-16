@@ -24,11 +24,46 @@ interface ComicDao {
     @Query("SELECT * FROM comics WHERE driveFileId = :driveFileId LIMIT 1")
     suspend fun getComicByDriveFileId(driveFileId: String): ComicEntity?
 
+    @Query("SELECT * FROM comics WHERE remoteUrl = :remoteUrl LIMIT 1")
+    suspend fun getComicByRemoteUrl(remoteUrl: String): ComicEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertComic(comic: ComicEntity): Long
 
     @Update
     suspend fun updateComic(comic: ComicEntity)
+
+    @Query(
+        """
+        UPDATE comics
+        SET filePath = :filePath,
+            coverPath = COALESCE(:coverPath, coverPath),
+            fileSizeBytes = :fileSizeBytes,
+            totalPages = :totalPages,
+            format = :format,
+            isDownloaded = 1,
+            isCompressedBundle = 0
+        WHERE id = :comicId
+        """
+    )
+    suspend fun markComicDownloaded(
+        comicId: Long,
+        filePath: String,
+        coverPath: String?,
+        fileSizeBytes: Long,
+        totalPages: Int,
+        format: String
+    )
+
+    @Query(
+        """
+        UPDATE comics
+        SET filePath = '',
+            isDownloaded = 0
+        WHERE id = :comicId
+        """
+    )
+    suspend fun revertToCloudOnly(comicId: Long)
 
     @Query(
         """

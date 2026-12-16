@@ -23,6 +23,8 @@ enum class DetectedArchiveFormat {
     ZIP_CBZ,
     RAR4_CBR,
     PDF,
+    MOBI,
+    EPUB,
     RAR5_UNSUPPORTED,
     UNKNOWN
 }
@@ -53,6 +55,9 @@ class ComicArchiveEngine(private val context: Context) {
     val coversDir: File
         get() = File(context.filesDir, "covers").apply { mkdirs() }
 
+    val unpackStagingDir: File
+        get() = File(context.cacheDir, "unpack_staging").apply { mkdirs() }
+
     private val cbrCacheRoot: File
         get() = File(context.cacheDir, "cbr_pages").apply { mkdirs() }
 
@@ -77,9 +82,13 @@ class ComicArchiveEngine(private val context: Context) {
             }
         }
 
-        // ZIP signature: PK\x03\x04 or PK\x05\x06 or PK\x07\x08
+        // ZIP signature: PK\x03\x04 or PK\x05\x06 or PK\x07\x08 (also check if it is an EPUB)
         if (header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()) {
-            return DetectedArchiveFormat.ZIP_CBZ
+            return if (MobiEpubParser.isEpubArchive(file)) {
+                DetectedArchiveFormat.EPUB
+            } else {
+                DetectedArchiveFormat.ZIP_CBZ
+            }
         }
         // RAR signature: Rar!\x1a\x07
         if (read >= 7 &&
@@ -95,6 +104,10 @@ class ComicArchiveEngine(private val context: Context) {
             } else {
                 DetectedArchiveFormat.RAR4_CBR
             }
+        }
+        // MOBI / PRC / AZW PalmDB signature at offset 60
+        if (MobiEpubParser.isMobiHeader(file)) {
+            return DetectedArchiveFormat.MOBI
         }
         return DetectedArchiveFormat.UNKNOWN
     }
@@ -160,15 +173,35 @@ class ComicArchiveEngine(private val context: Context) {
                 )
             }
 
+            DetectedArchiveFormat.MOBI -> {
+                val targetDir = File(cbrCacheRoot, "mobi_${sha256Short(file.absolutePath)}")
+                val pages = MobiEpubParser.extractMobiToDir(file, targetDir)
+                IndexedComicArchive(
+                    format = detected,
+                    pageEntries = pages,
+                    extractedCbrDir = targetDir
+                )
+            }
+
+            DetectedArchiveFormat.EPUB -> {
+                val targetDir = File(cbrCacheRoot, "epub_${sha256Short(file.absolutePath)}")
+                val pages = MobiEpubParser.extractEpubToDir(file, targetDir)
+                IndexedComicArchive(
+                    format = detected,
+                    pageEntries = pages,
+                    extractedCbrDir = targetDir
+                )
+            }
+
             DetectedArchiveFormat.RAR5_UNSUPPORTED -> {
                 throw ComicArchiveException(
-                    "Este arquivo CBR usa compressão RAR5. Converta para CBZ, CBR (RAR4) ou PDF para leitura offline."
+                    "Este arquivo CBR/RAR usa compressão RAR5. Converta para CBZ, CBR (RAR4), PDF ou MOBI para leitura."
                 )
             }
 
             DetectedArchiveFormat.UNKNOWN -> {
                 throw ComicArchiveException(
-                    "Formato inválido. Escolha um arquivo .CBZ (ZIP), .CBR (RAR) ou .PDF válido."
+                    "Formato inválido. Escolha um arquivo .CBZ, .CBR, .PDF, .MOBI, .EPUB, .ZIP ou .RAR válido."
                 )
             }
         }
@@ -212,9 +245,13 @@ class ComicArchiveEngine(private val context: Context) {
     ): Bitmap? = loadPageBitmap(file, indexed, pageIndex, targetWidthPx = 220)
 
     fun clearCbrCacheFor(file: File) {
-        val keyDir = File(cbrCacheRoot, sha256Short(file.absolutePath))
-        if (keyDir.exists()) {
-            keyDir.deleteRecursively()
+        val hash = sha256Short(file.absolutePath)
+        listOf(
+            File(cbrCacheRoot, hash),
+            File(cbrCacheRoot, "mobi_$hash"),
+            File(cbrCacheRoot, "epub_$hash")
+        ).forEach { dir ->
+            if (dir.exists()) dir.deleteRecursively()
         }
     }
 
@@ -327,6 +364,11 @@ class ComicArchiveEngine(private val context: Context) {
                 DetectedArchiveFormat.PDF -> {
                     val pageIdx = entryName.toIntOrNull() ?: return null
                     renderPdfPage(file, pageIdx, targetWidthPx)
+                }
+
+                DetectedArchiveFormat.MOBI, DetectedArchiveFormat.EPUB -> {
+                    val dir = indexed.extractedCbrDir ?: return null
+                    MobiEpubParser.decodeExtractedEntry(dir, entryName, targetWidthPx)
                 }
 
                 else -> null

@@ -38,6 +38,7 @@ data class OnlineStreamRequest(
     val format: String = "CBZ",
     val archiveIdentifier: String? = null,
     val useDriveAuth: Boolean = false,
+    val driveAccountEmail: String? = null,
     val downloadableComic: OnlineDownloadableComic? = null,
     val directPageUrls: List<String>? = null,
     val mangaDexChapterId: String? = null,
@@ -94,7 +95,7 @@ class ReaderViewModel(
             activeStreamRequest = null
             val comic = comicRepository.getComic(comicId)
             if (comic == null) {
-                _state.value = ReaderLoadState.Error("Quadrinho não encontrado na coleção offline.")
+                _state.value = ReaderLoadState.Error("Quadrinho não encontrado na coleção.")
                 return@launch
             }
             val file = File(comic.filePath)
@@ -126,7 +127,7 @@ class ReaderViewModel(
                 prefetchAround(clampedPage)
             } catch (t: Throwable) {
                 _state.value = ReaderLoadState.Error(
-                    t.message ?: "Não foi possível abrir o arquivo CBR/CBZ."
+                    t.message ?: "Não foi possível abrir o arquivo CBR/CBZ/PDF/MOBI."
                 )
             }
         }
@@ -145,7 +146,7 @@ class ReaderViewModel(
             activeResolvedPageUrls = null
             try {
                 val authHeader = if (request.useDriveAuth) {
-                    val token = comicRepository.driveAccessToken.value.trim()
+                    val token = comicRepository.getDriveTokenForAccount(request.driveAccountEmail)
                     if (token.isNotBlank()) "Bearer $token" else null
                 } else null
 

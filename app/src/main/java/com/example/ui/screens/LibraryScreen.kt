@@ -103,7 +103,7 @@ fun LibraryScreen(
     androidExportFolderLabel: String? = null,
     onToggleTheme: () -> Unit,
     onRequestAndroidFolderAccess: () -> Unit = {},
-    onOpenReader: (Long) -> Unit,
+    onOpenComic: (ComicEntity) -> Unit,
     onPickComicFiles: () -> Unit,
     onGoToDriveTab: () -> Unit,
     onGoToDiscoverTab: (String?) -> Unit
@@ -168,10 +168,12 @@ fun LibraryScreen(
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = if (uiState.allComics.isEmpty()) {
-                                stringResource(R.string.library_subtitle)
-                            } else {
-                                "${uiState.allComics.size} HQ(s) offline • ${ComicMetadataParser.formatFileSize(uiState.totalStorageBytes)}"
+                            text = when {
+                                uiState.allComics.isEmpty() -> stringResource(R.string.library_subtitle)
+                                uiState.cloudOnlyCount > 0 ->
+                                    "${uiState.cloudOnlyCount} na nuvem (0 MB) • ${uiState.offlineCount} offline (${ComicMetadataParser.formatFileSize(uiState.totalStorageBytes)})"
+                                else ->
+                                    "${uiState.offlineCount} HQ(s) offline • ${ComicMetadataParser.formatFileSize(uiState.totalStorageBytes)}"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -294,7 +296,7 @@ fun LibraryScreen(
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             ContinueReadingHeroCard(
                                 comic = heroComic,
-                                onContinue = { onOpenReader(heroComic.id) },
+                                onContinue = { onOpenComic(heroComic) },
                                 onFindNextVolumes = { viewModel.openNextVolumesSearch(heroComic) }
                             )
                         }
@@ -327,16 +329,18 @@ fun LibraryScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                             },
-                            label = { Text("Por Série") },
+                            label = { Text("Por Pasta/Série") },
                             modifier = Modifier.testTag("library_group_series_chip")
                         )
                     }
                 }
 
-                // Comics Grid (Grouped by Series or Flat)
+                // Comics Grid (Grouped by Folder/Series or Flat)
                 if (uiState.filteredComics.isNotEmpty()) {
                     if (uiState.groupBySeries) {
-                        val grouped = uiState.filteredComics.groupBy { it.seriesName.ifBlank { "Avulsos" } }
+                        val grouped = uiState.filteredComics.groupBy {
+                            it.folderPath.ifBlank { it.seriesName }.ifBlank { "Avulsos" }
+                        }
                         grouped.forEach { (seriesName, itemsInSeries) ->
                             item(span = { GridItemSpan(maxLineSpan) }, key = "series_header_$seriesName") {
                                 Row(
@@ -355,7 +359,7 @@ fun LibraryScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                     Text(
-                                        text = "${itemsInSeries.size} vol.",
+                                        text = "${itemsInSeries.size} item(ns)",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.secondary
                                     )
@@ -364,7 +368,7 @@ fun LibraryScreen(
                             items(itemsInSeries, key = { it.id }) { comic ->
                                 ComicCoverCard(
                                     comic = comic,
-                                    onOpenReader = { onOpenReader(comic.id) },
+                                    onOpenReader = { onOpenComic(comic) },
                                     onToggleFavorite = { viewModel.toggleFavorite(comic) },
                                     onSearchCover = { viewModel.openCoverSearch(comic) },
                                     onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
@@ -378,7 +382,7 @@ fun LibraryScreen(
                         items(uiState.filteredComics, key = { it.id }) { comic ->
                             ComicCoverCard(
                                 comic = comic,
-                                onOpenReader = { onOpenReader(comic.id) },
+                                onOpenReader = { onOpenComic(comic) },
                                 onToggleFavorite = { viewModel.toggleFavorite(comic) },
                                 onSearchCover = { viewModel.openCoverSearch(comic) },
                                 onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
@@ -520,7 +524,7 @@ private fun LibraryOnlineSearchCard(
                 )
             }
             Text(
-                text = "Veja capas e prévias de HQs e mangás disponíveis para ler agora ou baixar (.CBZ, .CBR e .PDF) direto no QuadriBox — sem sair do app.",
+                text = "Veja capas e prévias de HQs e mangás disponíveis para ler agora ou baixar (.CBZ, .CBR, .PDF, .MOBI e .EPUB) direto no QuadriBox — sem sair do app.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -720,7 +724,7 @@ private fun EmptyLibraryShowcase(
                             .padding(14.dp)
                     ) {
                         Text(
-                            text = "CBR • CBZ • PDF",
+                            text = "CBR • CBZ • PDF • MOBI • EPUB • ZIP",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onPrimary,
                             fontWeight = FontWeight.Bold,

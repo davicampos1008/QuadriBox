@@ -13,7 +13,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ReadingTrailEntity::class,
         ReadingTrailStepEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class QuadriBoxDatabase : RoomDatabase() {
@@ -66,6 +66,18 @@ abstract class QuadriBoxDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `comics` ADD COLUMN `isDownloaded` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `comics` ADD COLUMN `remoteUrl` TEXT")
+                db.execSQL("ALTER TABLE `comics` ADD COLUMN `folderPath` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `comics` ADD COLUMN `thumbnailUrl` TEXT")
+                db.execSQL("ALTER TABLE `comics` ADD COLUMN `driveAccountEmail` TEXT")
+                db.execSQL("ALTER TABLE `comics` ADD COLUMN `isDriveAuthRequired` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `comics` ADD COLUMN `isCompressedBundle` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): QuadriBoxDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -73,7 +85,7 @@ abstract class QuadriBoxDatabase : RoomDatabase() {
                     QuadriBoxDatabase::class.java,
                     "quadribox_offline.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }

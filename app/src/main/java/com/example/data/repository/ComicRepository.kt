@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import com.example.data.archive.ComicArchiveEngine
 import com.example.data.archive.ComicArchiveException
 import com.example.data.archive.ComicMetadataParser
+import com.example.data.archive.ComicUnpacker
 import com.example.data.archive.DetectedArchiveFormat
 import com.example.data.archive.SmartFolderMatcher
 import com.example.data.local.ComicDao
@@ -51,6 +52,12 @@ data class BatchImportResult(
     val foldersScanned: Int
 )
 
+data class MaterializedComicResult(
+    val primaryComicId: Long,
+    val unpackedCount: Int,
+    val summary: String
+)
+
 class ComicRepository(
     private val context: Context,
     private val comicDao: ComicDao,
@@ -58,18 +65,607 @@ class ComicRepository(
     private val readerPreferences: ReaderPreferences
 ) {
     private val smartStorage = SmartStorageManager(context)
+    private val driveScanner = DriveCatalogScanner(comicDao)
 
     val allComicsFlow: Flow<List<ComicEntity>> = comicDao.observeAllComics()
 
     private val _activeTransfers = MutableStateFlow<Map<String, ActiveTransfer>>(emptyMap())
     val activeTransfers: StateFlow<Map<String, ActiveTransfer>> = _activeTransfers.asStateFlow()
 
-    // Session-scoped OAuth2 Bearer token for Google Drive REST API v3 (never logged or written to disk)
+    // Session-scoped OAuth2 Bearer tokens per Google account (never logged or written to disk)
     private val _driveAccessToken = MutableStateFlow("")
     val driveAccessToken: StateFlow<String> = _driveAccessToken.asStateFlow()
 
+    private val _activeDriveAccountEmail = MutableStateFlow<String?>(null)
+    val activeDriveAccountEmail: StateFlow<String?> = _activeDriveAccountEmail.asStateFlow()
+
+    private val accountTokens = mutableMapOf<String, String>()
+
     fun setDriveAccessToken(token: String) {
-        _driveAccessToken.value = token.trim()
+        val clean = token.trim().removePrefix("Bearer ").trim()
+        _driveAccessToken.value = clean
+        _activeDriveAccountEmail.value?.let { email ->
+            if (clean.isNotBlank()) accountTokens[email.lowercase()] = clean
+        }
+    }
+
+    fun setDriveAccountToken(email: String?, token: String) {
+        val clean = token.trim().removePrefix("Bearer ").trim()
+        _driveAccessToken.value = clean
+        val cleanEmail = email?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanEmail != null) {
+            _activeDriveAccountEmail.value = cleanEmail
+            if (clean.isNotBlank()) {
+                accountTokens[cleanEmail.lowercase()] = clean
+            }
+        }
+    }
+
+    fun getDriveTokenForAccount(accountEmail: String?): String {
+        val key = accountEmail?.trim()?.lowercase()
+        if (!key.isNullOrBlank()) {
+            accountTokens[key]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return _driveAccessToken.value.trim()
+    }
+
+    fun removeDriveAccountToken(email: String) {
+        accountTokens.remove(email.trim().lowercase())
+        if (_activeDriveAccountEmail.value.equals(email.trim(), ignoreCase = true)) {
+            val nextEntry = accountTokens.entries.firstOrNull()
+            _activeDriveAccountEmail.value = nextEntry?.key
+            _driveAccessToken.value = nextEntry?.value.orEmpty()
+        }
+    }
+
+    suspend fun browseDriveFolder(
+        parentFolderId: String,
+        searchTerm: String = "",
+        accountEmail: String? = null
+    ): Result<DriveBrowseResult> {
+        val token = getDriveTokenForAccount(accountEmail)
+        return driveScanner.browseDriveFolder(token, parentFolderId, searchTerm)
+    }
+
+    suspend fun catalogDriveApiFolderRecursiveOnline(
+        folderId: String,
+        folderName: String,
+        accountEmail: String?,
+        onProgress: (statusText: String, progress: Float) -> Unit = { _, _ -> }
+    ): Result<BatchImportResult> {
+        val token = getDriveTokenForAccount(accountEmail)
+        return driveScanner.catalogDriveApiFolderRecursiveOnline(
+            accessToken = token,
+            folderId = folderId,
+            folderName = folderName,
+            accountEmail = accountEmail ?: _activeDriveAccountEmail.value,
+            onProgress = onProgress
+        )
+    }
+
+    /**
+     * Online-only cataloging for a shared Google Drive folder link OR single file/archive link.
+     * - For Drive folders: scans ALL nested subfolders & formats (.CBR, .CBZ, .PDF, .MOBI, .EPUB, .ZIP, .RAR)
+     *   and registers EVERY title in the app with 0 MB downloaded!
+     * - Uses authenticated Drive API v3 automatically when a Google account is connected (works on private folders!),
+     *   falling back to enhanced public Drive HTML/metadata parsing for anonymous public links.
+     */
+    suspend fun catalogFromDriveLinkOrFolderOnline(
+        rawLink: String,
+        onProgress: (statusText: String, progress: Float) -> Unit = { _, _ -> }
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val trimmed = rawLink.trim()
+        val folderId = extractDriveFolderId(trimmed)
+        if (folderId != null) {
+            val token = _driveAccessToken.value.trim()
+            val email = _activeDriveAccountEmail.value
+            val batchRes = if (token.isNotBlank()) {
+                val apiAttempt = driveScanner.catalogDriveApiFolderRecursiveOnline(
+                    accessToken = token,
+                    folderId = folderId,
+                    folderName = "Pasta do Drive",
+                    accountEmail = email,
+                    onProgress = onProgress
+                )
+                if (apiAttempt.isSuccess) apiAttempt else driveScanner.catalogPublicDriveFolderLinkRecursiveOnline(folderId, onProgress)
+            } else {
+                driveScanner.catalogPublicDriveFolderLinkRecursiveOnline(folderId, onProgress)
+            }
+            return@withContext batchRes.map { batch ->
+                val fText = if (batch.foldersScanned > 1) "${batch.foldersScanned} pastas/subpastas" else "1 pasta"
+                if (batch.importedCount > 0) {
+                    "${batch.importedCount} título(s) catalogados online ($fText) sem ocupar memória! Toque em qualquer HQ para abrir."
+                } else {
+                    "Todos os ${batch.skippedCount} títulos encontrados já estavam na sua estante ($fText)."
+                }
+            }
+        }
+
+        // Single Google Drive file link: check if it's actually a folder via Drive API, or catalog the file online!
+        val fileId = extractDriveFileId(trimmed)
+        if (fileId != null) {
+            val token = _driveAccessToken.value.trim()
+            val email = _activeDriveAccountEmail.value
+            if (token.isNotBlank()) {
+                val meta = runCatching {
+                    NetworkModule.googleDriveApi.getFileMetadata("Bearer $token", fileId)
+                }.getOrNull()
+                if (meta != null) {
+                    if (meta.isFolder) {
+                        val batchRes = driveScanner.catalogDriveApiFolderRecursiveOnline(
+                            accessToken = token,
+                            folderId = meta.id,
+                            folderName = meta.name,
+                            accountEmail = email,
+                            onProgress = onProgress
+                        )
+                        return@withContext batchRes.map { batch ->
+                            "\"${meta.name}\": ${batch.importedCount} título(s) catalogados online (${batch.foldersScanned} pastas) sem ocupar memória!"
+                        }
+                    }
+                    val existing = comicDao.getComicByDriveFileId(meta.id)
+                    if (existing != null) {
+                        return@withContext Result.success("\"${existing.title}\" já está na sua estante!")
+                    }
+                    val fmt = ComicMetadataParser.extractFormatFromNameOrMime(meta.name, meta.mimeType) ?: "CBZ"
+                    val parsed = ComicMetadataParser.parseFilename(meta.name)
+                    val entity = ComicEntity(
+                        title = parsed.title,
+                        seriesName = parsed.seriesName,
+                        volumeNumber = parsed.volumeNumber,
+                        format = fmt,
+                        filePath = "",
+                        fileSizeBytes = meta.sizeBytes,
+                        sourceLabel = if (email != null) "Drive (${email.substringBefore('@')})" else "Google Drive (Online)",
+                        driveFileId = meta.id,
+                        addedAt = System.currentTimeMillis(),
+                        isDownloaded = false,
+                        remoteUrl = "https://www.googleapis.com/drive/v3/files/${meta.id}?alt=media",
+                        folderPath = "Google Drive",
+                        thumbnailUrl = meta.thumbnailLink,
+                        driveAccountEmail = email,
+                        isDriveAuthRequired = true,
+                        isCompressedBundle = fmt == "ZIP" || fmt == "RAR"
+                    )
+                    comicDao.insertComic(entity)
+                    return@withContext Result.success("\"${entity.title}\" ($fmt) adicionado online! Toque nele na estante para abrir ou descompactar.")
+                }
+            }
+
+            // Anonymous single Drive file link: catalog online immediately with zero memory used
+            val existing = comicDao.getComicByDriveFileId(fileId)
+            if (existing != null) {
+                return@withContext Result.success("\"${existing.title}\" já está na sua estante!")
+            }
+            onProgress("Verificando informações do arquivo no Drive…", -1f)
+            val downloadUrl = "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t"
+            val probedName = probeRemoteFilename(downloadUrl) ?: "Quadrinho Drive ($fileId).cbz"
+            val fmt = ComicMetadataParser.extractFormatFromNameOrMime(probedName) ?: "CBZ"
+            val parsed = ComicMetadataParser.parseFilename(probedName)
+            val entity = ComicEntity(
+                title = parsed.title,
+                seriesName = parsed.seriesName,
+                volumeNumber = parsed.volumeNumber,
+                format = fmt,
+                filePath = "",
+                sourceLabel = "Drive Link (Online)",
+                driveFileId = fileId,
+                addedAt = System.currentTimeMillis(),
+                isDownloaded = false,
+                remoteUrl = downloadUrl,
+                folderPath = "Link do Drive",
+                thumbnailUrl = "https://drive.google.com/thumbnail?id=$fileId&sz=w400",
+                driveAccountEmail = null,
+                isDriveAuthRequired = false,
+                isCompressedBundle = fmt == "ZIP" || fmt == "RAR"
+            )
+            comicDao.insertComic(entity)
+            return@withContext Result.success("\"${entity.title}\" ($fmt) adicionado online sem ocupar memória! Toque para abrir.")
+        }
+
+        // Direct HTTPS archive/comic URL (non-Drive): catalog online without downloading upfront!
+        if (NetworkModule.isSafeHttpsUrl(trimmed)) {
+            val existing = comicDao.getComicByRemoteUrl(trimmed)
+            if (existing != null) {
+                return@withContext Result.success("\"${existing.title}\" já está catalogado na estante!")
+            }
+            val rawName = Uri.parse(trimmed).lastPathSegment?.substringAfterLast('/').orEmpty()
+                .ifBlank { probeRemoteFilename(trimmed) ?: "Quadrinho Online.cbz" }
+            val fmt = ComicMetadataParser.extractFormatFromNameOrMime(rawName) ?: "CBZ"
+            val parsed = ComicMetadataParser.parseFilename(rawName)
+            val entity = ComicEntity(
+                title = parsed.title,
+                seriesName = parsed.seriesName,
+                volumeNumber = parsed.volumeNumber,
+                format = fmt,
+                filePath = "",
+                sourceLabel = "Link Online",
+                driveFileId = null,
+                addedAt = System.currentTimeMillis(),
+                isDownloaded = false,
+                remoteUrl = trimmed,
+                folderPath = "Links Online",
+                isCompressedBundle = fmt == "ZIP" || fmt == "RAR"
+            )
+            comicDao.insertComic(entity)
+            return@withContext Result.success("\"${entity.title}\" ($fmt) catalogado online! Toque para ler ou baixar.")
+        }
+
+        Result.failure(
+            ComicArchiveException("Link inválido. Cole um link de pasta ou arquivo do Google Drive, ou um link HTTPS direto.")
+        )
+    }
+
+    /**
+     * Imports a local/SAF URI and automatically unpacks .ZIP/.RAR compressed bundles
+     * containing multiple .CBR, .CBZ, .PDF, .MOBI, or .EPUB files inside.
+     */
+    suspend fun importFromUriWithUnpack(
+        uri: Uri,
+        sourceLabel: String = "Google Drive / Local",
+        overrideSeries: String? = null,
+        onProgress: (String) -> Unit = {}
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val displayName = resolveDisplayName(uri) ?: "quadrinho_${System.currentTimeMillis()}.cbz"
+        onProgress("Copiando \"$displayName\"…")
+        runCatching {
+            val tempFile = File(archiveEngine.comicsDir, "import_${UUID.randomUUID()}.tmp")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output, bufferSize = 32 * 1024)
+                }
+            } ?: throw ComicArchiveException("Não foi possível ler o arquivo selecionado.")
+
+            importTempFileOrUnpackBundle(
+                tempFile = tempFile,
+                originalFileName = displayName,
+                sourceLabel = sourceLabel,
+                driveFileId = null,
+                overrideSeries = overrideSeries,
+                applyExternalDestinationSync = false,
+                onProgress = onProgress
+            ).size
+        }
+    }
+
+    /**
+     * Scans a local Android SAF folder + ALL nested subfolders (up to depth 10) for every
+     * .CBR, .CBZ, .PDF, .MOBI, .EPUB, .ZIP, and .RAR file, automatically unpacking compressed bundles.
+     */
+    suspend fun importFolderTreeWithUnpack(
+        treeUri: Uri,
+        onProgress: (title: String, status: String, progress: Float) -> Unit = { _, _, _ -> }
+    ): Result<BatchImportResult> = withContext(Dispatchers.IO) {
+        onProgress("Varrendo pasta e subpastas…", "Procurando CBR, CBZ, PDF, MOBI, EPUB, ZIP e RAR…", -1f)
+        runCatching {
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val comicDocs = mutableListOf<Triple<Uri, String, String?>>()
+            var foldersScanned = 1
+            collectComicDocsFromTree(
+                treeUri = treeUri,
+                parentDocId = rootDocId,
+                currentFolderName = null,
+                results = comicDocs,
+                maxDepth = 10,
+                onFolderEntered = {
+                    foldersScanned++
+                    onProgress("Varrendo pastas ($foldersScanned)", "${comicDocs.size} arquivo(s) encontrado(s)…", -1f)
+                }
+            )
+            if (comicDocs.isEmpty()) {
+                throw ComicArchiveException(
+                    "Nenhum arquivo CBR, CBZ, PDF, MOBI, EPUB, ZIP ou RAR encontrado nesta pasta. " +
+                        "Se quiser importar do Google Drive, conecte sua conta na aba Drive para navegar em todas as pastas!"
+                )
+            }
+
+            var importedCount = 0
+            var skippedCount = 0
+            comicDocs.forEachIndexed { index, (docUri, name, subFolderName) ->
+                val pct = (index + 1).toFloat() / comicDocs.size.toFloat()
+                onProgress(
+                    "Importando ${index + 1}/${comicDocs.size}",
+                    "$name ($foldersScanned pastas)",
+                    pct
+                )
+                val res = importFromUriWithUnpack(
+                    uri = docUri,
+                    sourceLabel = "Pasta Local",
+                    overrideSeries = subFolderName,
+                    onProgress = { subStatus -> onProgress(name, subStatus, pct) }
+                )
+                res.onSuccess { added -> importedCount += added }
+                    .onFailure { skippedCount++ }
+            }
+            BatchImportResult(
+                importedCount = importedCount,
+                skippedCount = skippedCount,
+                foldersScanned = foldersScanned
+            )
+        }
+    }
+
+    /**
+     * Downloads an online-cataloged comic on demand when the user taps to open it.
+     * If it turns out to be a compressed .ZIP/.RAR bundle containing nested HQs, automatically
+     * unpacks ALL HQs inside, imports them, removes the placeholder bundle, and returns the first HQ ID.
+     */
+    suspend fun materializeCloudComicOnDemand(
+        comicId: Long,
+        onProgress: (statusText: String, progress: Float) -> Unit = { _, _ -> }
+    ): Result<MaterializedComicResult> = withContext(Dispatchers.IO) {
+        val comic = comicDao.getComicById(comicId)
+            ?: return@withContext Result.failure(ComicArchiveException("HQ não encontrada no catálogo."))
+
+        if (!comic.isCloudOnly && File(comic.filePath).exists()) {
+            return@withContext Result.success(
+                MaterializedComicResult(comic.id, 1, "\"${comic.title}\" já está pronta offline.")
+            )
+        }
+
+        val url = comic.remoteUrl?.takeIf { NetworkModule.isSafeHttpsUrl(it) }
+            ?: comic.driveFileId?.let { id ->
+                if (comic.isDriveAuthRequired) {
+                    "https://www.googleapis.com/drive/v3/files/$id?alt=media"
+                } else {
+                    "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+                }
+            }
+            ?: return@withContext Result.failure(ComicArchiveException("Link de origem indisponível para esta HQ."))
+
+        val authHeader = if (comic.isDriveAuthRequired) {
+            val token = getDriveTokenForAccount(comic.driveAccountEmail)
+            if (token.isBlank()) {
+                return@withContext Result.failure(
+                    ComicArchiveException(
+                        "Reconecte a conta ${comic.driveAccountEmail ?: "do Google Drive"} na aba Drive para baixar esta HQ."
+                    )
+                )
+            }
+            "Bearer $token"
+        } else {
+            val token = getDriveTokenForAccount(comic.driveAccountEmail)
+            if (token.isNotBlank() && url.contains("googleapis.com")) "Bearer $token" else null
+        }
+
+        val transferKey = "cloud_dl_${comic.id}"
+        onProgress("Baixando \"${comic.title}\"…", 0f)
+        updateTransfer(transferKey, comic.title, 0f, "Baixando sob demanda…")
+
+        val tempFile = File(archiveEngine.comicsDir, "cloud_${UUID.randomUUID()}.tmp")
+        try {
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("User-Agent", "QuadriBox/1.2 (Android Comic Reader)")
+                .header("Accept", "*/*")
+            if (!authHeader.isNullOrBlank()) {
+                reqBuilder.header("Authorization", authHeader)
+            }
+
+            var resolvedName = "${comic.title}.${comic.format.lowercase()}"
+            NetworkModule.okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val hint = when {
+                        response.code == 401 || response.code == 403 ->
+                            "Permissão expirada ou acesso negado (HTTP ${response.code}). Reconecte sua conta na aba Drive."
+                        else ->
+                            "Erro ao baixar da nuvem (HTTP ${response.code})."
+                    }
+                    throw ComicArchiveException(hint)
+                }
+                extractFilenameFromHeader(response.header("Content-Disposition"))?.let { resolvedName = it }
+                val contentType = response.header("Content-Type").orEmpty().lowercase()
+                if (contentType.contains("text/html")) {
+                    throw ComicArchiveException(
+                        "O Google Drive exigiu login para este arquivo. Conecte sua conta na aba Drive e tente novamente."
+                    )
+                }
+                val body = response.body ?: throw ComicArchiveException("Arquivo vazio na resposta do servidor.")
+                val totalBytes = body.contentLength()
+                var downloaded = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            val pct = if (totalBytes > 0L) (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else -1f
+                            val label = if (totalBytes > 0L) {
+                                "${ComicMetadataParser.formatFileSize(downloaded)} / ${ComicMetadataParser.formatFileSize(totalBytes)}"
+                            } else {
+                                "Baixado ${ComicMetadataParser.formatFileSize(downloaded)}…"
+                            }
+                            onProgress(label, pct)
+                            updateTransfer(transferKey, comic.title, pct, label)
+                        }
+                    }
+                }
+            }
+
+            // Detect magic bytes & check if this is a compressed folder bundle (.ZIP / .RAR with nested HQs)
+            val detected = archiveEngine.detectArchiveFormat(tempFile)
+            if (ComicUnpacker.isCompressedComicBundle(tempFile, detected)) {
+                onProgress("Descompactando pasta compactada…", -1f)
+                updateTransfer(transferKey, comic.title, -1f, "Descompactando HQs internas…")
+                val unpacked = ComicUnpacker.unpackBundle(
+                    archiveFile = tempFile,
+                    detectedFormat = detected,
+                    stagingRoot = archiveEngine.unpackStagingDir,
+                    parentSeriesHint = comic.seriesName.ifBlank { comic.title },
+                    onProgress = { count, entryName ->
+                        onProgress("Descompactado #$count: $entryName", -1f)
+                    }
+                )
+                tempFile.delete()
+                if (unpacked.isEmpty()) {
+                    throw ComicArchiveException("Nenhuma HQ legível encontrada dentro deste pacote compactado.")
+                }
+
+                val savedIds = mutableListOf<Long>()
+                unpacked.forEachIndexed { idx, candidate ->
+                    onProgress(
+                        "Importando ${idx + 1}/${unpacked.size}: ${candidate.originalName}",
+                        (idx + 1).toFloat() / unpacked.size.toFloat()
+                    )
+                    runCatching {
+                        finalizeImportedFile(
+                            tempFile = candidate.file,
+                            originalFileName = candidate.originalName,
+                            sourceLabel = "${comic.sourceLabel} (Descompactado)",
+                            driveFileId = null,
+                            overrideSeries = candidate.subfolderSeries ?: comic.seriesName,
+                            applyExternalDestinationSync = false
+                        )
+                    }.onSuccess { savedIds.add(it.comic.id) }
+                }
+                if (savedIds.isEmpty()) {
+                    throw ComicArchiveException("Os arquivos dentro do pacote compactado não puderam ser abertos.")
+                }
+                // Remove placeholder bundle row now that its unpacked comics are on the shelf
+                comicDao.deleteComicById(comic.id)
+                return@withContext Result.success(
+                    MaterializedComicResult(
+                        primaryComicId = savedIds.first(),
+                        unpackedCount = savedIds.size,
+                        summary = "Pacote descompactado! ${savedIds.size} HQ(s) extraídas e prontas para leitura."
+                    )
+                )
+            }
+
+            // Standard single comic/ebook (.CBZ, .CBR, .PDF, .MOBI, .EPUB)
+            val formatLabel = formatLabelForDetected(detected)
+                ?: throw ComicArchiveException("Formato de arquivo não suportado (${detected.name}).")
+
+            val (seriesDir, _) = smartStorage.resolveAppSeriesFolder(
+                comicsRoot = archiveEngine.comicsDir,
+                seriesName = comic.seriesName.ifBlank { comic.title }
+            )
+            val ext = extensionForFormat(formatLabel)
+            val safeBase = SmartFolderMatcher.sanitizeFolderName(comic.title).take(48).ifBlank { "quadrinho" }
+            val finalFile = File(seriesDir, "${safeBase}_${UUID.randomUUID().toString().take(6)}.$ext")
+            if (!tempFile.renameTo(finalFile)) {
+                tempFile.copyTo(finalFile, overwrite = true)
+                tempFile.delete()
+            }
+
+            onProgress("Extraindo capa e páginas…", 0.95f)
+            val (coverPath, totalPages) = try {
+                archiveEngine.extractCoverImage(finalFile)
+            } catch (t: Throwable) {
+                finalFile.delete()
+                throw t
+            }
+
+            comicDao.markComicDownloaded(
+                comicId = comic.id,
+                filePath = finalFile.absolutePath,
+                coverPath = coverPath,
+                fileSizeBytes = finalFile.length(),
+                totalPages = totalPages,
+                format = formatLabel
+            )
+            Result.success(
+                MaterializedComicResult(
+                    primaryComicId = comic.id,
+                    unpackedCount = 1,
+                    summary = "\"${comic.title}\" ($formatLabel) pronta para leitura!"
+                )
+            )
+        } catch (t: Throwable) {
+            if (tempFile.exists()) tempFile.delete()
+            Result.failure(t)
+        } finally {
+            removeTransfer(transferKey)
+        }
+    }
+
+    private suspend fun importTempFileOrUnpackBundle(
+        tempFile: File,
+        originalFileName: String,
+        sourceLabel: String,
+        driveFileId: String?,
+        overrideSeries: String?,
+        applyExternalDestinationSync: Boolean,
+        onProgress: (String) -> Unit
+    ): List<SavedComicResult> {
+        val detected = archiveEngine.detectArchiveFormat(tempFile)
+        if (ComicUnpacker.isCompressedComicBundle(tempFile, detected)) {
+            onProgress("Descompactando \"$originalFileName\"…")
+            val candidates = ComicUnpacker.unpackBundle(
+                archiveFile = tempFile,
+                detectedFormat = detected,
+                stagingRoot = archiveEngine.unpackStagingDir,
+                parentSeriesHint = overrideSeries ?: ComicMetadataParser.parseFilename(originalFileName).seriesName,
+                onProgress = { count, name -> onProgress("Descompactando #$count: $name") }
+            )
+            tempFile.delete()
+            if (candidates.isEmpty()) {
+                throw ComicArchiveException("O arquivo compactado \"$originalFileName\" não contém HQs válidas.")
+            }
+            val savedList = mutableListOf<SavedComicResult>()
+            for (candidate in candidates) {
+                runCatching {
+                    finalizeImportedFile(
+                        tempFile = candidate.file,
+                        originalFileName = candidate.originalName,
+                        sourceLabel = "$sourceLabel (Descompactado)",
+                        driveFileId = null,
+                        overrideSeries = candidate.subfolderSeries ?: overrideSeries,
+                        applyExternalDestinationSync = applyExternalDestinationSync
+                    )
+                }.onSuccess { savedList.add(it) }
+                    .onFailure { candidate.file.delete() }
+            }
+            if (savedList.isEmpty()) {
+                throw ComicArchiveException("Nenhuma HQ interna de \"$originalFileName\" pôde ser importada.")
+            }
+            return savedList
+        }
+
+        val saved = finalizeImportedFile(
+            tempFile = tempFile,
+            originalFileName = originalFileName,
+            sourceLabel = sourceLabel,
+            driveFileId = driveFileId,
+            overrideSeries = overrideSeries?.takeIf { it.isNotBlank() },
+            applyExternalDestinationSync = applyExternalDestinationSync
+        )
+        return listOf(saved)
+    }
+
+    private fun probeRemoteFilename(url: String): String? {
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .head()
+                .header("User-Agent", "QuadriBox/1.2 (Android Comic Reader)")
+                .build()
+            NetworkModule.okHttpClient.newCall(req).execute().use { resp ->
+                extractFilenameFromHeader(resp.header("Content-Disposition"))
+            }
+        }.getOrNull()
+    }
+
+    private fun formatLabelForDetected(detected: DetectedArchiveFormat): String? = when (detected) {
+        DetectedArchiveFormat.ZIP_CBZ -> "CBZ"
+        DetectedArchiveFormat.RAR4_CBR -> "CBR"
+        DetectedArchiveFormat.PDF -> "PDF"
+        DetectedArchiveFormat.MOBI -> "MOBI"
+        DetectedArchiveFormat.EPUB -> "EPUB"
+        DetectedArchiveFormat.RAR5_UNSUPPORTED -> throw ComicArchiveException(
+            "Este arquivo CBR/RAR usa compressão RAR5 (não suportada). Use CBZ, CBR (RAR4), PDF, MOBI ou EPUB."
+        )
+        DetectedArchiveFormat.UNKNOWN -> null
+    }
+
+    private fun extensionForFormat(formatLabel: String): String = when (formatLabel.uppercase()) {
+        "CBR" -> "cbr"
+        "PDF" -> "pdf"
+        "MOBI" -> "mobi"
+        "EPUB" -> "epub"
+        else -> "cbz"
     }
 
     fun observeComic(comicId: Long): Flow<ComicEntity?> = comicDao.observeComicById(comicId)
@@ -928,17 +1524,36 @@ class ComicRepository(
     }
 
     suspend fun deleteComic(comic: ComicEntity) = withContext(Dispatchers.IO) {
+        deleteLocalFileForComic(comic)
         comicDao.deleteComicById(comic.id)
-        val file = File(comic.filePath)
-        archiveEngine.clearCbrCacheFor(file)
-        if (file.exists() && file.canonicalPath.startsWith(archiveEngine.comicsDir.canonicalPath)) {
-            file.delete()
-        }
         comic.coverPath?.let { cover ->
             val coverFile = File(cover)
             if (coverFile.exists() && coverFile.canonicalPath.startsWith(archiveEngine.coversDir.canonicalPath)) {
                 coverFile.delete()
             }
+        }
+    }
+
+    /**
+     * Frees local device memory for a downloaded comic while keeping its cloud title in the
+     * catalog (if it came from Google Drive or a remote link), or deletes it if purely local.
+     */
+    suspend fun freeLocalStorageForComic(comic: ComicEntity) = withContext(Dispatchers.IO) {
+        deleteLocalFileForComic(comic)
+        val hasRemoteSource = !comic.remoteUrl.isNullOrBlank() || !comic.driveFileId.isNullOrBlank()
+        if (hasRemoteSource) {
+            comicDao.revertToCloudOnly(comic.id)
+        } else {
+            comicDao.deleteComicById(comic.id)
+        }
+    }
+
+    private fun deleteLocalFileForComic(comic: ComicEntity) {
+        if (comic.filePath.isBlank()) return
+        val file = File(comic.filePath)
+        archiveEngine.clearCbrCacheFor(file)
+        if (file.exists() && file.canonicalPath.startsWith(archiveEngine.comicsDir.canonicalPath)) {
+            file.delete()
         }
     }
 
@@ -1059,13 +1674,15 @@ class ComicRepository(
             DetectedArchiveFormat.ZIP_CBZ -> "CBZ"
             DetectedArchiveFormat.RAR4_CBR -> "CBR"
             DetectedArchiveFormat.PDF -> "PDF"
+            DetectedArchiveFormat.MOBI -> "MOBI"
+            DetectedArchiveFormat.EPUB -> "EPUB"
             DetectedArchiveFormat.RAR5_UNSUPPORTED -> {
                 tempFile.delete()
-                throw ComicArchiveException("Este CBR usa RAR5 (não suportado). Use arquivos CBZ, CBR (RAR4) ou PDF.")
+                throw ComicArchiveException("Este CBR/RAR usa RAR5 (não suportado). Use arquivos CBZ, CBR (RAR4), PDF, MOBI ou EPUB.")
             }
             DetectedArchiveFormat.UNKNOWN -> {
                 tempFile.delete()
-                throw ComicArchiveException("Download bloqueado por segurança: arquivo não é um CBZ, CBR ou PDF válido.")
+                throw ComicArchiveException("Download bloqueado por segurança: arquivo não é um CBZ, CBR, PDF, MOBI ou EPUB válido.")
             }
         }
 
@@ -1078,11 +1695,7 @@ class ComicRepository(
             comicsRoot = archiveEngine.comicsDir,
             seriesName = finalSeries
         )
-        val ext = when (formatLabel) {
-            "CBR" -> "cbr"
-            "PDF" -> "pdf"
-            else -> "cbz"
-        }
+        val ext = extensionForFormat(formatLabel)
         val safeBase = SmartFolderMatcher.sanitizeFolderName(finalTitle)
             .take(48)
             .ifBlank { "quadrinho" }
@@ -1231,8 +1844,8 @@ class ComicRepository(
                         onFolderEntered = onFolderEntered
                     )
                 } else {
-                    val lower = name.lowercase()
-                    if (lower.endsWith(".cbz") || lower.endsWith(".cbr") || lower.endsWith(".pdf")) {
+                    val detectedFormat = ComicMetadataParser.extractFormatFromNameOrMime(name, mime)
+                    if (detectedFormat != null) {
                         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                         results.add(Triple(docUri, name, currentFolderName))
                     }

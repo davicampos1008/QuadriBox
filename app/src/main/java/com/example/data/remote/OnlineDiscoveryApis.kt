@@ -166,25 +166,39 @@ interface GoogleDriveApi {
     suspend fun listComicFiles(
         @Header("Authorization") authorization: String,
         @Query("q") query: String,
-        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType,size,modifiedTime,thumbnailLink)",
-        @Query("orderBy") orderBy: String = "modifiedTime desc",
-        @Query("pageSize") pageSize: Int = 100,
-        @Query("pageToken") pageToken: String? = null
+        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType,size,modifiedTime,thumbnailLink,parents)",
+        @Query("orderBy") orderBy: String = "folder,name",
+        @Query("pageSize") pageSize: Int = 200,
+        @Query("pageToken") pageToken: String? = null,
+        @Query("supportsAllDrives") supportsAllDrives: Boolean = true,
+        @Query("includeItemsFromAllDrives") includeItemsFromAllDrives: Boolean = true
     ): DriveFilesResponse
 
     @GET("drive/v3/files")
     suspend fun listFolders(
         @Header("Authorization") authorization: String,
         @Query("q") query: String,
-        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType)",
-        @Query("pageSize") pageSize: Int = 100,
-        @Query("pageToken") pageToken: String? = null
+        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType,parents)",
+        @Query("orderBy") orderBy: String = "name",
+        @Query("pageSize") pageSize: Int = 200,
+        @Query("pageToken") pageToken: String? = null,
+        @Query("supportsAllDrives") supportsAllDrives: Boolean = true,
+        @Query("includeItemsFromAllDrives") includeItemsFromAllDrives: Boolean = true
     ): DriveFilesResponse
+
+    @GET("drive/v3/files/{fileId}")
+    suspend fun getFileMetadata(
+        @Header("Authorization") authorization: String,
+        @Path("fileId") fileId: String,
+        @Query("fields") fields: String = "id,name,mimeType,size,modifiedTime,thumbnailLink,parents",
+        @Query("supportsAllDrives") supportsAllDrives: Boolean = true
+    ): DriveFileDto
 
     @retrofit2.http.POST("drive/v3/files")
     suspend fun createFolder(
         @Header("Authorization") authorization: String,
-        @retrofit2.http.Body body: DriveCreateFolderRequest
+        @retrofit2.http.Body body: DriveCreateFolderRequest,
+        @Query("supportsAllDrives") supportsAllDrives: Boolean = true
     ): DriveFileDto
 }
 
@@ -205,10 +219,14 @@ data class DriveFileDto(
     val mimeType: String? = null,
     val size: String? = null,
     val modifiedTime: String? = null,
-    val thumbnailLink: String? = null
+    val thumbnailLink: String? = null,
+    val parents: List<String>? = null
 ) {
     val sizeBytes: Long
         get() = size?.toLongOrNull() ?: 0L
+
+    val isFolder: Boolean
+        get() = mimeType.equals("application/vnd.google-apps.folder", ignoreCase = true)
 }
 
 // --- Wikipedia MediaWiki API (PT-BR & EN for live Comic Campaign / Storyline Reading Orders) ---

@@ -90,34 +90,45 @@ fun ComicCoverCard(
                     .aspectRatio(0.68f)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             ) {
-                if (!comic.coverPath.isNullOrBlank() && File(comic.coverPath).exists()) {
-                    AsyncImage(
-                        model = File(comic.coverPath),
-                        contentDescription = stringResource(R.string.cd_comic_cover),
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    // Stylistic ink placeholder when cover isn't available yet
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.linearGradient(
-                                    colors = listOf(
-                                        MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                                    )
-                                )
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.MenuBook,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                            modifier = Modifier.size(40.dp)
+                when {
+                    !comic.coverPath.isNullOrBlank() && File(comic.coverPath).exists() -> {
+                        AsyncImage(
+                            model = File(comic.coverPath),
+                            contentDescription = stringResource(R.string.cd_comic_cover),
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
                         )
+                    }
+                    !comic.thumbnailUrl.isNullOrBlank() -> {
+                        AsyncImage(
+                            model = comic.thumbnailUrl,
+                            contentDescription = stringResource(R.string.cd_comic_cover),
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    else -> {
+                        // Stylistic ink placeholder when cover isn't available yet
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.linearGradient(
+                                        colors = listOf(
+                                            MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                        )
+                                    )
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MenuBook,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                modifier = Modifier.size(40.dp)
+                            )
+                        }
                     }
                 }
 
@@ -145,30 +156,51 @@ fun ComicCoverCard(
                         )
                 )
 
-                // Format badge (CBZ / CBR)
-                val isCbr = comic.format.equals("CBR", ignoreCase = true)
-                Surface(
+                // Format + Online/Cloud badge stack
+                Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(8.dp),
-                    shape = RoundedCornerShape(6.dp),
-                    color = if (isCbr) {
-                        MaterialTheme.colorScheme.secondary
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    }
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        text = comic.format.uppercase(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isCbr) {
-                            MaterialTheme.colorScheme.onSecondary
-                        } else {
-                            MaterialTheme.colorScheme.onPrimary
-                        },
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
+                    val fmtUpper = comic.format.uppercase()
+                    val isSecondaryFmt = fmtUpper == "CBR" || fmtUpper == "MOBI" || fmtUpper == "EPUB"
+                    val isTertiaryFmt = fmtUpper == "PDF" || fmtUpper == "ZIP" || fmtUpper == "RAR"
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = when {
+                            isTertiaryFmt -> MaterialTheme.colorScheme.tertiary
+                            isSecondaryFmt -> MaterialTheme.colorScheme.secondary
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                    ) {
+                        Text(
+                            text = if (comic.isCompressedBundle) "PACOTE $fmtUpper" else fmtUpper,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = when {
+                                isTertiaryFmt -> MaterialTheme.colorScheme.onTertiary
+                                isSecondaryFmt -> MaterialTheme.colorScheme.onSecondary
+                                else -> MaterialTheme.colorScheme.onPrimary
+                            },
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+
+                    if (comic.isCloudOnly) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = Color(0xCC0D1B2A)
+                        ) {
+                            Text(
+                                text = "NA NUVEM",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF7DD3FC),
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
 
                 // Favorite button (48.dp touch target preserved via unsized IconButton)
@@ -220,6 +252,12 @@ fun ComicCoverCard(
                                 color = Color.White
                             )
                         }
+                    } else if (comic.isCloudOnly) {
+                        Text(
+                            text = if (comic.isCompressedBundle) "Toque p/ descompactar" else "Toque p/ abrir online",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFBAE6FD)
+                        )
                     } else if (comic.totalPages > 0) {
                         Text(
                             text = "${comic.currentPage + 1}/${comic.totalPages} págs",
@@ -268,8 +306,16 @@ fun ComicCoverCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(2.dp))
+                    val secondaryLabel = when {
+                        comic.isCloudOnly && comic.folderPath.isNotBlank() ->
+                            "0 MB • ${comic.folderPath}"
+                        comic.isCloudOnly ->
+                            "Online (0 MB) • ${comic.sourceLabel}"
+                        else ->
+                            "${ComicMetadataParser.formatFileSize(comic.fileSizeBytes)} • ${comic.sourceLabel}"
+                    }
                     Text(
-                        text = "${ComicMetadataParser.formatFileSize(comic.fileSizeBytes)} • ${comic.sourceLabel}",
+                        text = secondaryLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,

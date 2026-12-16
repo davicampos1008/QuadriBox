@@ -12,7 +12,7 @@ data class ComicEntity(
     val author: String = "",
     val publisher: String = "",
     val synopsis: String = "",
-    val format: String = "CBZ", // "CBZ" or "CBR"
+    val format: String = "CBZ", // "CBZ", "CBR", "PDF", "MOBI", "EPUB", "ZIP", "RAR"
     val filePath: String,
     val coverPath: String? = null,
     val fileSizeBytes: Long = 0L,
@@ -25,8 +25,18 @@ data class ComicEntity(
     val driveFileId: String? = null,
     val bookmarkedPagesCsv: String = "",
     val addedAt: Long = System.currentTimeMillis(),
-    val lastReadAt: Long? = null
+    val lastReadAt: Long? = null,
+    val isDownloaded: Boolean = true,
+    val remoteUrl: String? = null,
+    val folderPath: String = "",
+    val thumbnailUrl: String? = null,
+    val driveAccountEmail: String? = null,
+    val isDriveAuthRequired: Boolean = false,
+    val isCompressedBundle: Boolean = false
 ) {
+    val isCloudOnly: Boolean
+        get() = !isDownloaded || filePath.isBlank()
+
     val progressFraction: Float
         get() = if (totalPages <= 1) {
             if (isCompleted) 1f else 0f

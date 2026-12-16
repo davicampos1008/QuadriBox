@@ -56,7 +56,9 @@ data class ReaderSettings(
     val androidExportFolderLabel: String? = null,
     val driveRootFolderName: String = "QuadriBox",
     val customRepositories: List<ComicRepositorySource> = emptyList(),
-    val homeShortcutPromptShown: Boolean = false
+    val homeShortcutPromptShown: Boolean = false,
+    val connectedDriveAccounts: List<String> = emptyList(),
+    val activeDriveAccountEmail: String? = null
 )
 
 class ReaderPreferences(private val context: Context) {
@@ -81,9 +83,17 @@ class ReaderPreferences(private val context: Context) {
         val LAST_READ_COMIC_ID = longPreferencesKey("last_read_comic_id")
         val ONLINE_STREAM_PROGRESS = stringPreferencesKey("online_stream_progress_v1")
         val HOME_SHORTCUT_PROMPT_SHOWN = booleanPreferencesKey("home_shortcut_prompt_shown")
+        val CONNECTED_DRIVE_ACCOUNTS = stringPreferencesKey("connected_drive_accounts_v1")
+        val ACTIVE_DRIVE_ACCOUNT = stringPreferencesKey("active_drive_account_v1")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.quadriBoxDataStore.data.map { prefs ->
+        val accounts = prefs[Keys.CONNECTED_DRIVE_ACCOUNTS]
+            .orEmpty()
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
         ReaderSettings(
             defaultReadingMode = ReadingMode.fromString(prefs[Keys.DEFAULT_READING_MODE]),
             pageFitMode = PageFitMode.fromString(prefs[Keys.PAGE_FIT_MODE]),
@@ -101,7 +111,10 @@ class ReaderPreferences(private val context: Context) {
             androidExportFolderLabel = prefs[Keys.ANDROID_EXPORT_FOLDER_LABEL],
             driveRootFolderName = prefs[Keys.DRIVE_ROOT_FOLDER_NAME]?.takeIf { it.isNotBlank() } ?: "QuadriBox",
             customRepositories = deserializeCustomRepos(prefs[Keys.CUSTOM_REPOSITORIES_SERIALIZED].orEmpty()),
-            homeShortcutPromptShown = prefs[Keys.HOME_SHORTCUT_PROMPT_SHOWN] ?: false
+            homeShortcutPromptShown = prefs[Keys.HOME_SHORTCUT_PROMPT_SHOWN] ?: false,
+            connectedDriveAccounts = accounts,
+            activeDriveAccountEmail = prefs[Keys.ACTIVE_DRIVE_ACCOUNT]?.takeIf { it.isNotBlank() }
+                ?: accounts.firstOrNull()
         )
     }
 
@@ -212,6 +225,45 @@ class ReaderPreferences(private val context: Context) {
 
     suspend fun markHomeShortcutPromptShown() {
         context.quadriBoxDataStore.edit { it[Keys.HOME_SHORTCUT_PROMPT_SHOWN] = true }
+    }
+
+    suspend fun addConnectedDriveAccount(email: String) {
+        val clean = email.trim()
+        if (clean.isBlank()) return
+        context.quadriBoxDataStore.edit { prefs ->
+            val current = prefs[Keys.CONNECTED_DRIVE_ACCOUNTS]
+                .orEmpty()
+                .lines()
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .toMutableList()
+            if (current.none { it.equals(clean, ignoreCase = true) }) {
+                current.add(clean)
+            }
+            prefs[Keys.CONNECTED_DRIVE_ACCOUNTS] = current.joinToString("\n")
+            prefs[Keys.ACTIVE_DRIVE_ACCOUNT] = clean
+        }
+    }
+
+    suspend fun setActiveDriveAccount(email: String?) {
+        context.quadriBoxDataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_DRIVE_ACCOUNT] = email?.trim().orEmpty()
+        }
+    }
+
+    suspend fun removeConnectedDriveAccount(email: String) {
+        val clean = email.trim()
+        context.quadriBoxDataStore.edit { prefs ->
+            val updated = prefs[Keys.CONNECTED_DRIVE_ACCOUNTS]
+                .orEmpty()
+                .lines()
+                .map { it.trim() }
+                .filter { it.isNotBlank() && !it.equals(clean, ignoreCase = true) }
+            prefs[Keys.CONNECTED_DRIVE_ACCOUNTS] = updated.joinToString("\n")
+            if (prefs[Keys.ACTIVE_DRIVE_ACCOUNT].equals(clean, ignoreCase = true)) {
+                prefs[Keys.ACTIVE_DRIVE_ACCOUNT] = updated.firstOrNull().orEmpty()
+            }
+        }
     }
 
     suspend fun saveOnlineStreamPage(streamKey: String, pageIndex: Int) {

@@ -1,6 +1,7 @@
 package com.example.data.notifications
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -18,7 +19,14 @@ object DownloadNotificationHelper {
 
     private const val CHANNEL_ID = "quadribox_downloads"
     private const val CHANNEL_NAME = "Downloads de Quadrinhos"
-    private const val CHANNEL_DESC = "Avisos quando um arquivo CBR ou CBZ termina de baixar no aparelho"
+    private const val CHANNEL_DESC = "Avisos quando uma HQ ou pasta termina de ser importada"
+
+    const val PROGRESS_CHANNEL_ID = "quadribox_bg_import"
+    private const val PROGRESS_CHANNEL_NAME = "Importação em Segundo Plano"
+    private const val PROGRESS_CHANNEL_DESC = "Progresso na barra superior ao catalogar pastas do Drive, baixar ou descompactar HQs"
+
+    const val FOREGROUND_IMPORT_NOTIFICATION_ID = 4201
+    const val ACTION_CANCEL_BACKGROUND_IMPORT = "com.example.action.CANCEL_BG_IMPORT"
 
     fun hasNotificationPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -45,10 +53,70 @@ object DownloadNotificationHelper {
                 }
                 manager.createNotificationChannel(channel)
             }
+            if (manager.getNotificationChannel(PROGRESS_CHANNEL_ID) == null) {
+                val progressChannel = NotificationChannel(
+                    PROGRESS_CHANNEL_ID,
+                    PROGRESS_CHANNEL_NAME,
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = PROGRESS_CHANNEL_DESC
+                    setShowBadge(false)
+                }
+                manager.createNotificationChannel(progressChannel)
+            }
         }
     }
 
-    fun notifyComicDownloaded(context: Context, title: String, folderSummary: String) {
+    fun buildOngoingProgressNotification(
+        context: Context,
+        title: String,
+        statusText: String,
+        progress: Float, // 0f..1f or <0 for indeterminate
+        cancelServiceIntent: PendingIntent? = null
+    ): Notification {
+        ensureChannel(context)
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            FOREGROUND_IMPORT_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val indeterminate = progress < 0f
+        val percent = if (indeterminate) 0 else (progress * 100f).toInt().coerceIn(0, 100)
+
+        val builder = NotificationCompat.Builder(context, PROGRESS_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(if (indeterminate) statusText else "$percent% • $statusText")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setProgress(100, percent, indeterminate)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(contentIntent)
+
+        if (cancelServiceIntent != null) {
+            builder.addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Cancelar",
+                cancelServiceIntent
+            )
+        }
+        return builder.build()
+    }
+
+    fun notifyImportCompleted(
+        context: Context,
+        title: String,
+        summary: String,
+        isError: Boolean = false
+    ) {
         if (!hasNotificationPermission(context)) return
         ensureChannel(context)
 
@@ -64,9 +132,9 @@ object DownloadNotificationHelper {
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("HQ pronta para ler offline")
-            .setContentText("$title — $folderSummary")
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$title\n$folderSummary"))
+            .setContentTitle(if (isError) "Aviso na importação" else title)
+            .setContentText(summary)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
@@ -74,9 +142,18 @@ object DownloadNotificationHelper {
 
         runCatching {
             NotificationManagerCompat.from(context).notify(
-                (title.hashCode() and 0x7FFFFFFF).coerceAtLeast(100),
+                (title.hashCode() and 0x7FFFFFFF).coerceAtLeast(200),
                 notification
             )
         }
+    }
+
+    fun notifyComicDownloaded(context: Context, title: String, folderSummary: String) {
+        notifyImportCompleted(
+            context = context,
+            title = "HQ pronta para ler offline",
+            summary = "$title — $folderSummary",
+            isError = false
+        )
     }
 }

@@ -248,10 +248,12 @@ class SmartStorageManager(private val context: Context) {
         val ext = when {
             format.equals("PDF", ignoreCase = true) -> "pdf"
             format.equals("CBR", ignoreCase = true) -> "cbr"
+            format.equals("MOBI", ignoreCase = true) -> "mobi"
+            format.equals("EPUB", ignoreCase = true) -> "epub"
             else -> "cbz"
         }
         val base = desiredName
-            .replace(Regex("""(?i)\.(cbz|cbr|pdf|zip|rar)$"""), "")
+            .replace(Regex("""(?i)\.(cbz|cbr|pdf|mobi|prc|azw3?|epub|zip|rar)$"""), "")
             .let { SmartFolderMatcher.sanitizeFolderName(it) }
             .ifBlank { "quadrinho" }
         return "$base.$ext"

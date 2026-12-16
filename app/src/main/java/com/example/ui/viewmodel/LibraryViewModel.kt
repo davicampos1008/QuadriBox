@@ -18,12 +18,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 enum class LibraryFilter(val labelPt: String) {
     ALL("Todos"),
+    CLOUD_ONLY("Na Nuvem"),
+    OFFLINE("Offline"),
     READING("Lendo"),
     FAVORITES("Favoritos"),
     COMPLETED("Concluídos")
@@ -32,7 +35,7 @@ enum class LibraryFilter(val labelPt: String) {
 enum class LibrarySort(val labelPt: String) {
     RECENT("Recentes"),
     TITLE("Título A–Z"),
-    SERIES("Série / Vol.")
+    SERIES("Série / Pasta")
 }
 
 data class CoverSearchState(
@@ -58,6 +61,8 @@ data class LibraryUiState(
     val filter: LibraryFilter = LibraryFilter.ALL,
     val sort: LibrarySort = LibrarySort.RECENT,
     val groupBySeries: Boolean = false,
+    val cloudOnlyCount: Int = 0,
+    val offlineCount: Int = 0,
     val totalStorageBytes: Long = 0L,
     val cbrCacheBytes: Long = 0L,
     val activeTransfers: List<ActiveTransfer> = emptyList(),
@@ -123,6 +128,8 @@ class LibraryViewModel(
             .filter { comic ->
                 val matchesFilter = when (cfg.filter) {
                     LibraryFilter.ALL -> true
+                    LibraryFilter.CLOUD_ONLY -> comic.isCloudOnly
+                    LibraryFilter.OFFLINE -> !comic.isCloudOnly
                     LibraryFilter.READING -> !comic.isCompleted && (comic.currentPage > 0 || comic.lastReadAt != null)
                     LibraryFilter.FAVORITES -> comic.isFavorite
                     LibraryFilter.COMPLETED -> comic.isCompleted
@@ -130,6 +137,7 @@ class LibraryViewModel(
                 val matchesQuery = query.isBlank() ||
                     comic.title.lowercase().contains(query) ||
                     comic.seriesName.lowercase().contains(query) ||
+                    comic.folderPath.lowercase().contains(query) ||
                     comic.author.lowercase().contains(query)
                 matchesFilter && matchesQuery
             }
@@ -138,17 +146,20 @@ class LibraryViewModel(
                     LibrarySort.RECENT -> list.sortedByDescending { it.lastReadAt ?: it.addedAt }
                     LibrarySort.TITLE -> list.sortedBy { it.title.lowercase() }
                     LibrarySort.SERIES -> list.sortedWith(
-                        compareBy<ComicEntity> { it.seriesName.lowercase() }
+                        compareBy<ComicEntity> { it.folderPath.ifBlank { it.seriesName }.lowercase() }
                             .thenBy { it.volumeNumber ?: Int.MAX_VALUE }
                             .thenBy { it.title.lowercase() }
                     )
                 }
             }
 
-        val continueComic = comics
+        val offlineComics = comics.filter { !it.isCloudOnly }
+        val cloudCount = comics.size - offlineComics.size
+
+        val continueComic = offlineComics
             .filter { it.lastReadAt != null && !it.isCompleted }
             .maxByOrNull { it.lastReadAt ?: 0L }
-            ?: comics.firstOrNull { !it.isCompleted }
+            ?: offlineComics.firstOrNull { !it.isCompleted }
 
         LibraryUiState(
             allComics = comics,
@@ -158,7 +169,9 @@ class LibraryViewModel(
             filter = cfg.filter,
             sort = cfg.sort,
             groupBySeries = cfg.groupBySeries,
-            totalStorageBytes = comics.sumOf { it.fileSizeBytes },
+            cloudOnlyCount = cloudCount,
+            offlineCount = offlineComics.size,
+            totalStorageBytes = offlineComics.sumOf { it.fileSizeBytes },
             cbrCacheBytes = comicRepository.archiveEngine.getCbrCacheSizeBytes(),
             activeTransfers = transfers.values.toList(),
             repositories = BuiltInRepositories.officialAndOpenSources + settings.customRepositories,
@@ -218,12 +231,21 @@ class LibraryViewModel(
 
     fun importSingleExternalUri(uri: Uri, onImportedOpen: (Long) -> Unit) {
         viewModelScope.launch {
-            val res = comicRepository.importFromUri(uri, sourceLabel = "Arquivo Externo")
-            res.onSuccess { saved ->
-                snackbarMessage.value = "Abrindo ${saved.comic.title} (${saved.folderSummary})"
-                onImportedOpen(saved.comic.id)
+            val res = comicRepository.importFromUriWithUnpack(uri, sourceLabel = "Arquivo Externo")
+            res.onSuccess { count ->
+                val latest = comicRepository.allComicsFlow.first()
+                    .filter { !it.isCloudOnly }
+                    .maxByOrNull { it.addedAt }
+                if (latest != null) {
+                    snackbarMessage.value = if (count > 1) {
+                        "Pacote descompactado: $count HQs importadas! Abrindo ${latest.title}"
+                    } else {
+                        "Abrindo ${latest.title}"
+                    }
+                    onImportedOpen(latest.id)
+                }
             }.onFailure { err ->
-                snackbarMessage.value = err.message ?: "Erro ao abrir arquivo CBR/CBZ/PDF."
+                snackbarMessage.value = err.message ?: "Erro ao abrir arquivo CBR/CBZ/PDF/MOBI/EPUB/ZIP."
             }
         }
     }
@@ -295,10 +317,10 @@ class LibraryViewModel(
     fun deleteComicsBatch(comics: List<ComicEntity>) {
         if (comics.isEmpty()) return
         viewModelScope.launch {
-            val totalFreed = comics.sumOf { it.fileSizeBytes }
-            comics.forEach { comicRepository.deleteComic(it) }
+            val totalFreed = comics.sumOf { if (it.isCloudOnly) 0L else it.fileSizeBytes }
+            comics.forEach { comicRepository.freeLocalStorageForComic(it) }
             val freedLabel = com.example.data.archive.ComicMetadataParser.formatFileSize(totalFreed)
-            snackbarMessage.value = "Memória liberada: $freedLabel (${comics.size} HQ(s) apagada(s))!"
+            snackbarMessage.value = "Memória liberada: $freedLabel (${comics.size} HQ(s))! Títulos do Drive continuam catalogados online."
         }
     }
 

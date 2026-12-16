@@ -82,21 +82,22 @@ fun StorageCleanupBottomSheet(
     var selectedIds by remember { mutableStateOf(emptySet<Long>()) }
     var confirmBatchDelete by remember { mutableStateOf<List<ComicEntity>?>(null) }
 
-    val totalComicsBytes = remember(allComics) { allComics.sumOf { it.fileSizeBytes } }
-    val completedComics = remember(allComics, protectFavorites) {
-        allComics.filter { it.isCompleted && (!protectFavorites || !it.isFavorite) }
+    val offlineComics = remember(allComics) { allComics.filter { !it.isCloudOnly } }
+    val totalComicsBytes = remember(offlineComics) { offlineComics.sumOf { it.fileSizeBytes } }
+    val completedComics = remember(offlineComics, protectFavorites) {
+        offlineComics.filter { it.isCompleted && (!protectFavorites || !it.isFavorite) }
     }
     val completedBytes = remember(completedComics) { completedComics.sumOf { it.fileSizeBytes } }
 
-    val displayedComics = remember(allComics, listFilter) {
+    val displayedComics = remember(offlineComics, listFilter) {
         when (listFilter) {
-            StorageListFilter.COMPLETED -> allComics.filter { it.isCompleted }.sortedByDescending { it.fileSizeBytes }
-            StorageListFilter.LARGEST -> allComics.sortedByDescending { it.fileSizeBytes }
+            StorageListFilter.COMPLETED -> offlineComics.filter { it.isCompleted }.sortedByDescending { it.fileSizeBytes }
+            StorageListFilter.LARGEST -> offlineComics.sortedByDescending { it.fileSizeBytes }
         }
     }
 
-    val selectedComics = remember(allComics, selectedIds) {
-        allComics.filter { it.id in selectedIds }
+    val selectedComics = remember(offlineComics, selectedIds) {
+        offlineComics.filter { it.id in selectedIds }
     }
     val selectedBytes = remember(selectedComics) { selectedComics.sumOf { it.fileSizeBytes } }
 
@@ -387,7 +388,7 @@ fun StorageCleanupBottomSheet(
             onDismissRequest = { confirmBatchDelete = null },
             title = { Text("Liberar $freedText?") },
             text = {
-                Text("Serão removidas ${toDelete.size} HQ(s) do armazenamento do aparelho. Você poderá baixá-las novamente depois se desejar.")
+                Text("Serão removidos os arquivos locais de ${toDelete.size} HQ(s) para liberar memória. HQs do Google Drive continuarão visíveis no catálogo online (0 MB) para baixar de novo quando quiser.")
             },
             confirmButton = {
                 Button(

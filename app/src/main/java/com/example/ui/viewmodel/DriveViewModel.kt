@@ -155,6 +155,34 @@ class DriveViewModel(
         }
     }
 
+    /**
+     * Validates a browser-obtained Google OAuth2 access token, auto-discovers the Google account
+     * email via Drive v3 `/about`, registers the account in the multi-account list, and loads Drive.
+     */
+    fun connectDriveAccountWithToken(rawToken: String, onConnected: () -> Unit = {}) {
+        val clean = rawToken.trim().removePrefix("Bearer ").trim()
+        if (clean.length < 15) {
+            reportError("Cole um Access Token válido do Google Drive.")
+            return
+        }
+        viewModelScope.launch {
+            localState.update { it.copy(isLoadingDriveApi = true, statusMessage = "Verificando conta no Google Drive…", isError = false) }
+            val emailResult = comicRepository.resolveDriveAccountEmail(clean)
+            emailResult.onSuccess { detectedEmail ->
+                onGoogleAccountAuthorized(detectedEmail, clean)
+                onConnected()
+            }.onFailure { err ->
+                localState.update {
+                    it.copy(
+                        isLoadingDriveApi = false,
+                        statusMessage = "Token inválido ou expirado (${err.message ?: "erro de autenticação"}). Gere um novo token no navegador.",
+                        isError = true
+                    )
+                }
+            }
+        }
+    }
+
     fun onRemoveDriveAccount(email: String) {
         comicRepository.removeDriveAccountToken(email)
         viewModelScope.launch {

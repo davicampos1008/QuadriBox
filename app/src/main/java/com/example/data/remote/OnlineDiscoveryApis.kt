@@ -200,7 +200,22 @@ interface GoogleDriveApi {
         @retrofit2.http.Body body: DriveCreateFolderRequest,
         @Query("supportsAllDrives") supportsAllDrives: Boolean = true
     ): DriveFileDto
+
+    @GET("drive/v3/about")
+    suspend fun getAboutUser(
+        @Header("Authorization") authorization: String,
+        @Query("fields") fields: String = "user(emailAddress,displayName)"
+    ): DriveAboutResponse
 }
+
+data class DriveAboutResponse(
+    val user: DriveUserDto? = null
+)
+
+data class DriveUserDto(
+    val emailAddress: String? = null,
+    val displayName: String? = null
+)
 
 data class DriveCreateFolderRequest(
     val name: String,

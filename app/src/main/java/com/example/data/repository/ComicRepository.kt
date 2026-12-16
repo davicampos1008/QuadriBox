@@ -109,6 +109,19 @@ class ComicRepository(
         return _driveAccessToken.value.trim()
     }
 
+    suspend fun resolveDriveAccountEmail(accessToken: String): Result<String> = withContext(Dispatchers.IO) {
+        val clean = accessToken.trim().removePrefix("Bearer ").trim()
+        if (clean.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Token OAuth2 vazio."))
+        }
+        runCatching {
+            val about = NetworkModule.googleDriveApi.getAboutUser(authorization = "Bearer $clean")
+            about.user?.emailAddress?.trim()?.takeIf { it.contains("@") }
+                ?: about.user?.displayName?.trim()?.takeIf { it.isNotBlank() }
+                ?: "Conta Google Drive"
+        }
+    }
+
     fun removeDriveAccountToken(email: String) {
         accountTokens.remove(email.trim().lowercase())
         if (_activeDriveAccountEmail.value.equals(email.trim(), ignoreCase = true)) {

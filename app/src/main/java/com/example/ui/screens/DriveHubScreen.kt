@@ -100,6 +100,7 @@ import java.io.File
 fun DriveHubScreen(
     viewModel: DriveViewModel,
     onAuthorizeGoogleAccount: (emailOrNullToPickNew: String?) -> Unit,
+    onOpenBrowserDriveAuth: () -> Unit = {},
     onPickFromDriveDocuments: () -> Unit,
     onPickFolderTree: () -> Unit,
     onPickAndroidDestinationFolder: () -> Unit,
@@ -305,6 +306,18 @@ fun DriveHubScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                            }
+
+                            OutlinedButton(
+                                onClick = onOpenBrowserDriveAuth,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("drive_connect_browser_oauth_button")
+                            ) {
+                                Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Autorizar pelo Navegador (Qualquer Conta Google)")
                             }
 
                             // Interactive Real Google Drive Folder Browser when authorized

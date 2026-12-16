@@ -58,7 +58,8 @@ data class ReaderSettings(
     val customRepositories: List<ComicRepositorySource> = emptyList(),
     val homeShortcutPromptShown: Boolean = false,
     val connectedDriveAccounts: List<String> = emptyList(),
-    val activeDriveAccountEmail: String? = null
+    val activeDriveAccountEmail: String? = null,
+    val githubUpdateRepo: String = ""
 )
 
 class ReaderPreferences(private val context: Context) {
@@ -85,6 +86,7 @@ class ReaderPreferences(private val context: Context) {
         val HOME_SHORTCUT_PROMPT_SHOWN = booleanPreferencesKey("home_shortcut_prompt_shown")
         val CONNECTED_DRIVE_ACCOUNTS = stringPreferencesKey("connected_drive_accounts_v1")
         val ACTIVE_DRIVE_ACCOUNT = stringPreferencesKey("active_drive_account_v1")
+        val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo_v1")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.quadriBoxDataStore.data.map { prefs ->
@@ -114,7 +116,8 @@ class ReaderPreferences(private val context: Context) {
             homeShortcutPromptShown = prefs[Keys.HOME_SHORTCUT_PROMPT_SHOWN] ?: false,
             connectedDriveAccounts = accounts,
             activeDriveAccountEmail = prefs[Keys.ACTIVE_DRIVE_ACCOUNT]?.takeIf { it.isNotBlank() }
-                ?: accounts.firstOrNull()
+                ?: accounts.firstOrNull(),
+            githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO].orEmpty()
         )
     }
 
@@ -225,6 +228,15 @@ class ReaderPreferences(private val context: Context) {
 
     suspend fun markHomeShortcutPromptShown() {
         context.quadriBoxDataStore.edit { it[Keys.HOME_SHORTCUT_PROMPT_SHOWN] = true }
+    }
+
+    suspend fun setGithubUpdateRepo(repoSlug: String) {
+        val clean = repoSlug.trim()
+            .removePrefix("https://github.com/")
+            .removePrefix("http://github.com/")
+            .removePrefix("github.com/")
+            .trim('/')
+        context.quadriBoxDataStore.edit { it[Keys.GITHUB_UPDATE_REPO] = clean }
     }
 
     suspend fun addConnectedDriveAccount(email: String) {

@@ -125,13 +125,22 @@ jobs:
           path: QuadriBox-Android.apk
           retention-days: 30
 
-      - name: Publicar APK direto na aba Releases
+      - name: Publicar APK e metadados de versão na aba Releases
         if: ${{ github.event_name == 'push' || inputs.publish_release == true }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="latest-apk"
           TITLE="QuadriBox Android APK v${{ steps.version.outputs.name }} (Build ${{ steps.version.outputs.code }})"
+          cat <<EOF > version.json
+          {
+            "versionCode": ${{ steps.version.outputs.code }},
+            "versionName": "${{ steps.version.outputs.name }}",
+            "sha256": "${{ steps.keystore.outputs.sha256 }}",
+            "repo": "${GITHUB_REPOSITORY}",
+            "apkFileName": "QuadriBox-Android.apk"
+          }
+          EOF
           NOTES=$(cat <<'EOF'
           APK compilado automaticamente pelo GitHub Actions com **atualização direta por cima da versão instalada** (mesma assinatura fixa + versionCode crescente).
 
@@ -144,10 +153,10 @@ jobs:
           EOF
           )
           if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" QuadriBox-Android.apk --clobber
+            gh release upload "$TAG" QuadriBox-Android.apk version.json --clobber
             gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
           else
-            gh release create "$TAG" QuadriBox-Android.apk \
+            gh release create "$TAG" QuadriBox-Android.apk version.json \
               --title "$TITLE" \
               --notes "$NOTES"
           fi

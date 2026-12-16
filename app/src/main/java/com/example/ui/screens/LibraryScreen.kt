@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material3.AssistChip
@@ -83,6 +84,7 @@ import com.example.R
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicEntity
 import com.example.data.local.ComicRepositorySource
+import com.example.data.remote.AppUpdateInfo
 import com.example.ui.components.ActiveTransfersBanner
 import com.example.ui.components.AndroidPermissionsSheet
 import com.example.ui.components.ComicCoverCard
@@ -101,6 +103,8 @@ fun LibraryScreen(
     viewModel: LibraryViewModel,
     darkTheme: Boolean,
     androidExportFolderLabel: String? = null,
+    updateInfo: AppUpdateInfo? = null,
+    onOpenUpdateChecker: () -> Unit = {},
     onToggleTheme: () -> Unit,
     onRequestAndroidFolderAccess: () -> Unit = {},
     onOpenComic: (ComicEntity) -> Unit,
@@ -182,6 +186,21 @@ fun LibraryScreen(
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
+                            onClick = onOpenUpdateChecker,
+                            modifier = Modifier.testTag("library_update_checker_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SystemUpdate,
+                                contentDescription = "Verificar atualizações no GitHub",
+                                tint = if (updateInfo?.hasUpdate == true) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+
+                        IconButton(
                             onClick = { showPermissionsSheet = true },
                             modifier = Modifier.testTag("library_permissions_button")
                         ) {
@@ -246,6 +265,48 @@ fun LibraryScreen(
                                 imageVector = if (darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
                                 contentDescription = if (darkTheme) "Mudar para tema claro" else "Mudar para tema escuro"
                             )
+                        }
+                    }
+                }
+            }
+
+            // GitHub Update Available Banner
+            if (updateInfo?.hasUpdate == true) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.medium)
+                            .clickable(onClick = onOpenUpdateChecker)
+                            .testTag("library_update_available_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SystemUpdate,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Nova versão v${updateInfo.remoteVersionName} disponível no GitHub!",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = "Toque para ver detalhes e baixar a atualização.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                )
+                            }
                         }
                     }
                 }

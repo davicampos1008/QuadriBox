@@ -19,6 +19,12 @@ android {
     versionCode = providers.environmentVariable("APP_VERSION_CODE").orNull?.toIntOrNull() ?: 3
     versionName = providers.environmentVariable("APP_VERSION_NAME").orNull?.takeIf { it.isNotBlank() } ?: "1.2"
 
+    val githubRepo = providers.environmentVariable("GITHUB_REPOSITORY").orNull
+      ?.replace("\"", "")
+      ?.trim()
+      .orEmpty()
+    buildConfigField("String", "GITHUB_REPO", "\"$githubRepo\"")
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddToDrive
-import androidx.compose.material.icons.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Route
@@ -30,8 +29,6 @@ import androidx.compose.material.icons.outlined.AddToDrive
 import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Route
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -40,12 +37,12 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -63,13 +60,17 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.R
 import com.example.data.local.ComicEntity
+import com.example.data.local.ReaderPreferences
 import com.example.data.notifications.DownloadNotificationHelper
+import com.example.data.remote.AppUpdateChecker
+import com.example.data.remote.AppUpdateInfo
 import com.example.data.remote.GoogleDriveAuthManager
 import com.example.data.service.BackgroundImportService
 import com.example.data.service.BackgroundImportTask
-import com.example.data.shortcuts.HomeShortcutHelper
 import com.example.ui.components.CloudComicActionSheet
+import com.example.ui.components.DriveAuthFallbackSheet
 import com.example.ui.components.GlobalBackgroundImportBar
+import com.example.ui.components.UpdateCheckerSheet
 import com.example.ui.screens.ComicReaderScreen
 import com.example.ui.screens.DiscoverScreen
 import com.example.ui.screens.DriveHubScreen
@@ -81,6 +82,7 @@ import com.example.ui.viewmodel.LibraryViewModel
 import com.example.ui.viewmodel.OnlineStreamRequest
 import com.example.ui.viewmodel.ReaderViewModel
 import com.example.ui.viewmodel.TrailsViewModel
+import kotlinx.coroutines.launch
 
 object QuadriBoxRoutes {
     const val ROUTE_LIBRARY = "library"
@@ -139,10 +141,10 @@ fun QuadriBoxApp(
     driveViewModel: DriveViewModel,
     discoverViewModel: DiscoverViewModel,
     readerViewModel: ReaderViewModel,
+    readerPreferences: ReaderPreferences,
     darkTheme: Boolean,
     androidExportFolderLabel: String?,
-    showFirstRunShortcutPrompt: Boolean,
-    onDismissFirstRunShortcutPrompt: () -> Unit,
+    savedGithubRepo: String,
     onToggleTheme: () -> Unit,
     incomingFileUri: Uri?,
     onConsumedIncomingUri: () -> Unit
@@ -150,6 +152,7 @@ fun QuadriBoxApp(
     val navController = rememberNavController()
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
+    val coroutineScope = rememberCoroutineScope()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
     val isReaderScreen = currentRoute?.startsWith("reader/") == true ||
@@ -160,6 +163,42 @@ fun QuadriBoxApp(
     var pendingDiscoverQuery by remember { mutableStateOf<String?>(null) }
     var pendingDriveAuthEmail by remember { mutableStateOf<String?>(null) }
     var selectedCloudComic by remember { mutableStateOf<ComicEntity?>(null) }
+
+    // Guided Browser OAuth Fallback Sheet state (for GitHub APKs / multi-account Drive auth)
+    var showDriveAuthFallbackSheet by remember { mutableStateOf(false) }
+    var driveAuthFallbackReason by remember { mutableStateOf<String?>(null) }
+
+    // GitHub Release Update Checker state
+    val effectiveGithubRepo = remember(savedGithubRepo) {
+        AppUpdateChecker.resolveEffectiveRepo(savedGithubRepo)
+    }
+    var showUpdateSheet by remember { mutableStateOf(false) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var updateError by remember { mutableStateOf<String?>(null) }
+
+    val runUpdateCheck: (String) -> Unit = { repo ->
+        coroutineScope.launch {
+            isCheckingUpdate = true
+            updateError = null
+            val res = AppUpdateChecker.checkForUpdate(context, repo)
+            isCheckingUpdate = false
+            res.onSuccess { info ->
+                updateInfo = info
+                updateError = null
+            }.onFailure { err ->
+                updateError = err.message ?: "Não foi possível verificar atualizações no GitHub."
+            }
+        }
+    }
+
+    // Automatically check GitHub Releases on launch when repo is known (auto-embedded in GitHub APKs!)
+    LaunchedEffect(effectiveGithubRepo) {
+        if (effectiveGithubRepo.isNotBlank()) {
+            val res = AppUpdateChecker.checkForUpdate(context, effectiveGithubRepo)
+            res.onSuccess { info -> updateInfo = info }
+        }
+    }
 
     // Android 13+ (API 33+) runtime notification permission launcher for top-bar background progress
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -192,13 +231,18 @@ fun QuadriBoxApp(
         }
     }
 
-    // Native In-App Google Drive OAuth2 Consent Launcher (multi-account!)
+    val openDriveFallback: (String?) -> Unit = { reason ->
+        driveAuthFallbackReason = reason
+        showDriveAuthFallbackSheet = true
+    }
+
+    // Native In-App Google Drive OAuth2 Consent Launcher (with automatic fallback sheet on Play Services block)
     val googleDriveConsentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         val hostActivity = activity
         if (hostActivity == null) {
-            driveViewModel.reportError("Não foi possível concluir a autorização do Google Drive.")
+            openDriveFallback("Use a autorização rápida pelo navegador abaixo para conectar sua conta Google Drive.")
             return@rememberLauncherForActivityResult
         }
         GoogleDriveAuthManager.handleConsentResult(
@@ -210,9 +254,9 @@ fun QuadriBoxApp(
                 driveViewModel.onGoogleAccountAuthorized(email ?: pendingDriveAuthEmail, accessToken)
                 pendingDriveAuthEmail = null
             },
-            onError = { message ->
-                driveViewModel.reportError(message)
+            onNeedsBrowserFallback = { reason, _ ->
                 pendingDriveAuthEmail = null
+                openDriveFallback(reason)
             }
         )
     }
@@ -230,15 +274,14 @@ fun QuadriBoxApp(
                 pendingDriveAuthEmail = resolvedEmail ?: email
                 runCatching {
                     googleDriveConsentLauncher.launch(intentSenderRequest)
-                }.onFailure { err ->
-                    driveViewModel.reportError(
-                        err.localizedMessage ?: "Não foi possível abrir a tela de autorização do Google Drive."
-                    )
+                }.onFailure {
+                    pendingDriveAuthEmail = null
+                    openDriveFallback("Não foi possível abrir o consentimento nativo. Conecte sua conta pelo navegador abaixo!")
                 }
             },
-            onError = { message ->
-                driveViewModel.reportError(message)
+            onNeedsBrowserFallback = { reason, _ ->
                 pendingDriveAuthEmail = null
+                openDriveFallback(reason)
             }
         )
     }
@@ -262,54 +305,9 @@ fun QuadriBoxApp(
                     GoogleDriveAuthManager.createChooseGoogleAccountIntent()
                 )
             }.onFailure {
-                // Fallback directly to Play Services Drive authorization dialog
                 startDriveAuthorizationForEmail(null)
             }
         }
-    }
-
-    // First-use prompt offering to create the QuadriBox shortcut icon on the home screen (área de trabalho)
-    if (showFirstRunShortcutPrompt && !isReaderScreen) {
-        AlertDialog(
-            onDismissRequest = onDismissFirstRunShortcutPrompt,
-            icon = {
-                Icon(
-                    imageVector = Icons.Default.AddToHomeScreen,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-            },
-            title = { Text("Criar atalho na tela inicial?") },
-            text = {
-                Text("Adicione o ícone do QuadriBox diretamente na área de trabalho do seu Android para abrir seus quadrinhos e trilhas com um toque.")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val dispatched = HomeShortcutHelper.requestPinAppShortcut(context)
-                        if (!dispatched) {
-                            Toast.makeText(
-                                context,
-                                "Seu launcher atual não permite fixar atalhos automaticamente.",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                        onDismissFirstRunShortcutPrompt()
-                    },
-                    modifier = Modifier.testTag("first_run_create_shortcut_button")
-                ) {
-                    Text("Criar Atalho")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = onDismissFirstRunShortcutPrompt,
-                    modifier = Modifier.testTag("first_run_skip_shortcut_button")
-                ) {
-                    Text("Agora não")
-                }
-            }
-        )
     }
 
     // SAF Multi-document picker (runs in BackgroundImportService with automatic ZIP/RAR unpacking!)
@@ -477,6 +475,8 @@ fun QuadriBoxApp(
                                     viewModel = libraryViewModel,
                                     darkTheme = darkTheme,
                                     androidExportFolderLabel = androidExportFolderLabel,
+                                    updateInfo = updateInfo,
+                                    onOpenUpdateChecker = { showUpdateSheet = true },
                                     onToggleTheme = onToggleTheme,
                                     onRequestAndroidFolderAccess = { androidDestFolderPicker.launch(null) },
                                     onOpenComic = openComicOrCloud,
@@ -507,6 +507,9 @@ fun QuadriBoxApp(
                                 DriveHubScreen(
                                     viewModel = driveViewModel,
                                     onAuthorizeGoogleAccount = authorizeGoogleDriveInApp,
+                                    onOpenBrowserDriveAuth = {
+                                        openDriveFallback(null)
+                                    },
                                     onPickFromDriveDocuments = launchComicPicker,
                                     onPickFolderTree = { folderTreePicker.launch(null) },
                                     onPickAndroidDestinationFolder = { androidDestFolderPicker.launch(null) },
@@ -574,6 +577,58 @@ fun QuadriBoxApp(
                 }
             }
         }
+    }
+
+    // Guided Multi-Account Google Drive Browser OAuth Sheet (auto-opens if Play Services rejects APK SHA-1)
+    if (showDriveAuthFallbackSheet) {
+        DriveAuthFallbackSheet(
+            reasonMessage = driveAuthFallbackReason,
+            onOpenGoogleOAuthInBrowser = {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(GoogleDriveAuthManager.OAUTH_PLAYGROUND_DRIVE_URL))
+                runCatching { context.startActivity(intent) }.onFailure {
+                    Toast.makeText(context, "Não foi possível abrir o navegador.", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onConnectWithToken = { token ->
+                driveViewModel.connectDriveAccountWithToken(token) {
+                    showDriveAuthFallbackSheet = false
+                    driveAuthFallbackReason = null
+                }
+            },
+            onOpenAndroidDrivePicker = launchComicPicker,
+            onDismiss = {
+                showDriveAuthFallbackSheet = false
+                driveAuthFallbackReason = null
+            }
+        )
+    }
+
+    // GitHub Release Update Checker Sheet (Play-Policy compliant — opens GitHub Release in browser)
+    if (showUpdateSheet) {
+        UpdateCheckerSheet(
+            currentRepo = effectiveGithubRepo,
+            isChecking = isCheckingUpdate,
+            updateInfo = updateInfo,
+            errorMessage = updateError,
+            onSaveAndCheckRepo = { rawRepo ->
+                val sanitized = AppUpdateChecker.sanitizeRepoSlug(rawRepo)
+                if (sanitized.isNotBlank()) {
+                    coroutineScope.launch {
+                        readerPreferences.setGithubUpdateRepo(sanitized)
+                    }
+                    runUpdateCheck(sanitized)
+                } else {
+                    updateError = "Formato inválido. Use usuario/repositorio (ex: meuusuario/QuadriBox)."
+                }
+            },
+            onOpenReleaseInBrowser = { releaseUrl ->
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl))
+                runCatching { context.startActivity(intent) }.onFailure {
+                    Toast.makeText(context, "Não foi possível abrir o GitHub no navegador.", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismiss = { showUpdateSheet = false }
+        )
     }
 
     // On-Demand Cloud Comic Action Sheet (Stream CBZ online OR Download/Unpack in background!)

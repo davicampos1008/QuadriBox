@@ -71,7 +71,6 @@ class MainActivity : ComponentActivity() {
                 initialValue = null
             )
             val settings = loadedSettings ?: ReaderSettings()
-            val showFirstRunShortcutPrompt = loadedSettings != null && !settings.homeShortcutPromptShown
             val scope = rememberCoroutineScope()
 
             QuadriBoxTheme(darkTheme = settings.darkTheme) {
@@ -81,14 +80,10 @@ class MainActivity : ComponentActivity() {
                     driveViewModel = driveViewModel,
                     discoverViewModel = discoverViewModel,
                     readerViewModel = readerViewModel,
+                    readerPreferences = readerPreferences,
                     darkTheme = settings.darkTheme,
                     androidExportFolderLabel = settings.androidExportFolderLabel,
-                    showFirstRunShortcutPrompt = showFirstRunShortcutPrompt,
-                    onDismissFirstRunShortcutPrompt = {
-                        scope.launch {
-                            readerPreferences.markHomeShortcutPromptShown()
-                        }
-                    },
+                    savedGithubRepo = settings.githubUpdateRepo,
                     onToggleTheme = {
                         scope.launch {
                             readerPreferences.setDarkTheme(!settings.darkTheme)

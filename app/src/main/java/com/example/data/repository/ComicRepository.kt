@@ -28,7 +28,10 @@ import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.util.ArrayDeque
 import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 data class ActiveTransfer(
     val key: String,
@@ -40,6 +43,12 @@ data class ActiveTransfer(
 data class SavedComicResult(
     val comic: ComicEntity,
     val folderSummary: String
+)
+
+data class BatchImportResult(
+    val importedCount: Int,
+    val skippedCount: Int,
+    val foldersScanned: Int
 )
 
 class ComicRepository(
@@ -69,7 +78,8 @@ class ComicRepository(
 
     suspend fun importFromUri(
         uri: Uri,
-        sourceLabel: String = "Google Drive / Local"
+        sourceLabel: String = "Google Drive / Local",
+        overrideSeries: String? = null
     ): Result<SavedComicResult> = withContext(Dispatchers.IO) {
         val transferKey = "uri_${uri.hashCode()}"
         val displayName = resolveDisplayName(uri) ?: "quadrinho_${System.currentTimeMillis()}.cbz"
@@ -88,6 +98,7 @@ class ComicRepository(
                 originalFileName = displayName,
                 sourceLabel = sourceLabel,
                 driveFileId = null,
+                overrideSeries = overrideSeries?.takeIf { it.isNotBlank() },
                 applyExternalDestinationSync = false
             )
         }.also {
@@ -95,41 +106,83 @@ class ComicRepository(
         }
     }
 
-    suspend fun importFolderTree(treeUri: Uri): Result<Int> = withContext(Dispatchers.IO) {
+    suspend fun importFolderTree(treeUri: Uri): Result<BatchImportResult> = withContext(Dispatchers.IO) {
         val transferKey = "folder_${treeUri.hashCode()}"
-        updateTransfer(transferKey, "Pasta selecionada", -1f, "Procurando arquivos CBR e CBZ…")
+        updateTransfer(transferKey, "Pasta selecionada", -1f, "Varrendo pasta e subpastas por CBR, CBZ e PDF…")
         runCatching {
             val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-            val comicUris = mutableListOf<Pair<Uri, String>>()
-            collectComicDocsFromTree(treeUri, rootDocId, comicUris, maxDepth = 3)
-            if (comicUris.isEmpty()) {
-                throw ComicArchiveException("Nenhum arquivo .CBR ou .CBZ encontrado nesta pasta.")
+            val comicDocs = mutableListOf<Triple<Uri, String, String?>>()
+            var foldersScanned = 1
+            collectComicDocsFromTree(
+                treeUri = treeUri,
+                parentDocId = rootDocId,
+                currentFolderName = null,
+                results = comicDocs,
+                maxDepth = 8,
+                onFolderEntered = { foldersScanned++ }
+            )
+            if (comicDocs.isEmpty()) {
+                throw ComicArchiveException("Nenhum arquivo .CBR, .CBZ ou .PDF encontrado nesta pasta ou subpastas.")
             }
 
             var importedCount = 0
-            comicUris.forEachIndexed { index, (docUri, name) ->
+            var skippedCount = 0
+            comicDocs.forEachIndexed { index, (docUri, name, subFolderName) ->
                 updateTransfer(
                     transferKey,
                     name,
-                    (index + 1).toFloat() / comicUris.size.toFloat(),
-                    "Importando ${index + 1} de ${comicUris.size}…"
+                    (index + 1).toFloat() / comicDocs.size.toFloat(),
+                    "Importando ${index + 1} de ${comicDocs.size} ($foldersScanned pastas)…"
                 )
-                val res = importFromUri(docUri, sourceLabel = "Pasta Local")
-                if (res.isSuccess) importedCount++
+                val res = importFromUri(
+                    uri = docUri,
+                    sourceLabel = "Pasta Local / Drive",
+                    overrideSeries = subFolderName
+                )
+                if (res.isSuccess) importedCount++ else skippedCount++
             }
-            importedCount
+            BatchImportResult(
+                importedCount = importedCount,
+                skippedCount = skippedCount,
+                foldersScanned = foldersScanned
+            )
         }.also {
             removeTransfer(transferKey)
         }
     }
 
     /**
+     * Imports either a shared Google Drive file link OR an entire shared Google Drive folder
+     * (recursively traversing all nested subfolders and .cbz/.cbr files).
+     */
+    suspend fun importFromDriveLinkOrFolder(rawLink: String): Result<String> = withContext(Dispatchers.IO) {
+        val folderId = extractDriveFolderId(rawLink)
+        if (folderId != null) {
+            val token = _driveAccessToken.value.trim()
+            val batchRes = if (token.isNotBlank()) {
+                importDriveApiFolderRecursive(token, folderId, "Pasta do Drive")
+            } else {
+                importPublicDriveFolderLinkRecursive(folderId)
+            }
+            return@withContext batchRes.map { batch ->
+                buildBatchImportMessage(batch, "Pasta do Google Drive")
+            }
+        }
+        importFromDriveShareLink(rawLink).map { saved ->
+            "\"${saved.comic.title}\" salvo! ${saved.folderSummary}"
+        }
+    }
+
+    /**
      * Downloads a shared Google Drive file link directly to offline storage.
      */
-    suspend fun importFromDriveShareLink(rawLink: String): Result<SavedComicResult> = withContext(Dispatchers.IO) {
+    suspend fun importFromDriveShareLink(
+        rawLink: String,
+        explicitSeries: String? = null
+    ): Result<SavedComicResult> = withContext(Dispatchers.IO) {
         val fileId = extractDriveFileId(rawLink)
             ?: return@withContext Result.failure(
-                ComicArchiveException("Link do Google Drive inválido. Cole um link de arquivo compartilhado (drive.google.com/file/d/…).")
+                ComicArchiveException("Link do Google Drive inválido. Cole um link de arquivo (/file/d/…) ou pasta (/drive/folders/…).")
             )
 
         val existing = comicDao.getComicByDriveFileId(fileId)
@@ -149,7 +202,7 @@ class ComicRepository(
                 url = primaryUrl,
                 authorizationHeader = null,
                 fallbackTitle = "Quadrinho Drive ($fileId)",
-                explicitSeries = null,
+                explicitSeries = explicitSeries,
                 explicitVolume = null,
                 explicitAuthor = "",
                 sourceLabel = "Google Drive",
@@ -160,6 +213,149 @@ class ComicRepository(
             removeTransfer(transferKey)
         }
     }
+
+    /**
+     * Recursively crawls a public shared Google Drive folder (including nested subfolders)
+     * via HTTPS embeddedfolderview and imports every valid .cbz/.cbr file found.
+     */
+    private suspend fun importPublicDriveFolderLinkRecursive(rootFolderId: String): Result<BatchImportResult> =
+        withContext(Dispatchers.IO) {
+            if (!SAFE_DRIVE_ID_REGEX.matches(rootFolderId)) {
+                return@withContext Result.failure(ComicArchiveException("ID de pasta do Google Drive inválido."))
+            }
+            val transferKey = "drive_pub_folder_$rootFolderId"
+            updateTransfer(transferKey, "Pasta do Google Drive", -1f, "Varrendo pasta e subpastas compartilhadas…")
+
+            runCatching {
+                data class FolderQueueItem(val id: String, val name: String?, val depth: Int)
+                data class DiscoveredFile(val id: String, val name: String, val folderSeries: String?)
+
+                val queue = ArrayDeque<FolderQueueItem>()
+                val visitedFolders = mutableSetOf<String>()
+                val discoveredFiles = linkedMapOf<String, DiscoveredFile>()
+                queue.add(FolderQueueItem(rootFolderId, null, 0))
+                visitedFolders.add(rootFolderId)
+
+                var foldersScanned = 0
+                val maxDepth = 6
+                val maxFilesCap = 120
+
+                val entryBlockRegex = Regex(
+                    """href="https://drive\.google\.com/(file/d|drive/folders)/([a-zA-Z0-9_-]{15,})[^"]*"[^>]*>(.*?)</a>""",
+                    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+                )
+                val htmlTagRegex = Regex("""<[^>]+>""")
+
+                while (queue.isNotEmpty() && discoveredFiles.size < maxFilesCap) {
+                    val current = queue.removeFirst()
+                    foldersScanned++
+                    updateTransfer(
+                        transferKey,
+                        current.name ?: "Pasta do Google Drive",
+                        -1f,
+                        "Escaneando $foldersScanned pasta(s) • ${discoveredFiles.size} HQ(s) encontrada(s)…"
+                    )
+
+                    val viewUrl = "https://drive.google.com/embeddedfolderview?id=${current.id}#list"
+                    val html = runCatching {
+                        val req = Request.Builder()
+                            .url(viewUrl)
+                            .header("User-Agent", "Mozilla/5.0 (Android 14; Mobile) QuadriBox/1.1")
+                            .build()
+                        NetworkModule.okHttpClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) "" else resp.body?.string().orEmpty()
+                        }
+                    }.getOrDefault("")
+
+                    if (html.isBlank()) continue
+
+                    entryBlockRegex.findAll(html).forEach { match ->
+                        val kind = match.groupValues[1].lowercase()
+                        val itemId = match.groupValues[2]
+                        val rawTitle = htmlTagRegex.replace(match.groupValues[3], " ")
+                            .replace("&amp;", "&")
+                            .replace("&quot;", "\"")
+                            .replace("&#39;", "'")
+                            .replace(Regex("""\s+"""), " ")
+                            .trim()
+
+                        if (kind == "drive/folders") {
+                            if (current.depth < maxDepth && visitedFolders.add(itemId)) {
+                                queue.add(
+                                    FolderQueueItem(
+                                        id = itemId,
+                                        name = rawTitle.ifBlank { current.name },
+                                        depth = current.depth + 1
+                                    )
+                                )
+                            }
+                        } else if (kind == "file/d") {
+                            val lower = rawTitle.lowercase()
+                            val looksLikeComic = lower.endsWith(".cbz") || lower.endsWith(".cbr") || lower.endsWith(".pdf") ||
+                                lower.contains(".cbz") || lower.contains(".cbr") || lower.contains(".pdf") || rawTitle.isBlank()
+                            if (looksLikeComic && discoveredFiles.size < maxFilesCap) {
+                                discoveredFiles.putIfAbsent(
+                                    itemId,
+                                    DiscoveredFile(
+                                        id = itemId,
+                                        name = rawTitle.ifBlank { "Quadrinho_$itemId.cbz" },
+                                        folderSeries = current.name
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (discoveredFiles.isEmpty()) {
+                    throw ComicArchiveException(
+                        "Nenhum arquivo .CBR, .CBZ ou .PDF acessível foi encontrado nesta pasta. " +
+                            "Verifique se o link está liberado como \"Qualquer pessoa com o link\" ou conecte sua conta via token OAuth2 abaixo."
+                    )
+                }
+
+                var imported = 0
+                var skipped = 0
+                val fileList = discoveredFiles.values.toList()
+                fileList.forEachIndexed { index, item ->
+                    val existing = comicDao.getComicByDriveFileId(item.id)
+                    if (existing != null && File(existing.filePath).exists()) {
+                        skipped++
+                        return@forEachIndexed
+                    }
+                    updateTransfer(
+                        transferKey,
+                        item.name,
+                        (index + 1).toFloat() / fileList.size.toFloat(),
+                        "Baixando ${index + 1} de ${fileList.size} ($foldersScanned pastas)…"
+                    )
+                    val res = runCatching {
+                        val primaryUrl = "https://drive.usercontent.google.com/download?id=${item.id}&export=download&confirm=t"
+                        downloadArchiveToOffline(
+                            transferKey = "drive_item_${item.id}",
+                            url = primaryUrl,
+                            authorizationHeader = null,
+                            fallbackTitle = item.name,
+                            explicitSeries = item.folderSeries,
+                            explicitVolume = null,
+                            explicitAuthor = "",
+                            sourceLabel = "Google Drive",
+                            driveFileId = item.id,
+                            applyExternalDestinationSync = false
+                        )
+                    }.also { removeTransfer("drive_item_${item.id}") }
+                    if (res.isSuccess) imported++ else skipped++
+                }
+
+                BatchImportResult(
+                    importedCount = imported,
+                    skippedCount = skipped,
+                    foldersScanned = foldersScanned
+                )
+            }.also {
+                removeTransfer(transferKey)
+            }
+        }
 
     /**
      * Safely downloads a direct HTTPS .cbz / .cbr URL (e.g. from an open repository),
@@ -220,7 +416,7 @@ class ComicRepository(
                 _driveAccessToken.value = cleanToken
                 val sanitizedSearch = searchTerm.trim().replace("'", "\\'")
                 val query = buildString {
-                    append("(name contains '.cbz' or name contains '.cbr' or mimeType = 'application/vnd.comicbook+zip' or mimeType = 'application/vnd.comicbook-rar') and trashed = false")
+                    append("(name contains '.cbz' or name contains '.cbr' or name contains '.pdf' or mimeType = 'application/vnd.comicbook+zip' or mimeType = 'application/vnd.comicbook-rar' or mimeType = 'application/pdf') and trashed = false")
                     if (sanitizedSearch.isNotBlank()) {
                         append(" and name contains '$sanitizedSearch'")
                     }
@@ -232,9 +428,188 @@ class ComicRepository(
             }
         }
 
+    /**
+     * Lists folders from the user's Google Drive via Drive REST API v3 so they can
+     * import an entire folder + all subfolders in 1 tap.
+     */
+    suspend fun listDriveFolders(
+        accessToken: String,
+        searchTerm: String = ""
+    ): Result<List<DriveFileDto>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanToken = accessToken.trim().removePrefix("Bearer ").trim()
+            if (cleanToken.isBlank()) {
+                throw ComicArchiveException("Informe um token OAuth2 válido do Google Drive.")
+            }
+            _driveAccessToken.value = cleanToken
+            val sanitizedSearch = searchTerm.trim().replace("'", "\\'")
+            val query = buildString {
+                append("mimeType = 'application/vnd.google-apps.folder' and trashed = false")
+                if (sanitizedSearch.isNotBlank()) {
+                    append(" and name contains '$sanitizedSearch'")
+                }
+            }
+            val collected = mutableListOf<DriveFileDto>()
+            var pageToken: String? = null
+            var pages = 0
+            do {
+                val resp = NetworkModule.googleDriveApi.listFolders(
+                    authorization = "Bearer $cleanToken",
+                    query = query,
+                    pageToken = pageToken
+                )
+                collected.addAll(resp.files)
+                pageToken = resp.nextPageToken
+                pages++
+            } while (!pageToken.isNullOrBlank() && pages < 3)
+            collected.sortedBy { it.name.lowercase() }
+        }
+    }
+
+    /**
+     * Recursively imports an entire Google Drive folder and all nested subfolders via Drive REST API v3.
+     */
+    suspend fun importDriveApiFolderRecursive(
+        accessToken: String,
+        folderId: String,
+        folderName: String
+    ): Result<BatchImportResult> = withContext(Dispatchers.IO) {
+        val cleanToken = accessToken.trim().removePrefix("Bearer ").trim()
+        if (cleanToken.isBlank()) {
+            return@withContext Result.failure(ComicArchiveException("Informe um token OAuth2 válido do Google Drive."))
+        }
+        if (!SAFE_DRIVE_ID_REGEX.matches(folderId)) {
+            return@withContext Result.failure(ComicArchiveException("ID de pasta do Google Drive inválido."))
+        }
+        _driveAccessToken.value = cleanToken
+        val transferKey = "drive_api_folder_$folderId"
+        updateTransfer(transferKey, folderName, -1f, "Listando arquivos e subpastas no Drive…")
+
+        runCatching {
+            data class FolderNode(val id: String, val name: String, val depth: Int)
+            data class QueuedDriveFile(val file: DriveFileDto, val seriesFolderName: String)
+
+            val queue = ArrayDeque<FolderNode>()
+            val visited = mutableSetOf<String>()
+            val filesToImport = mutableListOf<QueuedDriveFile>()
+            queue.add(FolderNode(folderId, folderName, 0))
+            visited.add(folderId)
+
+            var foldersScanned = 0
+            val maxDepth = 8
+
+            while (queue.isNotEmpty()) {
+                val node = queue.removeFirst()
+                foldersScanned++
+                updateTransfer(
+                    transferKey,
+                    node.name,
+                    -1f,
+                    "Escaneando $foldersScanned pasta(s) • ${filesToImport.size} HQ(s) encontradas…"
+                )
+                var pageToken: String? = null
+                do {
+                    val resp = NetworkModule.googleDriveApi.listComicFiles(
+                        authorization = "Bearer $cleanToken",
+                        query = "'${node.id}' in parents and trashed = false",
+                        orderBy = "name",
+                        pageToken = pageToken
+                    )
+                    for (entry in resp.files) {
+                        if (entry.mimeType == "application/vnd.google-apps.folder") {
+                            if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(entry.id) && visited.add(entry.id)) {
+                                queue.add(FolderNode(entry.id, entry.name, node.depth + 1))
+                            }
+                        } else {
+                            val lower = entry.name.lowercase()
+                            val isComic = lower.endsWith(".cbz") || lower.endsWith(".cbr") || lower.endsWith(".pdf") ||
+                                entry.mimeType.equals("application/vnd.comicbook+zip", ignoreCase = true) ||
+                                entry.mimeType.equals("application/vnd.comicbook-rar", ignoreCase = true) ||
+                                entry.mimeType.equals("application/pdf", ignoreCase = true)
+                            if (isComic) {
+                                filesToImport.add(QueuedDriveFile(entry, node.name))
+                            }
+                        }
+                    }
+                    pageToken = resp.nextPageToken
+                } while (!pageToken.isNullOrBlank())
+            }
+
+            if (filesToImport.isEmpty()) {
+                throw ComicArchiveException("Nenhum arquivo .CBR, .CBZ ou .PDF encontrado em \"$folderName\" ou suas subpastas.")
+            }
+
+            var imported = 0
+            var skipped = 0
+            filesToImport.forEachIndexed { idx, item ->
+                val existing = comicDao.getComicByDriveFileId(item.file.id)
+                if (existing != null && File(existing.filePath).exists()) {
+                    skipped++
+                    return@forEachIndexed
+                }
+                updateTransfer(
+                    transferKey,
+                    item.file.name,
+                    (idx + 1).toFloat() / filesToImport.size.toFloat(),
+                    "Importando ${idx + 1} de ${filesToImport.size} ($foldersScanned pastas)…"
+                )
+                val res = downloadFromDriveApi(
+                    accessToken = cleanToken,
+                    driveFile = item.file,
+                    explicitSeries = item.seriesFolderName
+                )
+                if (res.isSuccess) imported++ else skipped++
+            }
+            BatchImportResult(
+                importedCount = imported,
+                skippedCount = skipped,
+                foldersScanned = foldersScanned
+            )
+        }.also {
+            removeTransfer(transferKey)
+        }
+    }
+
+    /**
+     * Imports a batch of listed Google Drive files in one action.
+     */
+    suspend fun importDriveFilesBatch(
+        accessToken: String,
+        files: List<DriveFileDto>
+    ): Result<BatchImportResult> = withContext(Dispatchers.IO) {
+        if (files.isEmpty()) {
+            return@withContext Result.failure(ComicArchiveException("Nenhum arquivo listado para importar."))
+        }
+        val transferKey = "drive_batch_${files.size}"
+        updateTransfer(transferKey, "Lote do Google Drive", 0f, "Iniciando importação em lote…")
+        runCatching {
+            var imported = 0
+            var skipped = 0
+            files.forEachIndexed { idx, file ->
+                val existing = comicDao.getComicByDriveFileId(file.id)
+                if (existing != null && File(existing.filePath).exists()) {
+                    skipped++
+                    return@forEachIndexed
+                }
+                updateTransfer(
+                    transferKey,
+                    file.name,
+                    (idx + 1).toFloat() / files.size.toFloat(),
+                    "Importando ${idx + 1} de ${files.size}…"
+                )
+                val res = downloadFromDriveApi(accessToken, file)
+                if (res.isSuccess) imported++ else skipped++
+            }
+            BatchImportResult(importedCount = imported, skippedCount = skipped, foldersScanned = 1)
+        }.also {
+            removeTransfer(transferKey)
+        }
+    }
+
     suspend fun downloadFromDriveApi(
         accessToken: String,
-        driveFile: DriveFileDto
+        driveFile: DriveFileDto,
+        explicitSeries: String? = null
     ): Result<SavedComicResult> = withContext(Dispatchers.IO) {
         val existing = comicDao.getComicByDriveFileId(driveFile.id)
         if (existing != null && File(existing.filePath).exists()) {
@@ -255,7 +630,7 @@ class ComicRepository(
                 url = downloadUrl,
                 authorizationHeader = "Bearer $cleanToken",
                 fallbackTitle = driveFile.name,
-                explicitSeries = null,
+                explicitSeries = explicitSeries,
                 explicitVolume = null,
                 explicitAuthor = "",
                 sourceLabel = "Google Drive",
@@ -295,6 +670,97 @@ class ComicRepository(
                 removeTransfer(transferKey)
             }
         }
+
+    /**
+     * Packages an online multi-page comic/manga chapter (e.g. from MangaDex) into a standard
+     * offline .CBZ archive saved automatically in the user's smart series folder.
+     */
+    suspend fun downloadChapterPagesAsCbz(
+        seriesTitle: String,
+        chapterLabel: String,
+        pageUrls: List<String>,
+        externalId: String,
+        sourceLabel: String = "MangaDex"
+    ): Result<SavedComicResult> = withContext(Dispatchers.IO) {
+        val existing = comicDao.getComicByDriveFileId(externalId)
+        if (existing != null && File(existing.filePath).exists()) {
+            return@withContext Result.success(
+                SavedComicResult(existing, "Já disponível na sua estante offline.")
+            )
+        }
+        val safeUrls = pageUrls.filter { NetworkModule.isSafeHttpsUrl(it) }
+        if (safeUrls.isEmpty()) {
+            return@withContext Result.failure(
+                ComicArchiveException("Nenhuma página válida encontrada para salvar este capítulo.")
+            )
+        }
+
+        val fullTitle = "$seriesTitle — $chapterLabel"
+        val transferKey = "chapter_$externalId"
+        updateTransfer(transferKey, fullTitle, 0f, "Preparando .CBZ (0/${safeUrls.size} páginas)…")
+
+        val tempFile = File(archiveEngine.comicsDir, "cbz_${UUID.randomUUID()}.tmp")
+        try {
+            var writtenPages = 0
+            ZipOutputStream(FileOutputStream(tempFile)).use { zos ->
+                safeUrls.forEachIndexed { idx, pageUrl ->
+                    updateTransfer(
+                        transferKey,
+                        fullTitle,
+                        (idx + 1).toFloat() / safeUrls.size.toFloat(),
+                        "Baixando página ${idx + 1} de ${safeUrls.size}…"
+                    )
+                    val req = Request.Builder()
+                        .url(pageUrl)
+                        .header("User-Agent", "QuadriBox/1.1 (Android Comic Reader)")
+                        .build()
+                    NetworkModule.okHttpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val bytes = resp.body?.bytes()
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                val ext = when {
+                                    pageUrl.lowercase().contains(".png") -> "png"
+                                    pageUrl.lowercase().contains(".webp") -> "webp"
+                                    else -> "jpg"
+                                }
+                                val entryName = String.format("%04d.%s", idx + 1, ext)
+                                zos.putNextEntry(ZipEntry(entryName))
+                                zos.write(bytes)
+                                zos.closeEntry()
+                                writtenPages++
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (writtenPages == 0) {
+                tempFile.delete()
+                return@withContext Result.failure(
+                    ComicArchiveException("Não foi possível baixar as páginas deste capítulo.")
+                )
+            }
+
+            val parsed = ComicMetadataParser.parseFilename(fullTitle)
+            Result.success(
+                finalizeImportedFile(
+                    tempFile = tempFile,
+                    originalFileName = "$fullTitle.cbz",
+                    sourceLabel = sourceLabel,
+                    driveFileId = externalId,
+                    overrideTitle = fullTitle,
+                    overrideSeries = seriesTitle.ifBlank { parsed.seriesName },
+                    overrideVolume = parsed.volumeNumber,
+                    applyExternalDestinationSync = true
+                )
+            )
+        } catch (t: Throwable) {
+            if (tempFile.exists()) tempFile.delete()
+            Result.failure(t)
+        } finally {
+            removeTransfer(transferKey)
+        }
+    }
 
     /**
      * Uploads an already-offline comic into a fuzzy-matched (or newly created) folder in Google Drive.
@@ -537,13 +1003,14 @@ class ComicRepository(
         val formatLabel = when (detected) {
             DetectedArchiveFormat.ZIP_CBZ -> "CBZ"
             DetectedArchiveFormat.RAR4_CBR -> "CBR"
+            DetectedArchiveFormat.PDF -> "PDF"
             DetectedArchiveFormat.RAR5_UNSUPPORTED -> {
                 tempFile.delete()
-                throw ComicArchiveException("Este CBR usa RAR5 (não suportado). Use arquivos CBZ ou CBR (RAR4).")
+                throw ComicArchiveException("Este CBR usa RAR5 (não suportado). Use arquivos CBZ, CBR (RAR4) ou PDF.")
             }
             DetectedArchiveFormat.UNKNOWN -> {
                 tempFile.delete()
-                throw ComicArchiveException("Download bloqueado por segurança: arquivo não é um CBZ ou CBR válido.")
+                throw ComicArchiveException("Download bloqueado por segurança: arquivo não é um CBZ, CBR ou PDF válido.")
             }
         }
 
@@ -556,7 +1023,11 @@ class ComicRepository(
             comicsRoot = archiveEngine.comicsDir,
             seriesName = finalSeries
         )
-        val ext = if (formatLabel == "CBR") "cbr" else "cbz"
+        val ext = when (formatLabel) {
+            "CBR" -> "cbr"
+            "PDF" -> "pdf"
+            else -> "cbz"
+        }
         val safeBase = SmartFolderMatcher.sanitizeFolderName(finalTitle)
             .take(48)
             .ifBlank { "quadrinho" }
@@ -674,8 +1145,10 @@ class ComicRepository(
     private fun collectComicDocsFromTree(
         treeUri: Uri,
         parentDocId: String,
-        results: MutableList<Pair<Uri, String>>,
-        maxDepth: Int
+        currentFolderName: String?,
+        results: MutableList<Triple<Uri, String, String?>>,
+        maxDepth: Int,
+        onFolderEntered: () -> Unit
     ) {
         if (maxDepth < 0) return
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
@@ -693,12 +1166,20 @@ class ComicRepository(
                 val name = cursor.getString(nameIdx) ?: continue
                 val mime = cursor.getString(mimeIdx) ?: ""
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    collectComicDocsFromTree(treeUri, docId, results, maxDepth - 1)
+                    onFolderEntered()
+                    collectComicDocsFromTree(
+                        treeUri = treeUri,
+                        parentDocId = docId,
+                        currentFolderName = name,
+                        results = results,
+                        maxDepth = maxDepth - 1,
+                        onFolderEntered = onFolderEntered
+                    )
                 } else {
                     val lower = name.lowercase()
-                    if (lower.endsWith(".cbz") || lower.endsWith(".cbr")) {
+                    if (lower.endsWith(".cbz") || lower.endsWith(".cbr") || lower.endsWith(".pdf")) {
                         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                        results.add(docUri to name)
+                        results.add(Triple(docUri, name, currentFolderName))
                     }
                 }
             }
@@ -716,6 +1197,12 @@ class ComicRepository(
         return uri.lastPathSegment?.substringAfterLast('/')
     }
 
+    fun extractDriveFolderId(input: String): String? {
+        val trimmed = input.trim()
+        val match = Regex("""/folders/([a-zA-Z0-9_-]{15,})""").find(trimmed)
+        return match?.groupValues?.get(1)
+    }
+
     private fun extractDriveFileId(input: String): String? {
         val trimmed = input.trim()
         val patterns = listOf(
@@ -728,6 +1215,26 @@ class ComicRepository(
             if (match != null) return match.groupValues[1]
         }
         return null
+    }
+
+    private fun buildBatchImportMessage(batch: BatchImportResult, originLabel: String): String {
+        val folderText = if (batch.foldersScanned > 1) {
+            "${batch.foldersScanned} pastas e subpastas varridas"
+        } else {
+            "1 pasta varrida"
+        }
+        return when {
+            batch.importedCount > 0 && batch.skippedCount > 0 ->
+                "$originLabel: ${batch.importedCount} HQ(s) importadas ($folderText; ${batch.skippedCount} já estavam na estante ou foram ignoradas)."
+            batch.importedCount > 0 ->
+                "$originLabel: ${batch.importedCount} HQ(s) importadas e organizadas por série ($folderText)!"
+            else ->
+                "$originLabel: todos os quadrinhos encontrados já estavam na sua estante offline ($folderText)."
+        }
+    }
+
+    companion object {
+        private val SAFE_DRIVE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{10,80}$")
     }
 
     private fun extractFilenameFromHeader(header: String?): String? {

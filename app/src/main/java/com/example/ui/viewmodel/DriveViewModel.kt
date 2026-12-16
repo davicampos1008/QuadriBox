@@ -23,6 +23,8 @@ data class DriveUiState(
     val oauthTokenInput: String = "",
     val driveSearchFilter: String = "",
     val isLoadingDriveApi: Boolean = false,
+    val isImportingFolderBatch: Boolean = false,
+    val driveApiFolders: List<DriveFileDto> = emptyList(),
     val driveApiFiles: List<DriveFileDto> = emptyList(),
     val driveApiConnected: Boolean = false,
     val recentDriveComics: List<ComicEntity> = emptyList(),
@@ -148,17 +150,20 @@ class DriveViewModel(
 
     fun importFromFolderTree(treeUri: Uri) {
         viewModelScope.launch {
+            localState.update { it.copy(isImportingFolderBatch = true, statusMessage = null, isError = false) }
             val res = comicRepository.importFolderTree(treeUri)
-            res.onSuccess { count ->
+            res.onSuccess { batch ->
                 localState.update {
                     it.copy(
-                        statusMessage = "$count quadrinhos importados da pasta selecionada!",
+                        isImportingFolderBatch = false,
+                        statusMessage = "${batch.importedCount} HQ(s) importadas de ${batch.foldersScanned} pasta(s) e subpastas!",
                         isError = false
                     )
                 }
             }.onFailure { err ->
                 localState.update {
                     it.copy(
+                        isImportingFolderBatch = false,
                         statusMessage = err.message ?: "Não foi possível importar a pasta.",
                         isError = true
                     )
@@ -171,19 +176,19 @@ class DriveViewModel(
         val link = localState.value.shareLinkInput.trim()
         if (link.isBlank()) {
             localState.update {
-                it.copy(statusMessage = "Cole um link de arquivo compartilhado do Google Drive.", isError = true)
+                it.copy(statusMessage = "Cole um link de arquivo ou pasta compartilhada do Google Drive.", isError = true)
             }
             return
         }
         viewModelScope.launch {
             localState.update { it.copy(isDownloadingLink = true, statusMessage = null, isError = false) }
-            val result = comicRepository.importFromDriveShareLink(link)
-            result.onSuccess { saved ->
+            val result = comicRepository.importFromDriveLinkOrFolder(link)
+            result.onSuccess { summary ->
                 localState.update {
                     it.copy(
                         isDownloadingLink = false,
                         shareLinkInput = "",
-                        statusMessage = "\"${saved.comic.title}\" salvo! ${saved.folderSummary}",
+                        statusMessage = summary,
                         isError = false
                     )
                 }
@@ -191,7 +196,7 @@ class DriveViewModel(
                 localState.update {
                     it.copy(
                         isDownloadingLink = false,
-                        statusMessage = err.message ?: "Erro ao baixar do Google Drive.",
+                        statusMessage = err.message ?: "Erro ao importar do Google Drive.",
                         isError = true
                     )
                 }
@@ -204,27 +209,92 @@ class DriveViewModel(
         val filter = localState.value.driveSearchFilter.trim()
         viewModelScope.launch {
             localState.update { it.copy(isLoadingDriveApi = true, statusMessage = null, isError = false) }
-            val res = comicRepository.listDriveApiFiles(token, filter)
-            res.onSuccess { files ->
+            val foldersRes = comicRepository.listDriveFolders(token, filter)
+            val filesRes = comicRepository.listDriveApiFiles(token, filter)
+            if (filesRes.isSuccess) {
+                val files = filesRes.getOrDefault(emptyList())
+                val folders = foldersRes.getOrDefault(emptyList())
                 localState.update {
                     it.copy(
                         isLoadingDriveApi = false,
+                        driveApiFolders = folders,
                         driveApiFiles = files,
                         driveApiConnected = true,
-                        statusMessage = if (files.isEmpty()) {
-                            "Conectado! Nenhum .CBR/.CBZ encontrado ainda no Drive."
-                        } else {
-                            "Conectado! ${files.size} quadrinhos encontrados no Google Drive."
-                        },
+                        statusMessage = "Conectado! ${folders.size} pasta(s) e ${files.size} arquivo(s) CBR/CBZ/PDF encontrados.",
+                        isError = false
+                    )
+                }
+            } else {
+                val err = filesRes.exceptionOrNull()
+                localState.update {
+                    it.copy(
+                        isLoadingDriveApi = false,
+                        driveApiConnected = false,
+                        statusMessage = "Falha na API Drive: ${err?.message ?: "verifique o token OAuth2."}",
+                        isError = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun importDriveApiFolder(folder: DriveFileDto) {
+        val token = localState.value.oauthTokenInput.trim()
+        viewModelScope.launch {
+            localState.update {
+                it.copy(
+                    isImportingFolderBatch = true,
+                    statusMessage = "Importando pasta \"${folder.name}\" e todas as subpastas…",
+                    isError = false
+                )
+            }
+            val res = comicRepository.importDriveApiFolderRecursive(token, folder.id, folder.name)
+            res.onSuccess { batch ->
+                localState.update {
+                    it.copy(
+                        isImportingFolderBatch = false,
+                        statusMessage = "Pasta \"${folder.name}\": ${batch.importedCount} HQ(s) importadas (${batch.foldersScanned} pastas/subpastas varridas)!",
                         isError = false
                     )
                 }
             }.onFailure { err ->
                 localState.update {
                     it.copy(
-                        isLoadingDriveApi = false,
-                        driveApiConnected = false,
-                        statusMessage = "Falha na API Drive: ${err.message ?: "verifique o token OAuth2."}",
+                        isImportingFolderBatch = false,
+                        statusMessage = err.message ?: "Falha ao importar pasta do Drive.",
+                        isError = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun importAllListedDriveFiles() {
+        val token = localState.value.oauthTokenInput.trim()
+        val files = localState.value.driveApiFiles
+        if (files.isEmpty()) return
+        viewModelScope.launch {
+            localState.update {
+                it.copy(
+                    isImportingFolderBatch = true,
+                    statusMessage = "Importando todos os ${files.size} arquivos listados…",
+                    isError = false
+                )
+            }
+            val res = comicRepository.importDriveFilesBatch(token, files)
+            res.onSuccess { batch ->
+                localState.update {
+                    it.copy(
+                        isImportingFolderBatch = false,
+                        statusMessage = "${batch.importedCount} HQ(s) importadas em lote (${batch.skippedCount} já estavam offline)!",
+                        isError = false
+                    )
+                }
+            }.onFailure { err ->
+                localState.update {
+                    it.copy(
+                        isImportingFolderBatch = false,
+                        statusMessage = err.message ?: "Falha na importação em lote.",
                         isError = true
                     )
                 }

@@ -7,7 +7,7 @@ data class ParsedComicInfo(
 )
 
 object ComicMetadataParser {
-    private val bracketNoiseRegex = Regex("""[\[(]([^\])]*?(scan|digital|cbr|cbz|hq|br|pt-br|hd|web|rip|empire|minutemen|zone)[^\])]*?)[\])]""", RegexOption.IGNORE_CASE)
+    private val bracketNoiseRegex = Regex("""[\[(]([^\])]*?(scan|digital|cbr|cbz|pdf|hq|br|pt-br|hd|web|rip|empire|minutemen|zone)[^\])]*?)[\])]""", RegexOption.IGNORE_CASE)
     private val volumeExplicitRegex = Regex("""(?i)\b(?:vol(?:ume)?\.?|v\.?|cap(?:[íi]tulo)?\.?|ed(?:i[çc][ãa]o)?\.?|tome|book|issue|#)\s*0*(\d{1,4})\b""")
     private val trailingNumberRegex = Regex("""^(.*?)[\s\-–_]+0*(\d{1,4})(?:\s*(?:\(\d{4}\))?)?$""")
     private val yearRegex = Regex("""\s*\(\d{4}\)\s*""")
@@ -17,7 +17,7 @@ object ComicMetadataParser {
         val withoutExt = rawFileName
             .substringAfterLast('/')
             .substringAfterLast('\\')
-            .replace(Regex("""(?i)\.(cbz|cbr|zip|rar)$"""), "")
+            .replace(Regex("""(?i)\.(cbz|cbr|pdf|zip|rar)$"""), "")
 
         val normalized = withoutExt
             .replace('_', ' ')

@@ -3,6 +3,10 @@ package com.example.data.archive
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import com.github.junrar.Archive
 import com.github.junrar.rarfile.FileHeader
@@ -18,6 +22,7 @@ import java.util.zip.ZipFile
 enum class DetectedArchiveFormat {
     ZIP_CBZ,
     RAR4_CBR,
+    PDF,
     RAR5_UNSUPPORTED,
     UNKNOWN
 }
@@ -51,11 +56,26 @@ class ComicArchiveEngine(private val context: Context) {
     private val cbrCacheRoot: File
         get() = File(context.cacheDir, "cbr_pages").apply { mkdirs() }
 
+    private val pdfRenderLock = Any()
+
     fun detectArchiveFormat(file: File): DetectedArchiveFormat {
         if (!file.exists() || file.length() < 4L) return DetectedArchiveFormat.UNKNOWN
-        val header = ByteArray(8)
+        val header = ByteArray(16)
         val read = FileInputStream(file).use { it.read(header) }
         if (read < 4) return DetectedArchiveFormat.UNKNOWN
+
+        // PDF signature: %PDF- (allow optional UTF-8 BOM or leading whitespace within first 16 bytes)
+        for (offset in 0..(read - 5).coerceAtLeast(0)) {
+            if (offset + 4 < read &&
+                header[offset] == 0x25.toByte() &&     // '%'
+                header[offset + 1] == 0x50.toByte() && // 'P'
+                header[offset + 2] == 0x44.toByte() && // 'D'
+                header[offset + 3] == 0x46.toByte() && // 'F'
+                header[offset + 4] == 0x2D.toByte()    // '-'
+            ) {
+                return DetectedArchiveFormat.PDF
+            }
+        }
 
         // ZIP signature: PK\x03\x04 or PK\x05\x06 or PK\x07\x08
         if (header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()) {
@@ -119,15 +139,36 @@ class ComicArchiveEngine(private val context: Context) {
                 )
             }
 
+            DetectedArchiveFormat.PDF -> {
+                val pageCount = synchronized(pdfRenderLock) {
+                    try {
+                        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                            PdfRenderer(pfd).use { renderer -> renderer.pageCount }
+                        }
+                    } catch (sec: SecurityException) {
+                        throw ComicArchiveException("Este PDF está protegido por senha e não pôde ser aberto.")
+                    } catch (_: Throwable) {
+                        throw ComicArchiveException("Não foi possível ler este arquivo PDF. Ele pode estar corrompido.")
+                    }
+                }
+                if (pageCount <= 0) {
+                    throw ComicArchiveException("Nenhuma página encontrada neste arquivo PDF.")
+                }
+                IndexedComicArchive(
+                    format = detected,
+                    pageEntries = List(pageCount) { idx -> idx.toString() }
+                )
+            }
+
             DetectedArchiveFormat.RAR5_UNSUPPORTED -> {
                 throw ComicArchiveException(
-                    "Este arquivo CBR usa compressão RAR5. Converta para CBZ ou RAR4 para leitura offline."
+                    "Este arquivo CBR usa compressão RAR5. Converta para CBZ, CBR (RAR4) ou PDF para leitura offline."
                 )
             }
 
             DetectedArchiveFormat.UNKNOWN -> {
                 throw ComicArchiveException(
-                    "Formato inválido. Escolha um arquivo .CBZ (ZIP) ou .CBR (RAR) válido."
+                    "Formato inválido. Escolha um arquivo .CBZ (ZIP), .CBR (RAR) ou .PDF válido."
                 )
             }
         }
@@ -283,10 +324,39 @@ class ComicArchiveEngine(private val context: Context) {
                     BitmapFactory.decodeFile(pageFile.absolutePath, decodeOpts)
                 }
 
+                DetectedArchiveFormat.PDF -> {
+                    val pageIdx = entryName.toIntOrNull() ?: return null
+                    renderPdfPage(file, pageIdx, targetWidthPx)
+                }
+
                 else -> null
             }
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun renderPdfPage(file: File, pageIndex: Int, targetWidthPx: Int): Bitmap? {
+        return synchronized(pdfRenderLock) {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    if (pageIndex !in 0 until renderer.pageCount) return@synchronized null
+                    renderer.openPage(pageIndex).use { page ->
+                        val srcWidth = page.width.coerceAtLeast(1)
+                        val srcHeight = page.height.coerceAtLeast(1)
+                        val desiredWidth = targetWidthPx.coerceIn(180, 2200)
+                        val scale = desiredWidth.toFloat() / srcWidth.toFloat()
+                        val bmpWidth = (srcWidth * scale).toInt().coerceAtLeast(1)
+                        val bmpHeight = (srcHeight * scale).toInt().coerceIn(1, 4200)
+
+                        val bitmap = Bitmap.createBitmap(bmpWidth, bmpHeight, Bitmap.Config.ARGB_8888)
+                        val canvas = Canvas(bitmap)
+                        canvas.drawColor(Color.WHITE)
+                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        bitmap
+                    }
+                }
+            }
         }
     }
 

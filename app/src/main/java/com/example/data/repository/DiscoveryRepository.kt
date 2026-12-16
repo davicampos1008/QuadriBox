@@ -4,6 +4,7 @@ import com.example.data.archive.ComicMetadataParser
 import com.example.data.remote.GoogleDriveApi
 import com.example.data.remote.InternetArchiveApi
 import com.example.data.remote.JikanApi
+import com.example.data.remote.MangaDexApi
 import com.example.data.remote.NetworkModule
 import com.example.data.remote.OpenLibraryApi
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +13,31 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
+
+data class OnlineChapterItem(
+    val chapterId: String,
+    val seriesTitle: String,
+    val volumeNumber: String?,
+    val chapterNumber: String?,
+    val chapterTitle: String,
+    val language: String,
+    val pageCount: Int
+) {
+    val displayLabel: String
+        get() {
+            val ch = chapterNumber?.takeIf { it.isNotBlank() }?.let { "Cap. $it" } ?: "Edição"
+            val vol = volumeNumber?.takeIf { it.isNotBlank() }?.let { "Vol. $it • " } ?: ""
+            val titleSuffix = chapterTitle.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""
+            return "$vol$ch$titleSuffix"
+        }
+
+    val languageBadge: String
+        get() = when (language.lowercase()) {
+            "pt-br", "pt" -> "PT-BR"
+            "en" -> "EN"
+            else -> language.uppercase()
+        }
+}
 
 data class OnlineDownloadableComic(
     val id: String,
@@ -22,9 +48,12 @@ data class OnlineDownloadableComic(
     val coverUrl: String,
     val downloadUrl: String,
     val fileName: String,
-    val format: String, // CBZ or CBR
+    val format: String, // CBZ, CBR, CAPÍTULOS, ONLINE
     val fileSizeBytes: Long,
-    val source: String = "Internet Archive"
+    val source: String = "Internet Archive",
+    val mangaDexMangaId: String? = null,
+    val languageTag: String = "",
+    val hasDirectArchiveDownload: Boolean = true
 )
 
 data class CoverCandidate(
@@ -61,74 +90,278 @@ class DiscoveryRepository(
     private val archiveApi: InternetArchiveApi = NetworkModule.internetArchiveApi,
     private val openLibraryApi: OpenLibraryApi = NetworkModule.openLibraryApi,
     private val jikanApi: JikanApi = NetworkModule.jikanApi,
+    private val mangaDexApi: MangaDexApi = NetworkModule.mangaDexApi,
     val googleDriveApi: GoogleDriveApi = NetworkModule.googleDriveApi
 ) {
 
     /**
-     * Searches Internet Archive for legal public-domain/open-access comics with real CBZ/CBR downloads.
+     * Searches multiple live open comic repositories in parallel (MangaDex PT-BR/EN,
+     * Internet Archive Comics, Golden Age & Digital Comic Museum) returning comics with
+     * cover previews ready to open & read or download directly inside QuadriBox.
      */
     suspend fun searchDownloadableComics(rawQuery: String): List<OnlineDownloadableComic> =
         withContext(Dispatchers.IO) {
             val clean = rawQuery.trim().replace("\"", "")
-            val luceneQuery = if (clean.isBlank()) {
-                "mediatype:texts AND (collection:comics OR subject:\"comic books\") AND (format:\"Comic Book ZIP\" OR format:\"Single Page Processed JP2 ZIP\" OR format:\"Comic Book RAR\")"
-            } else {
-                "($clean) AND mediatype:texts AND (collection:comics OR subject:comics OR subject:\"comic books\" OR format:\"Comic Book ZIP\" OR format:\"Comic Book RAR\")"
-            }
-
-            val docs = runCatching {
-                archiveApi.searchComics(query = luceneQuery, rows = 14).response?.docs.orEmpty()
-            }.getOrDefault(emptyList())
+            val translatedEn = translateCommonPtQueryToEn(clean)
 
             coroutineScope {
-                docs.take(10).mapNotNull { doc ->
-                    val identifier = doc.identifier ?: return@mapNotNull null
-                    async {
-                        resolveArchiveComicFile(
-                            identifier = identifier,
-                            title = doc.title ?: identifier,
-                            author = doc.creatorText,
-                            year = doc.year.orEmpty(),
-                            description = doc.descriptionText
-                        )
-                    }
-                }.awaitAll().filterNotNull()
+                val mangaDexJob = async {
+                    searchMangaDexComics(clean, translatedEn)
+                }
+                val archivePrimaryJob = async {
+                    searchInternetArchiveComics(clean, collectionHint = null, sourceLabel = "Internet Archive", maxItems = 10)
+                }
+                val archiveGoldenAgeJob = async {
+                    val q = if (translatedEn.isNotBlank() && !translatedEn.equals(clean, ignoreCase = true)) {
+                        translatedEn
+                    } else clean
+                    searchInternetArchiveComics(
+                        cleanQuery = q,
+                        collectionHint = "(collection:digitalcomicmuseum OR collection:goldenagecomics OR collection:comics_inbox)",
+                        sourceLabel = "Acervo Era de Ouro",
+                        maxItems = 8
+                    )
+                }
+
+                val mangaDexItems = mangaDexJob.await()
+                val archivePrimary = archivePrimaryJob.await()
+                val archiveGolden = archiveGoldenAgeJob.await()
+
+                // Interleave so user immediately sees both PT-BR/EN readable series and direct CBZ/CBR issues!
+                val combined = mutableListOf<OnlineDownloadableComic>()
+                val maxLen = maxOf(mangaDexItems.size, archivePrimary.size, archiveGolden.size)
+                for (i in 0 until maxLen) {
+                    mangaDexItems.getOrNull(i)?.let { combined.add(it) }
+                    archivePrimary.getOrNull(i)?.let { combined.add(it) }
+                    archiveGolden.getOrNull(i)?.let { combined.add(it) }
+                }
+
+                combined.distinctBy { it.id }
             }
         }
+
+    private suspend fun searchMangaDexComics(
+        cleanQuery: String,
+        englishFallback: String
+    ): List<OnlineDownloadableComic> {
+        val primary = runCatching {
+            if (cleanQuery.isBlank()) {
+                mangaDexApi.searchManga(
+                    title = null,
+                    limit = 10,
+                    orderFollowed = "desc"
+                ).data
+            } else {
+                mangaDexApi.searchManga(title = cleanQuery, limit = 12).data
+            }
+        }.getOrDefault(emptyList())
+
+        val secondary = if (primary.size < 4 && englishFallback.isNotBlank() && !englishFallback.equals(cleanQuery, ignoreCase = true)) {
+            runCatching {
+                mangaDexApi.searchManga(title = englishFallback, limit = 8).data
+            }.getOrDefault(emptyList())
+        } else emptyList()
+
+        return (primary + secondary).distinctBy { it.id }.mapNotNull { dto ->
+            val attrs = dto.attributes ?: return@mapNotNull null
+            val title = attrs.title["pt-br"]
+                ?: attrs.title["pt"]
+                ?: attrs.title["en"]
+                ?: attrs.title.values.firstOrNull()
+                ?: return@mapNotNull null
+
+            val coverRel = dto.relationships.firstOrNull { it.type == "cover_art" }
+            val coverFile = coverRel?.attributes?.get("fileName") as? String
+            val coverUrl = if (!coverFile.isNullOrBlank()) {
+                "https://uploads.mangadex.org/covers/${dto.id}/$coverFile.512.jpg"
+            } else ""
+
+            val authorName = dto.relationships
+                .firstOrNull { it.type == "author" }
+                ?.attributes?.get("name") as? String
+
+            val desc = attrs.description["pt-br"]
+                ?: attrs.description["pt"]
+                ?: attrs.description["en"]
+                ?: attrs.description.values.firstOrNull().orEmpty()
+
+            val hasPtBr = attrs.availableTranslatedLanguages.any {
+                it.equals("pt-br", ignoreCase = true) || it.equals("pt", ignoreCase = true)
+            }
+            val langTag = if (hasPtBr) "PT-BR" else "EN"
+
+            OnlineDownloadableComic(
+                id = "md_${dto.id}",
+                title = title,
+                author = authorName?.takeIf { it.isNotBlank() } ?: "MangaDex",
+                year = attrs.year?.toString().orEmpty(),
+                description = desc.replace(Regex("""\[.*?]\(.*?\)"""), "").take(260),
+                coverUrl = coverUrl,
+                downloadUrl = "https://api.mangadex.org/manga/${dto.id}",
+                fileName = "${title.take(48)}.cbz",
+                format = "CAPÍTULOS",
+                fileSizeBytes = 0L,
+                source = "MangaDex",
+                mangaDexMangaId = dto.id,
+                languageTag = langTag,
+                hasDirectArchiveDownload = false
+            )
+        }
+    }
+
+    suspend fun fetchMangaDexChapters(
+        mangaId: String,
+        seriesTitle: String
+    ): List<OnlineChapterItem> = withContext(Dispatchers.IO) {
+        val raw = runCatching {
+            mangaDexApi.getMangaChapters(mangaId = mangaId, limit = 50).data
+        }.getOrDefault(emptyList())
+
+        val mapped = raw.mapNotNull { ch ->
+            val attrs = ch.attributes ?: return@mapNotNull null
+            if (!attrs.externalUrl.isNullOrBlank() || attrs.pages <= 0) return@mapNotNull null
+            OnlineChapterItem(
+                chapterId = ch.id,
+                seriesTitle = seriesTitle,
+                volumeNumber = attrs.volume,
+                chapterNumber = attrs.chapter,
+                chapterTitle = attrs.title.orEmpty().trim(),
+                language = attrs.translatedLanguage ?: "en",
+                pageCount = attrs.pages
+            )
+        }
+
+        // Prioritize PT-BR chapters first, then EN, sorted by chapter number
+        val ptChapters = mapped.filter {
+            it.language.equals("pt-br", ignoreCase = true) || it.language.equals("pt", ignoreCase = true)
+        }
+        val enChapters = mapped.filter { it.language.equals("en", ignoreCase = true) }
+        val preferred = if (ptChapters.isNotEmpty()) ptChapters + enChapters else mapped
+        preferred.distinctBy { "${it.language}_${it.chapterNumber ?: it.chapterId}" }
+    }
+
+    suspend fun resolveMangaDexChapterPageUrls(chapterId: String): List<String> = withContext(Dispatchers.IO) {
+        val resp = mangaDexApi.getChapterAtHome(chapterId)
+        val baseUrl = resp.baseUrl?.trimEnd('/') ?: return@withContext emptyList()
+        val chapter = resp.chapter ?: return@withContext emptyList()
+        val hash = chapter.hash?.takeIf { it.isNotBlank() } ?: return@withContext emptyList()
+
+        // Prefer dataSaver for fast mobile loading; fallback to full data
+        val useSaver = chapter.dataSaver.isNotEmpty()
+        val files = if (useSaver) chapter.dataSaver else chapter.data
+        val qualityPath = if (useSaver) "data-saver" else "data"
+
+        files.mapNotNull { file ->
+            val url = "$baseUrl/$qualityPath/$hash/$file"
+            url.takeIf { NetworkModule.isSafeHttpsUrl(it) }
+        }
+    }
+
+    private suspend fun searchInternetArchiveComics(
+        cleanQuery: String,
+        collectionHint: String?,
+        sourceLabel: String,
+        maxItems: Int
+    ): List<OnlineDownloadableComic> {
+        val scopeClause = collectionHint
+            ?: "(collection:comics OR collection:comic_books OR collection:goldenagecomics OR collection:digitalcomicmuseum OR subject:comics OR subject:\"comic books\" OR subject:\"graphic novels\" OR format:\"Comic Book ZIP\" OR format:\"Comic Book RAR\")"
+
+        val luceneQuery = if (cleanQuery.isBlank()) {
+            "mediatype:texts AND $scopeClause AND (format:\"Comic Book ZIP\" OR format:\"Single Page Processed JP2 ZIP\" OR format:\"Comic Book RAR\")"
+        } else {
+            "($cleanQuery) AND mediatype:texts AND $scopeClause"
+        }
+
+        val docs = runCatching {
+            archiveApi.searchComics(query = luceneQuery, rows = maxItems + 4).response?.docs.orEmpty()
+        }.getOrDefault(emptyList())
+
+        return coroutineScope {
+            docs.take(maxItems).mapNotNull { doc ->
+                val identifier = doc.identifier ?: return@mapNotNull null
+                async {
+                    resolveArchiveComicFile(
+                        identifier = identifier,
+                        title = doc.title ?: identifier,
+                        author = doc.creatorText,
+                        year = doc.year.orEmpty(),
+                        description = doc.descriptionText,
+                        sourceLabel = sourceLabel
+                    )
+                }
+            }.awaitAll().filterNotNull()
+        }
+    }
 
     private suspend fun resolveArchiveComicFile(
         identifier: String,
         title: String,
         author: String,
         year: String,
-        description: String
+        description: String,
+        sourceLabel: String
     ): OnlineDownloadableComic? {
         val metadata = runCatching { archiveApi.getItemMetadata(identifier) }.getOrNull() ?: return null
         val comicFile = metadata.files.firstOrNull { entry ->
             val name = entry.name?.lowercase().orEmpty()
             name.endsWith(".cbz") || name.endsWith(".cbr")
-        } ?: return null
+        } ?: metadata.files.firstOrNull { entry ->
+            val name = entry.name?.lowercase().orEmpty()
+            name.endsWith(".pdf") && !name.contains("_text.pdf")
+        }
 
-        val fileName = comicFile.name ?: return null
-        val encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
-        val downloadUrl = "https://archive.org/download/$identifier/$encodedName"
-        if (!NetworkModule.isSafeHttpsUrl(downloadUrl)) return null
+        if (comicFile != null && !comicFile.name.isNullOrBlank()) {
+            val fileName = comicFile.name
+            val encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
+            val downloadUrl = "https://archive.org/download/$identifier/$encodedName"
+            if (!NetworkModule.isSafeHttpsUrl(downloadUrl)) return null
 
-        val format = if (fileName.lowercase().endsWith(".cbr")) "CBR" else "CBZ"
-        val sizeBytes = comicFile.size?.toLongOrNull() ?: 0L
+            val lowerName = fileName.lowercase()
+            val format = when {
+                lowerName.endsWith(".cbr") -> "CBR"
+                lowerName.endsWith(".pdf") -> "PDF"
+                else -> "CBZ"
+            }
+            val sizeBytes = comicFile.size?.toLongOrNull() ?: 0L
 
-        return OnlineDownloadableComic(
-            id = identifier,
-            title = title,
-            author = author.ifBlank { "Acervo Aberto" },
-            year = year,
-            description = description.take(260),
-            coverUrl = "https://archive.org/services/img/$identifier",
-            downloadUrl = downloadUrl,
-            fileName = fileName,
-            format = format,
-            fileSizeBytes = sizeBytes
-        )
+            return OnlineDownloadableComic(
+                id = identifier,
+                title = title,
+                author = author.ifBlank { sourceLabel },
+                year = year,
+                description = description.take(260),
+                coverUrl = "https://archive.org/services/img/$identifier",
+                downloadUrl = downloadUrl,
+                fileName = fileName,
+                format = format,
+                fileSizeBytes = sizeBytes,
+                source = sourceLabel,
+                hasDirectArchiveDownload = true
+            )
+        }
+
+        // Fallback: if Archive.org item has Single Page Processed JP2 ZIP (readable page-by-page online!)
+        val hasJp2Pages = metadata.files.any { entry ->
+            entry.name?.lowercase()?.endsWith("_jp2.zip") == true ||
+                entry.format?.contains("JP2", ignoreCase = true) == true
+        }
+        if (hasJp2Pages) {
+            return OnlineDownloadableComic(
+                id = identifier,
+                title = title,
+                author = author.ifBlank { sourceLabel },
+                year = year,
+                description = description.take(260),
+                coverUrl = "https://archive.org/services/img/$identifier",
+                downloadUrl = "https://archive.org/download/$identifier/page/n0_w1200.jpg",
+                fileName = "${title.take(48)}.cbz",
+                format = "ONLINE",
+                fileSizeBytes = 0L,
+                source = sourceLabel,
+                hasDirectArchiveDownload = false
+            )
+        }
+        return null
     }
 
     /**
@@ -268,10 +501,10 @@ class DiscoveryRepository(
                             id = "ia_${comic.id}",
                             title = comic.title,
                             volumeNumber = parsed.volumeNumber ?: nextVol,
-                            subtitle = "${comic.format} • ${ComicMetadataParser.formatFileSize(comic.fileSizeBytes)} • Disponível para download",
+                            subtitle = "${comic.format} • ${comic.source}",
                             coverUrl = comic.coverUrl,
                             totalKnownVolumes = null,
-                            source = "Internet Archive",
+                            source = comic.source,
                             downloadableComic = comic
                         )
                     }
@@ -324,9 +557,41 @@ class DiscoveryRepository(
                     }.getOrDefault(emptyList())
                 }
 
-                // Prioritize directly downloadable next volumes first
                 (archiveJob.await() + jikanJob.await() + openLibJob.await())
                     .distinctBy { "${it.source}_${it.title.lowercase()}" }
             }
         }
+
+    private fun translateCommonPtQueryToEn(query: String): String {
+        val lower = query.lowercase()
+        val map = listOf(
+            "homem-aranha" to "spider-man",
+            "homem aranha" to "spider-man",
+            "homem de ferro" to "iron man",
+            "capitao america" to "captain america",
+            "capitão américa" to "captain america",
+            "quarteto fantastico" to "fantastic four",
+            "quarteto fantástico" to "fantastic four",
+            "vingadores" to "avengers",
+            "guerras secretas" to "secret wars",
+            "guerra civil" to "civil war",
+            "mulher-maravilha" to "wonder woman",
+            "mulher maravilha" to "wonder woman",
+            "liga da justiça" to "justice league",
+            "liga da justica" to "justice league",
+            "super-herois" to "superhero",
+            "super-heróis" to "superhero",
+            "ficção científica" to "science fiction",
+            "ficcao cientifica" to "science fiction",
+            "terror" to "horror",
+            "aventura" to "adventure",
+            "faroeste" to "western",
+            "detetive" to "detective"
+        )
+        var out = lower
+        for ((pt, en) in map) {
+            if (out.contains(pt)) out = out.replace(pt, en)
+        }
+        return out.trim()
+    }
 }

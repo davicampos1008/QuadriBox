@@ -26,7 +26,6 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -35,6 +34,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.PlayArrow
@@ -71,7 +71,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -82,7 +81,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.archive.ComicMetadataParser
-import com.example.data.local.BuiltInRepositories
 import com.example.data.local.ComicEntity
 import com.example.data.local.ComicRepositorySource
 import com.example.ui.components.ActiveTransfersBanner
@@ -90,9 +88,9 @@ import com.example.ui.components.AndroidPermissionsSheet
 import com.example.ui.components.ComicCoverCard
 import com.example.ui.components.ComicEditBottomSheet
 import com.example.ui.components.CoverSearchBottomSheet
+import com.example.ui.components.InAppCatalogViewerDialog
 import com.example.ui.components.NextVolumesBottomSheet
 import com.example.ui.components.StorageCleanupBottomSheet
-import com.example.ui.components.openSafeHttpsInBrowser
 import com.example.ui.viewmodel.LibraryFilter
 import com.example.ui.viewmodel.LibrarySort
 import com.example.ui.viewmodel.LibraryViewModel
@@ -112,10 +110,10 @@ fun LibraryScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
-    val context = LocalContext.current
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var showStorageSheet by remember { mutableStateOf(false) }
     var showPermissionsSheet by remember { mutableStateOf(false) }
+    var inAppRepoViewer by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     LaunchedEffect(uiState.snackbarMessage) {
         uiState.snackbarMessage?.let { msg ->
@@ -132,7 +130,7 @@ fun LibraryScreen(
                 ExtendedFloatingActionButton(
                     onClick = onPickComicFiles,
                     icon = { Icon(Icons.Default.Add, contentDescription = null) },
-                    text = { Text("Importar CBR/CBZ") },
+                    text = { Text("Importar HQ") },
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                     modifier = Modifier.testTag("library_fab_import")
@@ -393,22 +391,15 @@ fun LibraryScreen(
                 }
             }
 
-            // Automatic Google site-scoped search fallback when searching for a volume not in library
+            // Direct in-app online search fallback when searching for a volume not in library
             if (uiState.searchQuery.isNotBlank()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    LibraryGoogleFallbackCard(
+                    LibraryOnlineSearchCard(
                         query = uiState.searchQuery.trim(),
                         hasLocalMatches = uiState.filteredComics.isNotEmpty(),
                         repositories = uiState.repositories,
-                        onOpenCombinedGoogleSearch = {
-                            val url = BuiltInRepositories.buildCombinedGoogleSearchUrl(
-                                uiState.searchQuery.trim(),
-                                uiState.repositories
-                            )
-                            openSafeHttpsInBrowser(context, url)
-                        },
-                        onOpenSiteGoogleSearch = { repo ->
-                            openSafeHttpsInBrowser(context, repo.buildGoogleSiteSearchUrl(uiState.searchQuery.trim()))
+                        onOpenSiteInApp = { repo ->
+                            inAppRepoViewer = repo.name to repo.buildDirectSearchUrl(uiState.searchQuery.trim())
                         },
                         onSearchInDiscover = { onGoToDiscoverTab(uiState.searchQuery.trim()) }
                     )
@@ -437,8 +428,8 @@ fun LibraryScreen(
                 onGoToDiscoverTab(series)
             },
             onSearchGoogleRepos = { query ->
-                val url = BuiltInRepositories.buildCombinedGoogleSearchUrl(query, uiState.repositories)
-                openSafeHttpsInBrowser(context, url)
+                viewModel.dismissNextVolumesSearch()
+                onGoToDiscoverTab(query)
             },
             onDismiss = viewModel::dismissNextVolumesSearch
         )
@@ -472,15 +463,26 @@ fun LibraryScreen(
             onDismiss = { showPermissionsSheet = false }
         )
     }
+
+    inAppRepoViewer?.let { (repoName, repoUrl) ->
+        InAppCatalogViewerDialog(
+            title = repoName,
+            initialUrl = repoUrl,
+            onInterceptArchiveUrl = { archiveUrl ->
+                inAppRepoViewer = null
+                viewModel.downloadDirectSafeUrl(archiveUrl, uiState.searchQuery.trim().takeIf { it.isNotBlank() })
+            },
+            onDismiss = { inAppRepoViewer = null }
+        )
+    }
 }
 
 @Composable
-private fun LibraryGoogleFallbackCard(
+private fun LibraryOnlineSearchCard(
     query: String,
     hasLocalMatches: Boolean,
     repositories: List<ComicRepositorySource>,
-    onOpenCombinedGoogleSearch: () -> Unit,
-    onOpenSiteGoogleSearch: (ComicRepositorySource) -> Unit,
+    onOpenSiteInApp: (ComicRepositorySource) -> Unit,
     onSearchInDiscover: () -> Unit
 ) {
     Surface(
@@ -510,7 +512,7 @@ private fun LibraryGoogleFallbackCard(
                 )
                 Text(
                     text = if (hasLocalMatches) {
-                        "Procurar mais volumes de \"$query\" online"
+                        "Procurar mais volumes de \"$query\" no app"
                     } else {
                         "\"$query\" não está na sua estante offline"
                     },
@@ -518,21 +520,21 @@ private fun LibraryGoogleFallbackCard(
                 )
             }
             Text(
-                text = "Pesquise diretamente no Google dentro dos repertórios PT-BR configurados ou busque arquivos .CBZ/.CBR abertos para baixar e salvar automaticamente em pasta.",
+                text = "Veja capas e prévias de HQs e mangás disponíveis para ler agora ou baixar (.CBZ, .CBR e .PDF) direto no QuadriBox — sem sair do app.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             Button(
-                onClick = onOpenCombinedGoogleSearch,
+                onClick = onSearchInDiscover,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
-                    .testTag("library_google_all_repos_button")
+                    .testTag("library_fallback_discover_button")
             ) {
-                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Pesquisar no Google nestes Repertórios")
+                Text("Buscar \"$query\" com Prévias no App")
             }
 
             Row(
@@ -543,22 +545,13 @@ private fun LibraryGoogleFallbackCard(
             ) {
                 repositories.forEach { repo ->
                     AssistChip(
-                        onClick = { onOpenSiteGoogleSearch(repo) },
+                        onClick = { onOpenSiteInApp(repo) },
+                        leadingIcon = {
+                            Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
                         label = { Text(repo.name) }
                     )
                 }
-            }
-
-            OutlinedButton(
-                onClick = onSearchInDiscover,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("library_fallback_discover_button")
-            ) {
-                Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Buscar Download .CBZ/.CBR no Explorar")
             }
         }
     }
@@ -727,7 +720,7 @@ private fun EmptyLibraryShowcase(
                             .padding(14.dp)
                     ) {
                         Text(
-                            text = "CBR & CBZ OFFLINE",
+                            text = "CBR • CBZ • PDF",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onPrimary,
                             fontWeight = FontWeight.Bold,

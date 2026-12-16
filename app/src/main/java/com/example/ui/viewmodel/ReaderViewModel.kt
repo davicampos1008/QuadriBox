@@ -15,6 +15,7 @@ import com.example.data.local.ReaderTintMode
 import com.example.data.local.ReadingMode
 import com.example.data.local.ReadingTrailStepEntity
 import com.example.data.repository.ComicRepository
+import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.OnlineDownloadableComic
 import com.example.data.repository.TrailDiscoveryRepository
 import kotlinx.coroutines.CoroutineScope
@@ -37,7 +38,10 @@ data class OnlineStreamRequest(
     val format: String = "CBZ",
     val archiveIdentifier: String? = null,
     val useDriveAuth: Boolean = false,
-    val downloadableComic: OnlineDownloadableComic? = null
+    val downloadableComic: OnlineDownloadableComic? = null,
+    val directPageUrls: List<String>? = null,
+    val mangaDexChapterId: String? = null,
+    val seriesTitle: String? = null
 )
 
 sealed interface ReaderLoadState {
@@ -62,7 +66,8 @@ sealed interface ReaderLoadState {
 class ReaderViewModel(
     private val comicRepository: ComicRepository,
     private val readerPreferences: ReaderPreferences,
-    private val trailRepository: TrailDiscoveryRepository
+    private val trailRepository: TrailDiscoveryRepository,
+    private val discoveryRepository: DiscoveryRepository = DiscoveryRepository()
 ) : ViewModel() {
 
     private val onlineStreamer = OnlineCbzStreamer()
@@ -80,6 +85,7 @@ class ReaderViewModel(
     private var activeArchive: IndexedComicArchive? = null
     private var activeOnlineIndex: OnlineStreamIndex? = null
     private var activeStreamRequest: OnlineStreamRequest? = null
+    private var activeResolvedPageUrls: List<String>? = null
 
     fun openComic(comicId: Long) {
         viewModelScope.launch {
@@ -127,8 +133,8 @@ class ReaderViewModel(
     }
 
     /**
-     * Opens a remote CBZ or Internet Archive comic for immediate page-by-page online reading
-     * without downloading the full archive first. Restores the exact last page memorized!
+     * Opens a remote CBZ, Internet Archive comic, or MangaDex chapter for immediate page-by-page
+     * online reading without downloading the full archive first. Restores the exact last page memorized!
      */
     fun openOnlineStream(request: OnlineStreamRequest, autoStartBackgroundDownload: Boolean = false) {
         viewModelScope.launch {
@@ -136,20 +142,33 @@ class ReaderViewModel(
             activeComicFile = null
             activeArchive = null
             activeStreamRequest = request
+            activeResolvedPageUrls = null
             try {
                 val authHeader = if (request.useDriveAuth) {
                     val token = comicRepository.driveAccessToken.value.trim()
                     if (token.isNotBlank()) "Bearer $token" else null
                 } else null
 
+                val resolvedPageUrls = when {
+                    !request.directPageUrls.isNullOrEmpty() -> request.directPageUrls
+                    !request.mangaDexChapterId.isNullOrBlank() ->
+                        discoveryRepository.resolveMangaDexChapterPageUrls(request.mangaDexChapterId)
+                    else -> null
+                }
+                if (!request.mangaDexChapterId.isNullOrBlank() && resolvedPageUrls.isNullOrEmpty()) {
+                    throw IllegalStateException("Não foi possível carregar as páginas deste capítulo no MangaDex.")
+                }
+                activeResolvedPageUrls = resolvedPageUrls
+
                 val streamIndex = onlineStreamer.openOnlineStream(
                     archiveUrl = request.archiveUrl,
                     archiveIdentifier = request.archiveIdentifier,
-                    authHeader = authHeader
+                    authHeader = authHeader,
+                    directPageUrls = resolvedPageUrls
                 )
                 activeOnlineIndex = streamIndex
                 val defaultMode = readerPreferences.settingsFlow.first().defaultReadingMode
-                val streamKey = request.archiveIdentifier?.takeIf { it.isNotBlank() } ?: request.archiveUrl
+                val streamKey = resolveStreamProgressKey(request)
                 val savedOnlinePage = readerPreferences.getOnlineStreamPage(streamKey)
                     .coerceIn(0, (streamIndex.totalPages - 1).coerceAtLeast(0))
 
@@ -161,7 +180,9 @@ class ReaderViewModel(
                     readingMode = defaultMode,
                     bookmarkedPages = emptySet(),
                     isOnlineStream = true,
-                    canSaveOffline = request.downloadableComic != null || !request.useDriveAuth,
+                    canSaveOffline = request.downloadableComic != null ||
+                        !resolvedPageUrls.isNullOrEmpty() ||
+                        !request.useDriveAuth,
                     comic = null,
                     nextTrailStep = null
                 )
@@ -179,7 +200,7 @@ class ReaderViewModel(
     }
 
     /**
-     * Downloads the currently streamed comic in the background while the user keeps reading.
+     * Downloads the currently streamed comic or chapter in the background while the user keeps reading.
      */
     fun saveCurrentStreamOfflineInBackground() {
         val ready = _state.value as? ReaderLoadState.Ready ?: return
@@ -194,10 +215,20 @@ class ReaderViewModel(
         }
 
         viewModelScope.launch {
-            val res = if (req.downloadableComic != null) {
-                comicRepository.downloadOnlineComic(req.downloadableComic)
-            } else {
-                comicRepository.downloadDirectSafeArchiveUrl(req.archiveUrl, req.title)
+            val chapterPages = activeResolvedPageUrls
+            val res = when {
+                !chapterPages.isNullOrEmpty() -> {
+                    val externalId = req.mangaDexChapterId?.let { "md_$it" } ?: "stream_${req.title.hashCode()}"
+                    comicRepository.downloadChapterPagesAsCbz(
+                        seriesTitle = req.seriesTitle?.takeIf { it.isNotBlank() } ?: req.title,
+                        chapterLabel = req.title,
+                        pageUrls = chapterPages,
+                        externalId = externalId,
+                        sourceLabel = if (req.mangaDexChapterId != null) "MangaDex" else "Streaming Online"
+                    )
+                }
+                req.downloadableComic != null -> comicRepository.downloadOnlineComic(req.downloadableComic)
+                else -> comicRepository.downloadDirectSafeArchiveUrl(req.archiveUrl, req.title)
             }
             res.onSuccess { saved ->
                 _state.update {
@@ -217,6 +248,12 @@ class ReaderViewModel(
                 }
             }
         }
+    }
+
+    private fun resolveStreamProgressKey(request: OnlineStreamRequest): String {
+        return request.mangaDexChapterId?.takeIf { it.isNotBlank() }?.let { "md_$it" }
+            ?: request.archiveIdentifier?.takeIf { it.isNotBlank() }
+            ?: request.archiveUrl
     }
 
     fun clearBackgroundMessage() {
@@ -259,8 +296,7 @@ class ReaderViewModel(
                     }
                 }
                 if (ready.isOnlineStream && streamReq != null) {
-                    val streamKey = streamReq.archiveIdentifier?.takeIf { it.isNotBlank() } ?: streamReq.archiveUrl
-                    readerPreferences.saveOnlineStreamPage(streamKey, ready.currentPage)
+                    readerPreferences.saveOnlineStreamPage(resolveStreamProgressKey(streamReq), ready.currentPage)
                 }
             }
         }

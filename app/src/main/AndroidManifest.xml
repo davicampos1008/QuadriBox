@@ -50,7 +50,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Open CBR / CBZ files directly from Android Files, Downloads, Google Drive -->
+            <!-- Open CBR / CBZ / PDF files directly from Android Files, Downloads, Google Drive -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -61,9 +61,10 @@
                 <data android:mimeType="application/vnd.comicbook-rar" />
                 <data android:mimeType="application/x-cbz" />
                 <data android:mimeType="application/x-cbr" />
+                <data android:mimeType="application/pdf" />
             </intent-filter>
 
-            <!-- Receive CBR / CBZ files shared from Google Drive, WhatsApp, or file managers -->
+            <!-- Receive CBR / CBZ / PDF files shared from Google Drive, WhatsApp, or file managers -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -71,6 +72,7 @@
                 <data android:mimeType="application/vnd.comicbook-rar" />
                 <data android:mimeType="application/x-cbz" />
                 <data android:mimeType="application/x-cbr" />
+                <data android:mimeType="application/pdf" />
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-rar-compressed" />
                 <data android:mimeType="application/octet-stream" />

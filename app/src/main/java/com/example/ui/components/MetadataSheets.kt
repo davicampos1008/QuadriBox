@@ -260,7 +260,7 @@ fun NextVolumesBottomSheet(
             ) {
                 Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Pesquisar \"Vol. $nextNum\" no Google nos Repertórios")
+                Text("Buscar \"Vol. $nextNum\" com Prévias no App")
             }
 
             when {

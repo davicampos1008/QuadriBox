@@ -1,0 +1,267 @@
+package com.example.ui.components
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.net.Uri
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.example.data.remote.NetworkModule
+
+/**
+ * Safe in-app HTTPS catalog browser for official and open comic platforms.
+ * Never opens Google redirects or external apps; intercepts direct .cbz, .cbr, and .pdf
+ * download links to save straight into QuadriBox offline storage.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun InAppCatalogViewerDialog(
+    title: String,
+    initialUrl: String,
+    onInterceptArchiveUrl: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val safeInitialUrl = remember(initialUrl) {
+        if (NetworkModule.isSafeHttpsUrl(initialUrl)) initialUrl else "https://archive.org/details/comics"
+    }
+
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var currentUrl by remember { mutableStateOf(safeInitialUrl) }
+    var currentHost by remember { mutableStateOf(Uri.parse(safeInitialUrl).host.orEmpty()) }
+    var loadProgress by remember { mutableIntStateOf(0) }
+    var isLoading by remember { mutableStateOf(true) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var canGoForward by remember { mutableStateOf(false) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = false
+        )
+    ) {
+        BackHandler {
+            val wv = webViewRef
+            if (wv != null && wv.canGoBack()) {
+                wv.goBack()
+            } else {
+                onDismiss()
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier.testTag("inapp_browser_close")
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Fechar navegador interno")
+                            }
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.height(12.dp)
+                                    )
+                                    Text(
+                                        text = currentHost.ifBlank { currentUrl },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            IconButton(
+                                onClick = { webViewRef?.goBack() },
+                                enabled = canGoBack
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Voltar página")
+                            }
+                            IconButton(
+                                onClick = { webViewRef?.goForward() },
+                                enabled = canGoForward
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Avançar página")
+                            }
+                            IconButton(
+                                onClick = { webViewRef?.reload() }
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Recarregar página")
+                            }
+                        }
+
+                        if (isLoading && loadProgress in 1..99) {
+                            LinearProgressIndicator(
+                                progress = { loadProgress / 100f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                            )
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("inapp_catalog_webview"),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                settings.builtInZoomControls = true
+                                settings.displayZoomControls = false
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        loadProgress = newProgress
+                                        isLoading = newProgress < 100
+                                    }
+                                }
+
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val targetUrl = request?.url?.toString().orEmpty()
+                                        if (!NetworkModule.isSafeHttpsUrl(targetUrl)) {
+                                            return true
+                                        }
+                                        if (isDirectComicDownloadUrl(targetUrl)) {
+                                            onInterceptArchiveUrl(targetUrl)
+                                            return true
+                                        }
+                                        return false
+                                    }
+
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        if (!url.isNullOrBlank()) {
+                                            currentUrl = url
+                                            currentHost = Uri.parse(url).host.orEmpty()
+                                        }
+                                        isLoading = true
+                                        canGoBack = view?.canGoBack() == true
+                                        canGoForward = view?.canGoForward() == true
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        isLoading = false
+                                        canGoBack = view?.canGoBack() == true
+                                        canGoForward = view?.canGoForward() == true
+                                    }
+                                }
+
+                                setDownloadListener { url, _, _, mimeType, _ ->
+                                    if (NetworkModule.isSafeHttpsUrl(url) &&
+                                        (isDirectComicDownloadUrl(url) ||
+                                            mimeType.equals("application/pdf", ignoreCase = true) ||
+                                            mimeType.contains("comicbook", ignoreCase = true))
+                                    ) {
+                                        onInterceptArchiveUrl(url)
+                                    }
+                                }
+
+                                loadUrl(safeInitialUrl)
+                                webViewRef = this
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.stopLoading()
+            webViewRef?.destroy()
+            webViewRef = null
+        }
+    }
+}
+
+private fun isDirectComicDownloadUrl(url: String): Boolean {
+    val cleanPath = url.substringBefore('?').substringBefore('#').lowercase()
+    return cleanPath.endsWith(".cbz") || cleanPath.endsWith(".cbr") || cleanPath.endsWith(".pdf")
+}

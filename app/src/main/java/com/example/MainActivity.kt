@@ -62,7 +62,7 @@ class MainActivity : ComponentActivity() {
                 modelClass.isAssignableFrom(DiscoverViewModel::class.java) ->
                     DiscoverViewModel(comicRepository, discoveryRepository, readerPreferences) as T
                 modelClass.isAssignableFrom(ReaderViewModel::class.java) ->
-                    ReaderViewModel(comicRepository, readerPreferences, trailRepository) as T
+                    ReaderViewModel(comicRepository, readerPreferences, trailRepository, discoveryRepository) as T
                 else -> throw IllegalArgumentException("Unknown ViewModel: ${modelClass.name}")
             }
         }

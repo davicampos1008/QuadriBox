@@ -249,6 +249,7 @@ fun QuadriBoxApp(
                 "application/vnd.comicbook-rar",
                 "application/x-cbz",
                 "application/x-cbr",
+                "application/pdf",
                 "application/zip",
                 "application/x-rar-compressed",
                 "application/octet-stream",

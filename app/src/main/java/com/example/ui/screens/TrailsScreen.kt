@@ -28,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.BookmarkAdded
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -63,7 +62,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -72,13 +70,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import com.example.data.local.BuiltInRepositories
 import com.example.data.local.ComicRepositorySource
 import com.example.data.local.ReadingTrailStepEntity
 import com.example.data.local.ReadingTrailWithSteps
 import com.example.data.repository.DiscoveredReadingTrail
 import com.example.data.repository.DiscoveredTrailStep
-import com.example.ui.components.openSafeHttpsInBrowser
 import com.example.ui.viewmodel.OnlineStreamRequest
 import com.example.ui.viewmodel.TrailsTabMode
 import com.example.ui.viewmodel.TrailsViewModel
@@ -92,7 +88,6 @@ fun TrailsScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
-    val context = LocalContext.current
 
     LaunchedEffect(uiState.snackbarMessage) {
         uiState.snackbarMessage?.let { msg ->
@@ -270,11 +265,7 @@ fun TrailsScreen(
                                 )
                             },
                             onGoogleSearchIssue = {
-                                val url = BuiltInRepositories.buildCombinedGoogleSearchUrl(
-                                    step.searchQuery,
-                                    uiState.repositories
-                                )
-                                openSafeHttpsInBrowser(context, url)
+                                onSearchInDiscover(step.searchQuery.ifBlank { step.issueTitle })
                             },
                             onSearchInDiscover = { onSearchInDiscover(step.issueTitle) }
                         )
@@ -408,11 +399,7 @@ fun TrailsScreen(
                                 repositories = uiState.repositories,
                                 onOpenOffline = onOpenOfflineComic,
                                 onGoogleSearchNext = { step ->
-                                    val url = BuiltInRepositories.buildCombinedGoogleSearchUrl(
-                                        step.searchQuery,
-                                        uiState.repositories
-                                    )
-                                    openSafeHttpsInBrowser(context, url)
+                                    onSearchInDiscover(step.issueTitle)
                                 },
                                 onDeleteTrail = {
                                     viewModel.deleteSavedTrail(activeTrail.trail.id, activeTrail.trail.title)
@@ -440,11 +427,7 @@ fun TrailsScreen(
                                     )
                                 },
                                 onGoogleSearchIssue = {
-                                    val url = BuiltInRepositories.buildCombinedGoogleSearchUrl(
-                                        step.searchQuery,
-                                        uiState.repositories
-                                    )
-                                    openSafeHttpsInBrowser(context, url)
+                                    onSearchInDiscover(step.issueTitle)
                                 },
                                 onSearchInDiscover = { onSearchInDiscover(step.issueTitle) }
                             )
@@ -654,19 +637,11 @@ private fun DiscoveredTrailStepCard(
                     }
                     OutlinedButton(
                         onClick = onGoogleSearchIssue,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Pesquisar (${repositories.size} sites)")
-                    }
-                    OutlinedButton(
-                        onClick = onSearchInDiscover,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Explorar")
+                        Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Buscar HQ e Ler no App")
                     }
                 }
             }
@@ -780,9 +755,9 @@ private fun SavedTrailOverviewCard(
                                 onClick = { onGoogleSearchNext(nextStep) },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                             ) {
-                                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Buscar nos ${repositories.size} Repertórios")
+                                Text("Buscar HQ e Ler no App")
                             }
                         }
                     }
@@ -904,18 +879,12 @@ private fun SavedTrailStepRow(
                         }
                     }
                     OutlinedButton(
-                        onClick = onGoogleSearchIssue,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Google")
-                    }
-                    OutlinedButton(
                         onClick = onSearchInDiscover,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
-                        Text("Explorar")
+                        Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Buscar HQ no App")
                     }
                 }
             }

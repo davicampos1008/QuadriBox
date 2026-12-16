@@ -60,8 +60,16 @@ class OnlineCbzStreamer {
     suspend fun openOnlineStream(
         archiveUrl: String,
         archiveIdentifier: String? = null,
-        authHeader: String? = null
+        authHeader: String? = null,
+        directPageUrls: List<String>? = null
     ): OnlineStreamIndex = withContext(Dispatchers.IO) {
+        if (!directPageUrls.isNullOrEmpty()) {
+            val safeUrls = directPageUrls.filter { NetworkModule.isSafeHttpsUrl(it) }
+            if (safeUrls.isNotEmpty()) {
+                return@withContext OnlineStreamIndex.ArchivePageUrls(safeUrls)
+            }
+        }
+
         if (!NetworkModule.isSafeHttpsUrl(archiveUrl)) {
             throw ComicArchiveException("Streaming bloqueado por segurança: apenas URLs HTTPS são permitidas.")
         }

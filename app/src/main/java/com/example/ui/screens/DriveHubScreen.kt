@@ -27,15 +27,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AddToDrive
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stream
 import androidx.compose.material3.Button
@@ -264,7 +266,7 @@ fun DriveHubScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "Puxe seus CBR e CBZ para o celular",
+                                    text = "Puxe pastas inteiras de CBR, CBZ e PDF",
                                     style = MaterialTheme.typography.titleLarge,
                                     color = Color.White
                                 )
@@ -276,40 +278,41 @@ fun DriveHubScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Text(
-                                text = "Abra o seletor nativo do Android conectado à sua conta Google Drive para escolher um ou vários quadrinhos e salvá-los na coleção offline.",
+                                text = "Importe uma pasta inteira (com todas as subpastas de séries) ou selecione vários arquivos CBR, CBZ e PDF de uma vez do Google Drive ou do aparelho.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
                             Button(
-                                onClick = onPickFromDriveDocuments,
+                                onClick = onPickFolderTree,
+                                enabled = !uiState.isImportingFolderBatch,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(52.dp)
-                                    .testTag("drive_open_native_picker")
-                            ) {
-                                Icon(Icons.Default.AddToDrive, contentDescription = null)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Selecionar do Google Drive")
-                            }
-
-                            OutlinedButton(
-                                onClick = onPickFolderTree,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
                                     .testTag("drive_import_folder_button")
                             ) {
                                 Icon(Icons.Default.CreateNewFolder, contentDescription = null)
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Importar Pasta Completa (Lote)")
+                                Text("Importar Pasta + Subpastas (Lote)")
+                            }
+
+                            OutlinedButton(
+                                onClick = onPickFromDriveDocuments,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("drive_open_native_picker")
+                            ) {
+                                Icon(Icons.Default.AddToDrive, contentDescription = null)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Selecionar Arquivos (Drive / Local)")
                             }
                         }
                     }
                 }
             }
 
-            // Direct Google Drive Share Link Downloader
+            // Direct Google Drive Share Link Downloader (File OR Entire Folder + Subfolders!)
             item {
                 Surface(
                     shape = MaterialTheme.shapes.large,
@@ -332,12 +335,12 @@ fun DriveHubScreen(
                                 tint = MaterialTheme.colorScheme.secondary
                             )
                             Text(
-                                text = "Baixar por Link do Google Drive",
+                                text = "Importar Pasta Inteira ou Arquivo por Link do Drive",
                                 style = MaterialTheme.typography.titleMedium
                             )
                         }
                         Text(
-                            text = "Cole o link de um arquivo .CBR ou .CBZ compartilhado no Google Drive para baixar direto para a leitura offline.",
+                            text = "Cole o link de uma PASTA do Google Drive (/drive/folders/…) para puxar automaticamente todos os .CBR, .CBZ e .PDF de todas as subpastas — ou cole o link de um arquivo único.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -345,7 +348,7 @@ fun DriveHubScreen(
                         OutlinedTextField(
                             value = uiState.shareLinkInput,
                             onValueChange = viewModel::onShareLinkChange,
-                            placeholder = { Text("https://drive.google.com/file/d/…") },
+                            placeholder = { Text("https://drive.google.com/drive/folders/… ou /file/d/…") },
                             singleLine = true,
                             shape = MaterialTheme.shapes.medium,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -357,7 +360,7 @@ fun DriveHubScreen(
 
                         Button(
                             onClick = viewModel::downloadFromDriveShareLink,
-                            enabled = !uiState.isDownloadingLink && uiState.shareLinkInput.isNotBlank(),
+                            enabled = !uiState.isDownloadingLink && !uiState.isImportingFolderBatch && uiState.shareLinkInput.isNotBlank(),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.tertiary,
                                 contentColor = MaterialTheme.colorScheme.onTertiary
@@ -374,11 +377,11 @@ fun DriveHubScreen(
                                     color = MaterialTheme.colorScheme.onTertiary
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Baixando do Drive…")
+                                Text("Importando do Drive…")
                             } else {
                                 Icon(Icons.Default.CloudDownload, contentDescription = null)
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Puxar Link para Offline")
+                                Text("Importar Pasta ou Link para Offline")
                             }
                         }
                     }
@@ -468,7 +471,91 @@ fun DriveHubScreen(
                                     } else {
                                         Icon(Icons.Default.Refresh, contentDescription = null)
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text("Listar CBR/CBZ do Drive")
+                                        Text("Listar Pastas e CBR/CBZ/PDF do Drive")
+                                    }
+                                }
+
+                                if (uiState.driveApiFolders.isNotEmpty()) {
+                                    Text(
+                                        text = "Suas Pastas no Drive (${uiState.driveApiFolders.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.padding(top = 6.dp)
+                                    )
+                                    uiState.driveApiFolders.take(25).forEach { folder ->
+                                        Surface(
+                                            shape = MaterialTheme.shapes.small,
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Folder,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.tertiary
+                                                    )
+                                                    Column {
+                                                        Text(
+                                                            text = folder.name,
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = "Inclui todas as subpastas",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                }
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Button(
+                                                    onClick = { viewModel.importDriveApiFolder(folder) },
+                                                    enabled = !uiState.isImportingFolderBatch,
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                    modifier = Modifier.testTag("drive_import_api_folder_${folder.id}")
+                                                ) {
+                                                    Text("Importar Tudo")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (uiState.driveApiFiles.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "Arquivos (${uiState.driveApiFiles.size})",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.secondary
+                                        )
+                                        OutlinedButton(
+                                            onClick = viewModel::importAllListedDriveFiles,
+                                            enabled = !uiState.isImportingFolderBatch,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                            modifier = Modifier.testTag("drive_import_all_files_button")
+                                        ) {
+                                            Icon(Icons.Default.DownloadForOffline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Importar Todos")
+                                        }
                                     }
                                 }
 
@@ -571,7 +658,7 @@ fun DriveHubScreen(
                                                     modifier = Modifier.fillMaxSize()
                                                 )
                                             } else {
-                                                Icon(Icons.Default.MenuBook, contentDescription = null)
+                                                Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null)
                                             }
                                         }
                                         Text(

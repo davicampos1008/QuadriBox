@@ -10,6 +10,7 @@ import com.example.data.repository.ActiveTransfer
 import com.example.data.repository.CatalogComicItem
 import com.example.data.repository.ComicRepository
 import com.example.data.repository.DiscoveryRepository
+import com.example.data.repository.OnlineChapterItem
 import com.example.data.repository.OnlineDownloadableComic
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -20,14 +21,15 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 enum class DiscoverMode(val labelPt: String) {
-    REPOSITORIES("Repertórios PT-BR"),
-    DOWNLOADABLE("Baixar .CBZ/.CBR"),
+    DOWNLOADABLE("HQs Online"),
+    REPOSITORIES("Sites no App"),
     CATALOG("Capas e Séries")
 }
 
 data class DiscoverUiState(
     val query: String = "",
-    val mode: DiscoverMode = DiscoverMode.REPOSITORIES,
+    val mode: DiscoverMode = DiscoverMode.DOWNLOADABLE,
+    val sourceFilter: String? = null,
     val isLoading: Boolean = false,
     val repositories: List<ComicRepositorySource> = BuiltInRepositories.officialAndOpenSources,
     val saveDestination: SaveDestination = SaveDestination.ANDROID_LOCAL,
@@ -40,9 +42,19 @@ data class DiscoverUiState(
     val catalogItems: List<CatalogComicItem> = emptyList(),
     val downloadedExternalIds: Map<String, Long> = emptyMap(),
     val activeTransfers: List<ActiveTransfer> = emptyList(),
+    val selectedSeriesForChapters: OnlineDownloadableComic? = null,
+    val chaptersForSeries: List<OnlineChapterItem> = emptyList(),
+    val isLoadingChapters: Boolean = false,
     val error: String? = null,
     val snackbarMessage: String? = null
-)
+) {
+    val filteredDownloadableComics: List<OnlineDownloadableComic>
+        get() = if (sourceFilter.isNullOrBlank()) {
+            downloadableComics
+        } else {
+            downloadableComics.filter { it.source.equals(sourceFilter, ignoreCase = true) }
+        }
+}
 
 class DiscoverViewModel(
     private val comicRepository: ComicRepository,
@@ -77,11 +89,15 @@ class DiscoverViewModel(
     )
 
     init {
-        runSearch("classic superhero adventure", DiscoverMode.DOWNLOADABLE)
+        runSearch("superhero adventure", DiscoverMode.DOWNLOADABLE)
     }
 
     fun onQueryChange(value: String) {
         localState.update { it.copy(query = value) }
+    }
+
+    fun onSourceFilterChange(source: String?) {
+        localState.update { it.copy(sourceFilter = source) }
     }
 
     fun onDirectUrlChange(value: String) {
@@ -96,7 +112,7 @@ class DiscoverViewModel(
         localState.update { it.copy(mode = mode, error = null) }
         if (mode != DiscoverMode.REPOSITORIES) {
             val q = localState.value.query.ifBlank {
-                if (mode == DiscoverMode.DOWNLOADABLE) "classic superhero adventure" else "Batman"
+                if (mode == DiscoverMode.DOWNLOADABLE) "superhero adventure" else "Batman"
             }
             runSearch(q, mode)
         }
@@ -115,7 +131,7 @@ class DiscoverViewModel(
         viewModelScope.launch {
             readerPreferences.addCustomRepository(name, domain)
             localState.update {
-                it.copy(snackbarMessage = "Repertório \"$name\" adicionado às buscas do Google!")
+                it.copy(snackbarMessage = "Site \"$name\" adicionado para abrir direto dentro do app!")
             }
         }
     }
@@ -127,19 +143,22 @@ class DiscoverViewModel(
         }
     }
 
-    fun submitSearch(customQuery: String? = null) {
+    fun submitSearch(customQuery: String? = null, forceDirectComics: Boolean = false) {
         val query = (customQuery ?: localState.value.query).trim()
-        if (customQuery != null) {
-            localState.update { it.copy(query = customQuery) }
+        val targetMode = when {
+            forceDirectComics -> DiscoverMode.DOWNLOADABLE
+            localState.value.mode == DiscoverMode.REPOSITORIES && query.isNotBlank() -> DiscoverMode.DOWNLOADABLE
+            else -> localState.value.mode
         }
-        val activeMode = localState.value.mode
-        if (activeMode == DiscoverMode.REPOSITORIES) {
-            // Also refresh downloadable Archive.org matches silently for instant safe download
-            if (query.isNotBlank()) {
-                runSearch(query, DiscoverMode.DOWNLOADABLE)
-            }
-        } else {
-            runSearch(query, activeMode)
+        localState.update {
+            it.copy(
+                query = customQuery ?: it.query,
+                mode = targetMode,
+                sourceFilter = null
+            )
+        }
+        if (targetMode != DiscoverMode.REPOSITORIES) {
+            runSearch(query, targetMode)
         }
     }
 
@@ -147,22 +166,92 @@ class DiscoverViewModel(
         localState.update { it.copy(snackbarMessage = null) }
     }
 
-    fun downloadDirectSafeUrl() {
-        val url = localState.value.directUrlInput.trim()
+    fun openChaptersForSeries(item: OnlineDownloadableComic) {
+        val mangaId = item.mangaDexMangaId ?: return
+        localState.update {
+            it.copy(
+                selectedSeriesForChapters = item,
+                chaptersForSeries = emptyList(),
+                isLoadingChapters = true
+            )
+        }
+        viewModelScope.launch {
+            val chapters = discoveryRepository.fetchMangaDexChapters(mangaId, item.title)
+            localState.update {
+                it.copy(
+                    chaptersForSeries = chapters,
+                    isLoadingChapters = false
+                )
+            }
+        }
+    }
+
+    fun dismissChapters() {
+        localState.update {
+            it.copy(
+                selectedSeriesForChapters = null,
+                chaptersForSeries = emptyList(),
+                isLoadingChapters = false
+            )
+        }
+    }
+
+    fun downloadMangaDexChapter(chapter: OnlineChapterItem) {
+        viewModelScope.launch {
+            localState.update {
+                it.copy(snackbarMessage = "Preparando .CBZ de \"${chapter.seriesTitle} — ${chapter.displayLabel}\"…")
+            }
+            val pageUrls = runCatching {
+                discoveryRepository.resolveMangaDexChapterPageUrls(chapter.chapterId)
+            }.getOrDefault(emptyList())
+
+            if (pageUrls.isEmpty()) {
+                localState.update {
+                    it.copy(snackbarMessage = "Não foi possível obter as páginas deste capítulo agora.")
+                }
+                return@launch
+            }
+
+            val res = comicRepository.downloadChapterPagesAsCbz(
+                seriesTitle = chapter.seriesTitle,
+                chapterLabel = chapter.displayLabel,
+                pageUrls = pageUrls,
+                externalId = "md_${chapter.chapterId}",
+                sourceLabel = "MangaDex"
+            )
+            res.onSuccess { saved ->
+                localState.update {
+                    it.copy(snackbarMessage = "\"${saved.comic.title}\" salvo! ${saved.folderSummary}")
+                }
+            }.onFailure { err ->
+                localState.update {
+                    it.copy(snackbarMessage = err.message ?: "Falha ao salvar capítulo em .CBZ.")
+                }
+            }
+        }
+    }
+
+    fun downloadDirectSafeUrl(overrideUrl: String? = null) {
+        val url = (overrideUrl ?: localState.value.directUrlInput).trim()
         val seriesHint = localState.value.directSeriesHintInput.trim().takeIf { it.isNotBlank() }
         if (url.isBlank()) {
-            localState.update { it.copy(snackbarMessage = "Cole o link HTTPS direto de um arquivo .CBZ ou .CBR.") }
+            localState.update { it.copy(snackbarMessage = "Cole o link HTTPS direto de um arquivo .CBZ, .CBR ou .PDF.") }
             return
         }
         viewModelScope.launch {
-            localState.update { it.copy(isDownloadingDirectUrl = true) }
+            localState.update {
+                it.copy(
+                    isDownloadingDirectUrl = true,
+                    snackbarMessage = "Baixando e verificando arquivo com segurança…"
+                )
+            }
             val res = comicRepository.downloadDirectSafeArchiveUrl(url, seriesHint)
             res.onSuccess { saved ->
                 localState.update {
                     it.copy(
                         isDownloadingDirectUrl = false,
-                        directUrlInput = "",
-                        directSeriesHintInput = "",
+                        directUrlInput = if (overrideUrl == null) "" else it.directUrlInput,
+                        directSeriesHintInput = if (overrideUrl == null) "" else it.directSeriesHintInput,
                         snackbarMessage = "\"${saved.comic.title}\" salvo! ${saved.folderSummary}"
                     )
                 }
@@ -189,7 +278,7 @@ class DiscoverViewModel(
                                 isLoading = false,
                                 downloadableComics = items,
                                 error = if (items.isEmpty()) {
-                                    "Nenhum arquivo CBR/CBZ público encontrado para \"$query\". Experimente pesquisar nos Repertórios PT-BR."
+                                    "Nenhuma HQ direta encontrada para \"$query\" nos acervos abertos. Toque em \"Sites no App\" para abrir outros catálogos direto aqui."
                                 } else null
                             )
                         }

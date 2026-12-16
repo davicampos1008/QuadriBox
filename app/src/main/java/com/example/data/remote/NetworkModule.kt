@@ -86,6 +86,15 @@ object NetworkModule {
             .create(WikipediaApi::class.java)
     }
 
+    val mangaDexApi: MangaDexApi by lazy {
+        Retrofit.Builder()
+            .baseUrl("https://api.mangadex.org/")
+            .client(okHttpClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(MangaDexApi::class.java)
+    }
+
     /**
      * Validates that external remote URLs strictly use HTTPS and non-local hosts.
      */

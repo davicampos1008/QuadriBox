@@ -223,7 +223,19 @@ class LibraryViewModel(
                 snackbarMessage.value = "Abrindo ${saved.comic.title} (${saved.folderSummary})"
                 onImportedOpen(saved.comic.id)
             }.onFailure { err ->
-                snackbarMessage.value = err.message ?: "Erro ao abrir arquivo CBR/CBZ."
+                snackbarMessage.value = err.message ?: "Erro ao abrir arquivo CBR/CBZ/PDF."
+            }
+        }
+    }
+
+    fun downloadDirectSafeUrl(url: String, seriesHint: String? = null) {
+        viewModelScope.launch {
+            snackbarMessage.value = "Baixando e verificando arquivo com segurança…"
+            val res = comicRepository.downloadDirectSafeArchiveUrl(url, seriesHint)
+            res.onSuccess { saved ->
+                snackbarMessage.value = "\"${saved.comic.title}\" salvo! ${saved.folderSummary}"
+            }.onFailure { err ->
+                snackbarMessage.value = err.message ?: "Download bloqueado ou link inválido."
             }
         }
     }

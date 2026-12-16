@@ -106,10 +106,10 @@ class SmartStorageManager(private val context: Context) {
                 ) ?: throw ComicArchiveException("Não foi possível criar a pasta \"${match.folderName}\" no Android.")
             }
 
-            val mimeType = if (format.equals("CBR", ignoreCase = true)) {
-                "application/vnd.comicbook-rar"
-            } else {
-                "application/vnd.comicbook+zip"
+            val mimeType = when {
+                format.equals("PDF", ignoreCase = true) -> "application/pdf"
+                format.equals("CBR", ignoreCase = true) -> "application/vnd.comicbook-rar"
+                else -> "application/vnd.comicbook+zip"
             }
             val safeFileName = buildSafeArchiveFileName(desiredFileName, format)
             val createdFileUri = DocumentsContract.createDocument(
@@ -198,10 +198,10 @@ class SmartStorageManager(private val context: Context) {
 
             // 3. Multipart upload of the verified CBR/CBZ file into targetFolderId
             val safeFileName = buildSafeArchiveFileName(desiredFileName, format)
-            val archiveMime = if (format.equals("CBR", ignoreCase = true)) {
-                "application/vnd.comicbook-rar"
-            } else {
-                "application/vnd.comicbook+zip"
+            val archiveMime = when {
+                format.equals("PDF", ignoreCase = true) -> "application/pdf"
+                format.equals("CBR", ignoreCase = true) -> "application/vnd.comicbook-rar"
+                else -> "application/vnd.comicbook+zip"
             }
 
             val metadataJson = JSONObject().apply {
@@ -245,9 +245,13 @@ class SmartStorageManager(private val context: Context) {
     }
 
     private fun buildSafeArchiveFileName(desiredName: String, format: String): String {
-        val ext = if (format.equals("CBR", ignoreCase = true)) "cbr" else "cbz"
+        val ext = when {
+            format.equals("PDF", ignoreCase = true) -> "pdf"
+            format.equals("CBR", ignoreCase = true) -> "cbr"
+            else -> "cbz"
+        }
         val base = desiredName
-            .replace(Regex("""(?i)\.(cbz|cbr|zip|rar)$"""), "")
+            .replace(Regex("""(?i)\.(cbz|cbr|pdf|zip|rar)$"""), "")
             .let { SmartFolderMatcher.sanitizeFolderName(it) }
             .ifBlank { "quadrinho" }
         return "$base.$ext"

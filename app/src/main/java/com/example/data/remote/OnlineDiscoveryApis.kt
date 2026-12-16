@@ -139,17 +139,19 @@ interface GoogleDriveApi {
     suspend fun listComicFiles(
         @Header("Authorization") authorization: String,
         @Query("q") query: String,
-        @Query("fields") fields: String = "files(id,name,mimeType,size,modifiedTime,thumbnailLink)",
+        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType,size,modifiedTime,thumbnailLink)",
         @Query("orderBy") orderBy: String = "modifiedTime desc",
-        @Query("pageSize") pageSize: Int = 50
+        @Query("pageSize") pageSize: Int = 100,
+        @Query("pageToken") pageToken: String? = null
     ): DriveFilesResponse
 
     @GET("drive/v3/files")
     suspend fun listFolders(
         @Header("Authorization") authorization: String,
         @Query("q") query: String,
-        @Query("fields") fields: String = "files(id,name,mimeType)",
-        @Query("pageSize") pageSize: Int = 100
+        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType)",
+        @Query("pageSize") pageSize: Int = 100,
+        @Query("pageToken") pageToken: String? = null
     ): DriveFilesResponse
 
     @retrofit2.http.POST("drive/v3/files")
@@ -166,7 +168,8 @@ data class DriveCreateFolderRequest(
 )
 
 data class DriveFilesResponse(
-    val files: List<DriveFileDto> = emptyList()
+    val files: List<DriveFileDto> = emptyList(),
+    val nextPageToken: String? = null
 )
 
 data class DriveFileDto(
@@ -256,3 +259,86 @@ data class WikiParseBody(
     val title: String = "",
     val wikitext: String? = null
 )
+
+// --- MangaDex Open API v5 (Direct Cover Previews & Readable PT-BR/EN Chapters In-App) ---
+
+interface MangaDexApi {
+    @GET("manga")
+    suspend fun searchManga(
+        @Query("title") title: String? = null,
+        @Query("limit") limit: Int = 12,
+        @Query("includes[]") includes: List<String> = listOf("cover_art", "author"),
+        @Query("contentRating[]") contentRating: List<String> = listOf("safe", "suggestive"),
+        @Query("hasAvailableChapters") hasAvailableChapters: String = "true",
+        @Query("order[followedCount]") orderFollowed: String? = null
+    ): MangaDexListResponse
+
+    @GET("manga/{mangaId}/feed")
+    suspend fun getMangaChapters(
+        @Path("mangaId") mangaId: String,
+        @Query("translatedLanguage[]") languages: List<String> = listOf("pt-br", "pt", "en"),
+        @Query("order[volume]") orderVolume: String = "asc",
+        @Query("order[chapter]") orderChapter: String = "asc",
+        @Query("contentRating[]") contentRating: List<String> = listOf("safe", "suggestive"),
+        @Query("limit") limit: Int = 40
+    ): MangaDexChapterFeedResponse
+
+    @GET("at-home/server/{chapterId}")
+    suspend fun getChapterAtHome(
+        @Path("chapterId") chapterId: String
+    ): MangaDexAtHomeResponse
+}
+
+data class MangaDexListResponse(
+    val data: List<MangaDexMangaDto> = emptyList()
+)
+
+data class MangaDexMangaDto(
+    val id: String = "",
+    val attributes: MangaDexMangaAttributes? = null,
+    val relationships: List<MangaDexRelationship> = emptyList()
+)
+
+data class MangaDexMangaAttributes(
+    val title: Map<String, String> = emptyMap(),
+    val description: Map<String, String> = emptyMap(),
+    val year: Int? = null,
+    val status: String? = null,
+    val availableTranslatedLanguages: List<String> = emptyList()
+)
+
+data class MangaDexRelationship(
+    val id: String = "",
+    val type: String = "",
+    val attributes: Map<String, Any>? = null
+)
+
+data class MangaDexChapterFeedResponse(
+    val data: List<MangaDexChapterDto> = emptyList()
+)
+
+data class MangaDexChapterDto(
+    val id: String = "",
+    val attributes: MangaDexChapterAttributes? = null
+)
+
+data class MangaDexChapterAttributes(
+    val volume: String? = null,
+    val chapter: String? = null,
+    val title: String? = null,
+    val translatedLanguage: String? = null,
+    val pages: Int = 0,
+    val externalUrl: String? = null
+)
+
+data class MangaDexAtHomeResponse(
+    val baseUrl: String? = null,
+    val chapter: MangaDexAtHomeChapter? = null
+)
+
+data class MangaDexAtHomeChapter(
+    val hash: String? = null,
+    val data: List<String> = emptyList(),
+    val dataSaver: List<String> = emptyList()
+)
+

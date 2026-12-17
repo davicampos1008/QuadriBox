@@ -96,6 +96,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import com.example.ui.components.AccountSyncBottomSheet
 import com.example.ui.components.ActiveTransfersBanner
 import com.example.ui.components.AndroidPermissionsSheet
+import com.example.ui.components.ComicArtworkCover
 import com.example.ui.components.ComicCoverCard
 import com.example.ui.components.ComicEditBottomSheet
 import com.example.ui.components.ComicFolderCard
@@ -859,25 +860,12 @@ private fun ContinueReadingHeroCard(
                         .clip(MaterialTheme.shapes.small)
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 ) {
-                    val heroCoverFile = comic.coverPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
-                    when {
-                        heroCoverFile != null -> {
-                            AsyncImage(
-                                model = heroCoverFile,
-                                contentDescription = comic.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                        !comic.thumbnailUrl.isNullOrBlank() -> {
-                            AsyncImage(
-                                model = comic.thumbnailUrl,
-                                contentDescription = comic.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                    }
+                    ComicArtworkCover(
+                        comic = comic,
+                        contentDescription = comic.title,
+                        compact = true,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
 
                 Column(

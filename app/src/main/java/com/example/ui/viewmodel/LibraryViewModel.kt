@@ -19,10 +19,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 
 enum class LibraryFilter(val labelPt: String) {
     ALL("Todos"),
@@ -128,6 +131,25 @@ class LibraryViewModel(
     private val snackbarMessage = MutableStateFlow<String?>(null)
     private val cloudSyncStatus = MutableStateFlow<String?>(null)
     private val isSyncingExistingComics = MutableStateFlow(false)
+
+    init {
+        viewModelScope.launch {
+            comicRepository.allComicsFlow
+                .map { list ->
+                    list.count { comic ->
+                        comic.coverPath.isNullOrBlank() || !File(comic.coverPath).exists()
+                    }
+                }
+                .distinctUntilChanged()
+                .collect { missingCount ->
+                    if (missingCount > 0) {
+                        runCatching {
+                            comicRepository.enrichMissingCoversAutomatically(discoveryRepository)
+                        }
+                    }
+                }
+        }
+    }
 
     private data class FolderNavState(
         val franchise: String?,
@@ -235,8 +257,9 @@ class LibraryViewModel(
                     ?: resolveFolderName(groupComics.first())
 
                 val orderedIssues = groupComics.sortedWith(::compareIssuesFirstToLast)
-                val coverCandidate = orderedIssues.firstOrNull { !it.coverPath.isNullOrBlank() }
-                    ?: orderedIssues.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }
+                val coverCandidate = orderedIssues.firstOrNull { comic ->
+                    !comic.coverPath.isNullOrBlank() && File(comic.coverPath).exists()
+                } ?: orderedIssues.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }
                     ?: orderedIssues.first()
                 val offlineInFolder = orderedIssues.count { !it.isCloudOnly }
                 val completedInFolder = orderedIssues.count { it.isCompleted }
@@ -380,8 +403,9 @@ class LibraryViewModel(
                 .map { it.coverComic }
                 .distinctBy { it.id }
                 .take(3)
-            val primaryCover = previewCovers.firstOrNull { !it.coverPath.isNullOrBlank() }
-                ?: previewCovers.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }
+            val primaryCover = previewCovers.firstOrNull { comic ->
+                !comic.coverPath.isNullOrBlank() && File(comic.coverPath).exists()
+            } ?: previewCovers.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }
                 ?: allComicsInFranchise.first()
             val offlineCount = allComicsInFranchise.count { !it.isCloudOnly }
             val completedCount = allComicsInFranchise.count { it.isCompleted }

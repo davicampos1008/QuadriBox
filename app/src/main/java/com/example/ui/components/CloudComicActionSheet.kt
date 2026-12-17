@@ -86,21 +86,12 @@ fun CloudComicActionSheet(
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (!comic.thumbnailUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = comic.thumbnailUrl,
-                            contentDescription = comic.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (isBundle) Icons.Default.FolderZip else Icons.Default.MenuBook,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(30.dp)
-                        )
-                    }
+                    ComicArtworkCover(
+                        comic = comic,
+                        contentDescription = comic.title,
+                        compact = true,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
 
                 Column(

@@ -88,7 +88,12 @@ class MainActivity : ComponentActivity() {
             QuadriBoxTheme(darkTheme = settings.darkTheme) {
                 val signedInUser = currentUser
                 if (signedInUser == null) {
-                    GoogleAuthScreen()
+                    GoogleAuthScreen(
+                        savedGithubRepo = settings.githubUpdateRepo,
+                        onSaveGithubRepo = { repo ->
+                            scope.launch { readerPreferences.setGithubUpdateRepo(repo) }
+                        }
+                    )
                 } else {
                     key(signedInUser.uid) {
                         QuadriBoxApp(

@@ -238,8 +238,11 @@ class DriveCatalogScanner(
                     addedAt = System.currentTimeMillis(),
                     isDownloaded = false,
                     remoteUrl = "https://www.googleapis.com/drive/v3/files/${item.dto.id}?alt=media",
-                    folderPath = seriesName,
-                    thumbnailUrl = item.dto.thumbnailLink ?: "https://drive.google.com/thumbnail?id=${item.dto.id}&sz=w400",
+                    folderPath = ComicMetadataParser.buildHierarchicalFolderPath(parsed.title, seriesName),
+                    thumbnailUrl = item.dto.thumbnailLink?.takeIf { it.isNotBlank() }
+                        ?: if (item.format.equals("PDF", ignoreCase = true)) {
+                            "https://drive.google.com/thumbnail?id=${item.dto.id}&sz=w400"
+                        } else null,
                     driveAccountEmail = accountEmail,
                     isDriveAuthRequired = true,
                     isCompressedBundle = isBundle
@@ -412,8 +415,10 @@ class DriveCatalogScanner(
                     addedAt = System.currentTimeMillis(),
                     isDownloaded = false,
                     remoteUrl = "https://drive.usercontent.google.com/download?id=${item.id}&export=download&confirm=t",
-                    folderPath = seriesName,
-                    thumbnailUrl = "https://drive.google.com/thumbnail?id=${item.id}&sz=w400",
+                    folderPath = ComicMetadataParser.buildHierarchicalFolderPath(parsed.title, seriesName),
+                    thumbnailUrl = if (item.format.equals("PDF", ignoreCase = true)) {
+                        "https://drive.google.com/thumbnail?id=${item.id}&sz=w400"
+                    } else null,
                     driveAccountEmail = null,
                     isDriveAuthRequired = false,
                     isCompressedBundle = isBundle

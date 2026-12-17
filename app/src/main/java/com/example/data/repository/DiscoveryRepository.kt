@@ -499,17 +499,49 @@ class DiscoveryRepository(
     }
 
     /**
-     * Finds high-res cover image candidates across Jikan, Open Library, and Internet Archive.
+     * Finds high-res cover image candidates across Open Library, MangaDex, Jikan, and Internet Archive,
+     * translating common PT-BR hero/franchise titles to English so Brazilian comics reliably get real covers.
      */
     suspend fun findCoversForComic(title: String, seriesName: String): List<CoverCandidate> =
         withContext(Dispatchers.IO) {
-            val query = seriesName.ifBlank { title }.trim()
+            val cleanBase = ComicMetadataParser.extractCleanFolderName(title, seriesName).trim()
+            val query = cleanBase.ifBlank { seriesName.ifBlank { title }.trim() }
             if (query.isBlank()) return@withContext emptyList()
+            val translatedQuery = translateCommonPtQueryToEn(query).ifBlank { query }
+            val franchiseHint = ComicMetadataParser.detectKnownFranchise(title, query)
+                ?.let { translateCommonPtQueryToEn(it) }
 
             coroutineScope {
+                val mangaDexJob = async {
+                    runCatching {
+                        val primary = mangaDexApi.searchManga(title = translatedQuery, limit = 6).data
+                        val extra = if (primary.isEmpty() && !translatedQuery.equals(query, ignoreCase = true)) {
+                            mangaDexApi.searchManga(title = query, limit = 4).data
+                        } else emptyList()
+                        (primary + extra).distinctBy { it.id }.mapNotNull { dto ->
+                            val coverRel = dto.relationships.firstOrNull { it.type == "cover_art" }
+                            val coverFile = coverRel?.attributes?.get("fileName") as? String ?: return@mapNotNull null
+                            val url = "https://uploads.mangadex.org/covers/${dto.id}/$coverFile.512.jpg"
+                            if (!NetworkModule.isSafeHttpsUrl(url)) return@mapNotNull null
+                            val attrs = dto.attributes
+                            val bestTitle = attrs?.title?.get("pt-br")
+                                ?: attrs?.title?.get("en")
+                                ?: attrs?.title?.values?.firstOrNull()
+                                ?: query
+                            CoverCandidate(
+                                id = "md_${dto.id}",
+                                title = bestTitle,
+                                subtitle = attrs?.year?.toString() ?: "MangaDex",
+                                imageUrl = url,
+                                source = "MangaDex"
+                            )
+                        }
+                    }.getOrDefault(emptyList())
+                }
+
                 val jikanJob = async {
                     runCatching {
-                        jikanApi.searchManga(query, limit = 6).data.mapNotNull { dto ->
+                        jikanApi.searchManga(translatedQuery, limit = 6).data.mapNotNull { dto ->
                             val url = dto.images?.jpg?.largeImageUrl ?: dto.images?.jpg?.imageUrl
                             if (url.isNullOrBlank() || !NetworkModule.isSafeHttpsUrl(url)) return@mapNotNull null
                             CoverCandidate(
@@ -525,7 +557,11 @@ class DiscoveryRepository(
 
                 val openLibJob = async {
                     runCatching {
-                        openLibraryApi.searchWorks(query, limit = 10).docs.mapNotNull { doc ->
+                        val docsPrimary = openLibraryApi.searchWorks("$translatedQuery comic", limit = 10).docs
+                        val docsFallback = if (docsPrimary.none { it.coverId != null } && !franchiseHint.isNullOrBlank()) {
+                            openLibraryApi.searchWorks("$franchiseHint comic", limit = 8).docs
+                        } else emptyList()
+                        (docsPrimary + docsFallback).mapNotNull { doc ->
                             val cid = doc.coverId ?: return@mapNotNull null
                             val url = "https://covers.openlibrary.org/b/id/$cid-L.jpg"
                             CoverCandidate(
@@ -545,7 +581,7 @@ class DiscoveryRepository(
                 val archiveJob = async {
                     runCatching {
                         val docs = archiveApi.searchComics(
-                            query = "($query) AND mediatype:texts AND (collection:comics OR subject:comics)",
+                            query = "(${sanitizeSearchQuery(translatedQuery)}) AND mediatype:texts AND (collection:comics OR subject:comics)",
                             rows = 6
                         ).response?.docs.orEmpty()
                         docs.mapNotNull { doc ->
@@ -561,7 +597,7 @@ class DiscoveryRepository(
                     }.getOrDefault(emptyList())
                 }
 
-                (openLibJob.await() + jikanJob.await() + archiveJob.await())
+                (openLibJob.await() + mangaDexJob.await() + jikanJob.await() + archiveJob.await())
                     .distinctBy { it.imageUrl }
             }
         }

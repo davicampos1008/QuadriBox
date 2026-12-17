@@ -161,7 +161,8 @@ fun FranchiseFolderCard(
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                                     ComicCoverPreviewImage(
                                         comic = extra,
-                                        contentDescription = null
+                                        contentDescription = null,
+                                        compact = true
                                     )
                                 }
                             }
@@ -256,43 +257,15 @@ fun FranchiseFolderCard(
 @Composable
 private fun ComicCoverPreviewImage(
     comic: ComicEntity,
-    contentDescription: String?
+    contentDescription: String?,
+    compact: Boolean = false
 ) {
-    val localCoverFile = comic.coverPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
-    val remoteThumb = comic.thumbnailUrl?.takeIf { it.isNotBlank() }
-    when {
-        localCoverFile != null -> {
-            AsyncImage(
-                model = localCoverFile,
-                contentDescription = contentDescription,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-        remoteThumb != null -> {
-            AsyncImage(
-                model = remoteThumb,
-                contentDescription = contentDescription,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-        else -> {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Folder,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
-                    modifier = Modifier.size(44.dp)
-                )
-            }
-        }
-    }
+    ComicArtworkCover(
+        comic = comic,
+        contentDescription = contentDescription,
+        compact = compact,
+        modifier = Modifier.fillMaxSize()
+    )
 }
 
 /**

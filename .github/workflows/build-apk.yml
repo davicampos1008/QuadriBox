@@ -115,19 +115,28 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
-            TRIMMED=$(printf '%s' "$GOOGLE_SERVICES_JSON" | sed 's/^[[:space:]]*//')
-            if printf '%s' "$TRIMMED" | grep -q '^{'; then
-              printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
-            else
-              printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d '\r\n ' | base64 -d > app/google-services.json
-            fi
-            echo "app/google-services.json carregado a partir do Secret GOOGLE_SERVICES_JSON."
-          elif [ -s app/google-services.json ]; then
-            echo "Usando app/google-services.json presente no repositório."
-          else
-            echo "::warning::app/google-services.json não encontrado. O APK será compilado sem erro, mas para ativar o Login Google/Firebase neste APK adicione o Secret GOOGLE_SERVICES_JSON em Settings > Secrets and variables > Actions."
-          fi
+          python3 - <<'PY'
+          import base64, json, os, sys
+          raw = os.environ.get("GOOGLE_SERVICES_JSON", "")
+          target = "app/google-services.json"
+          if raw.strip():
+              cleaned = raw.lstrip("\ufeff").strip()
+              if not cleaned.startswith("{"):
+                  cleaned = base64.b64decode("".join(cleaned.split())).decode("utf-8").lstrip("\ufeff").strip()
+              data = json.loads(cleaned)
+              with open(target, "w", encoding="utf-8") as f:
+                  json.dump(data, f, indent=2)
+              has_web = any(
+                  oc.get("client_type") == 3
+                  for c in data.get("client", [])
+                  for oc in c.get("oauth_client", [])
+              )
+              print(f"app/google-services.json carregado do Secret GOOGLE_SERVICES_JSON (web_oauth={has_web}).")
+          elif os.path.isfile(target) and os.path.getsize(target) > 0:
+              print("Usando app/google-services.json presente no repositório.")
+          else:
+              print("::warning::app/google-services.json não encontrado. Adicione o Secret GOOGLE_SERVICES_JSON em Settings > Secrets and variables > Actions para ativar o Login Google/Firebase neste APK.")
+          PY
 
       - name: Compilar APK Android com versão atualizável
         run: |

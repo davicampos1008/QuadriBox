@@ -92,6 +92,7 @@ import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicEntity
 import com.example.data.local.SaveDestination
 import com.example.ui.components.ActiveTransfersBanner
+import com.example.ui.components.ComicArtworkCover
 import com.example.ui.viewmodel.DriveViewModel
 import com.example.ui.viewmodel.OnlineStreamRequest
 import java.io.File
@@ -948,27 +949,12 @@ fun DriveHubScreen(
                                                 .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            when {
-                                                !comic.coverPath.isNullOrBlank() && File(comic.coverPath).exists() -> {
-                                                    AsyncImage(
-                                                        model = File(comic.coverPath),
-                                                        contentDescription = comic.title,
-                                                        contentScale = ContentScale.Crop,
-                                                        modifier = Modifier.fillMaxSize()
-                                                    )
-                                                }
-                                                !comic.thumbnailUrl.isNullOrBlank() -> {
-                                                    AsyncImage(
-                                                        model = comic.thumbnailUrl,
-                                                        contentDescription = comic.title,
-                                                        contentScale = ContentScale.Crop,
-                                                        modifier = Modifier.fillMaxSize()
-                                                    )
-                                                }
-                                                else -> {
-                                                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null)
-                                                }
-                                            }
+                                            ComicArtworkCover(
+                                                comic = comic,
+                                                contentDescription = comic.title,
+                                                compact = true,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
                                             if (comic.isCloudOnly) {
                                                 Surface(
                                                     shape = RoundedCornerShape(6.dp),

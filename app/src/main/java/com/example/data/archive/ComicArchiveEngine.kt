@@ -209,9 +209,19 @@ class ComicArchiveEngine(private val context: Context) {
 
     suspend fun extractCoverImage(file: File): Pair<String?, Int> = withContext(Dispatchers.IO) {
         val indexed = indexArchive(file)
-        val firstEntry = indexed.pageEntries.firstOrNull() ?: return@withContext Pair(null, 0)
-        val bitmap = decodePageBitmapInternal(file, indexed, firstEntry, targetWidthPx = 540)
-            ?: return@withContext Pair(null, indexed.pageEntries.size)
+        if (indexed.pageEntries.isEmpty()) return@withContext Pair(null, 0)
+
+        var decodedBitmap: Bitmap? = null
+        for (entry in indexed.pageEntries.take(5)) {
+            val candidate = decodePageBitmapInternal(file, indexed, entry, targetWidthPx = 540)
+            if (candidate != null && candidate.width >= 32 && candidate.height >= 32) {
+                decodedBitmap = candidate
+                break
+            } else {
+                candidate?.recycle()
+            }
+        }
+        val bitmap = decodedBitmap ?: return@withContext Pair(null, indexed.pageEntries.size)
 
         val coverFile = File(coversDir, "cover_${UUID.randomUUID()}.jpg")
         FileOutputStream(coverFile).use { out ->

@@ -25,10 +25,12 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.Login
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,22 +54,41 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.remote.AppUpdateChecker
+import com.example.data.remote.AppUpdateInfo
 import com.example.data.remote.FirebaseAuthHelper
 import com.example.data.remote.GoogleSignInOutcome
+import com.example.ui.components.UpdateCheckerSheet
 import kotlinx.coroutines.launch
 
 @Composable
 fun GoogleAuthScreen(
+    savedGithubRepo: String = "",
+    onSaveGithubRepo: (String) -> Unit = {},
     onSignedIn: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val firebaseReady = remember { FirebaseAuthHelper.isFirebaseConfigured(context) }
     var isLoading by remember { mutableStateOf(false) }
-    var isCheckingAutoSignIn by remember { mutableStateOf(true) }
+    var isCheckingAutoSignIn by remember { mutableStateOf(firebaseReady) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
+    // Allow checking GitHub releases directly from the auth screen if this APK was built without google-services.json
+    var showUpdateSheet by remember { mutableStateOf(false) }
+    var githubRepoInput by remember(savedGithubRepo) {
+        mutableStateOf(AppUpdateChecker.resolveEffectiveRepo(savedGithubRepo))
+    }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var updateError by remember { mutableStateOf<String?>(null) }
+
     // Silent auto sign-in for returning users
-    LaunchedEffect(Unit) {
+    LaunchedEffect(firebaseReady) {
+        if (!firebaseReady) {
+            isCheckingAutoSignIn = false
+            return@LaunchedEffect
+        }
         val user = FirebaseAuthHelper.attemptAutoSignIn(context)
         isCheckingAutoSignIn = false
         if (user != null) {
@@ -195,25 +216,38 @@ fun GoogleAuthScreen(
                             )
                             AuthBenefitRow(
                                 icon = Icons.Default.FolderCopy,
-                                title = "Pastas automáticas sem números",
-                                subtitle = "Edições #1, #2, #3 do mesmo título ficam juntas na mesma pasta."
+                                title = "Pastas automáticas por universo",
+                                subtitle = "Batman, Vingadores e Homem-Aranha ficam organizados em pastas e subpastas do 1º ao último."
                             )
                         }
                     }
                 }
 
-                if (errorMessage != null) {
+                if (!firebaseReady || errorMessage != null) {
                     Surface(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.errorContainer,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = errorMessage.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(14.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = errorMessage
+                                    ?: "Configuração do Firebase ausente neste APK do GitHub.",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            if (!firebaseReady) {
+                                Text(
+                                    text = "No GitHub, abra Settings → Secrets and variables → Actions → New repository secret, crie GOOGLE_SERVICES_JSON com o conteúdo de app/google-services.json e rode o Actions novamente. Depois toque abaixo para baixar a nova versão.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.92f)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -248,6 +282,21 @@ fun GoogleAuthScreen(
                     }
                 }
 
+                if (!firebaseReady) {
+                    OutlinedButton(
+                        onClick = { showUpdateSheet = true },
+                        shape = MaterialTheme.shapes.large,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("auth_check_apk_update_button")
+                    ) {
+                        Icon(Icons.Default.SystemUpdate, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Buscar Novo APK Atualizado no GitHub")
+                    }
+                }
+
                 Text(
                     text = "Escolha sua conta Google com 1 toque. Ao abrir qualquer HQ sincronizada, ela é baixada naquele aparelho para leitura rápida e dinâmica.",
                     style = MaterialTheme.typography.bodySmall,
@@ -257,6 +306,36 @@ fun GoogleAuthScreen(
                 )
             }
         }
+    }
+
+    if (showUpdateSheet) {
+        UpdateCheckerSheet(
+            currentRepo = githubRepoInput,
+            isChecking = isCheckingUpdate,
+            updateInfo = updateInfo,
+            errorMessage = updateError,
+            onSaveAndCheckRepo = { repoRaw ->
+                val clean = AppUpdateChecker.sanitizeRepoSlug(repoRaw)
+                githubRepoInput = clean.ifBlank { repoRaw.trim() }
+                if (clean.isNotBlank()) onSaveGithubRepo(clean)
+                scope.launch {
+                    isCheckingUpdate = true
+                    updateError = null
+                    val res = AppUpdateChecker.checkForUpdate(context, repoRaw)
+                    isCheckingUpdate = false
+                    res.onSuccess { info ->
+                        updateInfo = info
+                        updateError = null
+                    }.onFailure { err ->
+                        updateError = err.message ?: "Não foi possível verificar atualizações."
+                    }
+                }
+            },
+            onOpenReleaseInBrowser = { releaseUrl ->
+                com.example.ui.components.openSafeHttpsInBrowser(context, releaseUrl)
+            },
+            onDismiss = { showUpdateSheet = false }
+        )
     }
 }
 

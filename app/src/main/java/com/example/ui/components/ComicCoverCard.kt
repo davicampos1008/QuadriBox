@@ -90,47 +90,11 @@ fun ComicCoverCard(
                     .aspectRatio(0.68f)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             ) {
-                when {
-                    !comic.coverPath.isNullOrBlank() && File(comic.coverPath).exists() -> {
-                        AsyncImage(
-                            model = File(comic.coverPath),
-                            contentDescription = stringResource(R.string.cd_comic_cover),
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    !comic.thumbnailUrl.isNullOrBlank() -> {
-                        AsyncImage(
-                            model = comic.thumbnailUrl,
-                            contentDescription = stringResource(R.string.cd_comic_cover),
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    else -> {
-                        // Stylistic ink placeholder when cover isn't available yet
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.linearGradient(
-                                        colors = listOf(
-                                            MaterialTheme.colorScheme.surfaceContainerHigh,
-                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                                        )
-                                    )
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.MenuBook,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                                modifier = Modifier.size(40.dp)
-                            )
-                        }
-                    }
-                }
+                ComicArtworkCover(
+                    comic = comic,
+                    contentDescription = stringResource(R.string.cd_comic_cover),
+                    modifier = Modifier.fillMaxSize()
+                )
 
                 // Subtle top & bottom gradient scrims for legibility
                 Box(

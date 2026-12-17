@@ -77,6 +77,7 @@ import com.example.data.local.SaveDestination
 import com.example.data.repository.CatalogComicItem
 import com.example.data.repository.OnlineDownloadableComic
 import com.example.ui.components.ActiveTransfersBanner
+import com.example.ui.components.ComicArtworkCover
 import com.example.ui.components.ChapterPickerBottomSheet
 import com.example.ui.components.DownloadOptionsBottomSheet
 import com.example.ui.components.InAppCatalogViewerDialog
@@ -947,10 +948,12 @@ private fun DownloadableComicRowCard(
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                 contentAlignment = Alignment.Center
             ) {
-                AsyncImage(
-                    model = item.coverUrl,
+                ComicArtworkCover(
+                    title = item.title,
+                    format = item.format,
+                    thumbnailUrl = item.coverUrl,
                     contentDescription = item.title,
-                    contentScale = ContentScale.Crop,
+                    compact = true,
                     modifier = Modifier.fillMaxSize()
                 )
                 Surface(
@@ -1181,16 +1184,13 @@ private fun CatalogComicRowCard(
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                 contentAlignment = Alignment.Center
             ) {
-                if (!item.coverUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = item.coverUrl,
-                        contentDescription = item.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null)
-                }
+                ComicArtworkCover(
+                    title = item.title,
+                    thumbnailUrl = item.coverUrl,
+                    contentDescription = item.title,
+                    compact = true,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
 
             Column(

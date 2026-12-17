@@ -50,7 +50,6 @@ class MainActivity : ComponentActivity() {
         val discoveryRepository = app.discoveryRepository
         val trailRepository = app.trailRepository
         val readerPreferences = app.readerPreferences
-        val firestoreSyncRepository = app.firestoreSyncRepository
 
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -81,9 +80,9 @@ class MainActivity : ComponentActivity() {
             )
             val settings = loadedSettings ?: ReaderSettings()
             val scope = rememberCoroutineScope()
-            val authFlow = remember { FirebaseAuthHelper.authStateFlow() }
+            val authFlow = remember { FirebaseAuthHelper.authStateFlow(applicationContext) }
             val currentUser by authFlow.collectAsStateWithLifecycle(
-                initialValue = Firebase.auth.currentUser
+                initialValue = FirebaseAuthHelper.currentUserOrNull(applicationContext)
             )
 
             QuadriBoxTheme(darkTheme = settings.darkTheme) {
@@ -94,7 +93,7 @@ class MainActivity : ComponentActivity() {
                     key(signedInUser.uid) {
                         QuadriBoxApp(
                             currentUser = signedInUser,
-                            firestoreSyncRepository = firestoreSyncRepository,
+                            firestoreSyncRepository = app.firestoreSyncRepository,
                             comicRepository = comicRepository,
                             libraryViewModel = libraryViewModel,
                             trailsViewModel = trailsViewModel,

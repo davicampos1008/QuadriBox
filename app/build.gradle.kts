@@ -25,6 +25,16 @@ android {
       .orEmpty()
     buildConfigField("String", "GITHUB_REPO", "\"$githubRepo\"")
 
+    // When building in external CI (e.g. GitHub Actions) without app/google-services.json,
+    // the google-services plugin skips generating R.string.default_web_client_id.
+    // Provide an empty fallback only when google-services.json is absent or lacks a web OAuth client.
+    val googleServicesFile = file("google-services.json")
+    val hasWebOAuthClient = googleServicesFile.exists() &&
+      Regex("\"client_type\"\\s*:\\s*3").containsMatchIn(googleServicesFile.readText())
+    if (!hasWebOAuthClient) {
+      resValue("string", "default_web_client_id", "")
+    }
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

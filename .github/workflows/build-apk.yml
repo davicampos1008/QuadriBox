@@ -111,6 +111,24 @@ jobs:
           echo "sha256=${SHA256:-confirmada}" >> "$GITHUB_OUTPUT"
           echo "Impressão digital SHA-256 fixa: ${SHA256:-confirmada}"
 
+      - name: Configurar Firebase (google-services.json)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            TRIMMED=$(printf '%s' "$GOOGLE_SERVICES_JSON" | sed 's/^[[:space:]]*//')
+            if printf '%s' "$TRIMMED" | grep -q '^{'; then
+              printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            else
+              printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d '\r\n ' | base64 -d > app/google-services.json
+            fi
+            echo "app/google-services.json carregado a partir do Secret GOOGLE_SERVICES_JSON."
+          elif [ -s app/google-services.json ]; then
+            echo "Usando app/google-services.json presente no repositório."
+          else
+            echo "::warning::app/google-services.json não encontrado. O APK será compilado sem erro, mas para ativar o Login Google/Firebase neste APK adicione o Secret GOOGLE_SERVICES_JSON em Settings > Secrets and variables > Actions."
+          fi
+
       - name: Compilar APK Android com versão atualizável
         run: |
           chmod +x gradlew

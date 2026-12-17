@@ -15,6 +15,7 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -46,7 +47,21 @@ sealed interface GoogleSignInOutcome {
 object FirebaseAuthHelper {
     private const val TAG = "QuadriBoxAuth"
 
-    fun authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
+    fun isFirebaseConfigured(context: Context): Boolean =
+        runCatching { FirebaseApp.getApps(context.applicationContext).isNotEmpty() }
+            .getOrDefault(false)
+
+    fun currentUserOrNull(context: Context): FirebaseUser? {
+        if (!isFirebaseConfigured(context)) return null
+        return runCatching { Firebase.auth.currentUser }.getOrNull()
+    }
+
+    fun authStateFlow(context: Context): Flow<FirebaseUser?> = callbackFlow {
+        if (!isFirebaseConfigured(context)) {
+            trySend(null)
+            awaitClose { }
+            return@callbackFlow
+        }
         val listener = FirebaseAuth.AuthStateListener { auth ->
             trySend(auth.currentUser)
         }
@@ -59,6 +74,7 @@ object FirebaseAuthHelper {
      * Uses GetGoogleIdOption in its own dedicated request (1 option per GetCredentialRequest).
      */
     suspend fun attemptAutoSignIn(context: Context): FirebaseUser? {
+        if (!isFirebaseConfigured(context)) return null
         Firebase.auth.currentUser?.let { return it }
         val activity = context.findHostActivity() ?: return null
         val webClientId = runCatching { context.getString(R.string.default_web_client_id) }
@@ -109,10 +125,17 @@ object FirebaseAuthHelper {
     suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
         val activity = context.findHostActivity()
             ?: return GoogleSignInOutcome.Error("Não foi possível iniciar o login nesta tela. Tente novamente.")
+        if (!isFirebaseConfigured(context)) {
+            return GoogleSignInOutcome.Error(
+                "Este APK foi compilado sem o google-services.json do Firebase. Adicione o Secret GOOGLE_SERVICES_JSON no GitHub Actions e gere um novo APK."
+            )
+        }
         val webClientId = runCatching { context.getString(R.string.default_web_client_id) }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
-            ?: return GoogleSignInOutcome.Error("Configuração Google do Firebase ausente (default_web_client_id).")
+            ?: return GoogleSignInOutcome.Error(
+                "Configuração Google do Firebase ausente (default_web_client_id). Adicione o Secret GOOGLE_SERVICES_JSON no GitHub Actions."
+            )
 
         val credentialManager = CredentialManager.create(activity)
         val signInOption = GetSignInWithGoogleOption.Builder(webClientId).build()

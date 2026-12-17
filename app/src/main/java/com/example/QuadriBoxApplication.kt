@@ -9,6 +9,7 @@ import com.example.data.remote.FirestoreComicSyncRepository
 import com.example.data.repository.ComicRepository
 import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.TrailDiscoveryRepository
+import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
 
 /**
@@ -27,13 +28,20 @@ class QuadriBoxApplication : Application() {
     val firestoreSyncRepository: FirestoreComicSyncRepository by lazy {
         FirestoreComicSyncRepository(firestore)
     }
+    val firestoreSyncRepositoryOrNull: FirestoreComicSyncRepository? by lazy {
+        if (runCatching { FirebaseApp.getApps(this).isNotEmpty() }.getOrDefault(false)) {
+            firestoreSyncRepository
+        } else {
+            null
+        }
+    }
     val comicRepository: ComicRepository by lazy {
         ComicRepository(
             context = this,
             comicDao = database.comicDao(),
             archiveEngine = archiveEngine,
             readerPreferences = readerPreferences,
-            firestoreSyncRepository = firestoreSyncRepository
+            firestoreSyncRepository = firestoreSyncRepositoryOrNull
         )
     }
     val discoveryRepository: DiscoveryRepository by lazy { DiscoveryRepository() }

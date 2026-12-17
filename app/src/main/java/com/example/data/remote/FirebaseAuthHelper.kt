@@ -50,9 +50,12 @@ sealed interface GoogleSignInOutcome {
 
 data class SigningDiagnostic(
     val actualSha1Hex: String?,
-    val expectedSha1Hex: String,
+    val expectedSha1HexList: List<String>,
     val isMismatch: Boolean
 ) {
+    val primaryExpectedSha1Hex: String
+        get() = expectedSha1HexList.firstOrNull().orEmpty()
+
     fun formatColons(hex: String?): String {
         val clean = hex?.trim()?.uppercase().orEmpty()
         if (clean.length != 40) return clean.ifBlank { "desconhecida" }
@@ -73,16 +76,19 @@ object FirebaseAuthHelper {
     }
 
     /**
-     * Reads the running APK's own signing certificate SHA-1 and compares it against the
-     * certificate_hash declared in google-services.json to detect CI keystore mismatches instantly.
+     * Reads the running APK's own signing certificate SHA-1 and compares it against all
+     * certificate_hash entries declared in google-services.json.
      */
     fun inspectSigningDiagnostic(context: Context): SigningDiagnostic {
-        val expected = BuildConfig.EXPECTED_FIREBASE_SHA1.trim().lowercase()
+        val expectedList = BuildConfig.EXPECTED_FIREBASE_SHA1
+            .split(",")
+            .map { it.trim().lowercase() }
+            .filter { it.length == 40 }
         val actual = getApkSigningSha1Hex(context)?.lowercase()
-        val mismatch = expected.isNotBlank() && !actual.isNullOrBlank() && actual != expected
+        val mismatch = expectedList.isNotEmpty() && !actual.isNullOrBlank() && actual !in expectedList
         return SigningDiagnostic(
             actualSha1Hex = actual,
-            expectedSha1Hex = expected,
+            expectedSha1HexList = expectedList,
             isMismatch = mismatch
         )
     }
@@ -131,7 +137,6 @@ object FirebaseAuthHelper {
     suspend fun attemptAutoSignIn(context: Context): FirebaseUser? {
         if (!isFirebaseConfigured(context)) return null
         Firebase.auth.currentUser?.let { return it }
-        if (inspectSigningDiagnostic(context).isMismatch) return null
         val activity = context.findHostActivity() ?: return null
         val webClientId = runCatching { context.getString(R.string.default_web_client_id) }
             .getOrNull()
@@ -176,7 +181,8 @@ object FirebaseAuthHelper {
 
     /**
      * Interactive 1-tap "Entrar com Google" flow using GetSignInWithGoogleOption.
-     * Lets the user choose any Google account on the device and authorizes Firebase Auth.
+     * Always attempts Credential Manager first so that registering the APK's SHA-1 in Firebase
+     * Console takes effect immediately without requiring a new APK build.
      */
     suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
         val activity = context.findHostActivity()
@@ -187,14 +193,6 @@ object FirebaseAuthHelper {
             )
         }
         val signingDiag = inspectSigningDiagnostic(context)
-        if (signingDiag.isMismatch) {
-            return GoogleSignInOutcome.Error(
-                "A assinatura (SHA-1) deste APK não bate com a do Firebase!\n" +
-                    "• APK instalado: ${signingDiag.formatColons(signingDiag.actualSha1Hex)}\n" +
-                    "• Esperado pelo Firebase: ${signingDiag.formatColons(signingDiag.expectedSha1Hex)}\n" +
-                    "No GitHub, o APK foi assinado com outra chave. Adicione o Secret ANDROID_KEYSTORE_BASE64 com a chave do AI Studio (ou instale o APK exportado direto do AI Studio)."
-            )
-        }
         val webClientId = runCatching { context.getString(R.string.default_web_client_id) }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
@@ -243,9 +241,16 @@ object FirebaseAuthHelper {
                 lower.contains("config") ||
                 lower.contains("one tap") ||
                 lower.contains("error")
-            val isPlainUserCancel = detail.isBlank() ||
-                ((lower.contains("cancel") || lower.contains("dismiss")) && !looksLikeAuthConfigError)
-            if (!isPlainUserCancel) {
+            val isPlainUserCancel = !signingDiag.isMismatch && (detail.isBlank() ||
+                ((lower.contains("cancel") || lower.contains("dismiss")) && !looksLikeAuthConfigError))
+            if (signingDiag.isMismatch) {
+                GoogleSignInOutcome.Error(
+                    "O Google recusou o login porque a assinatura (SHA-1) deste APK do GitHub ainda não está autorizada no Firebase.\n" +
+                        "• SHA-1 deste APK: ${signingDiag.formatColons(signingDiag.actualSha1Hex)}\n" +
+                        "• SHA-1 no Firebase: ${signingDiag.formatColons(signingDiag.primaryExpectedSha1Hex)}\n" +
+                        "Solução mais rápida (sem baixar novo APK): adicione o SHA-1 deste APK no Console do Firebase (Configurações do projeto → App Android → Adicionar impressão digital) ou configure o Secret ANDROID_KEYSTORE_BASE64 no GitHub."
+                )
+            } else if (!isPlainUserCancel) {
                 val sha1Text = signingDiag.formatColons(signingDiag.actualSha1Hex)
                 GoogleSignInOutcome.Error(
                     "O Google Play Services recusou o login após escolher a conta ($detail). " +
@@ -258,13 +263,19 @@ object FirebaseAuthHelper {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Erro ao fazer login com Google via Credential Manager", e)
-            val sha1Hint = signingDiag.actualSha1Hex?.let {
-                " (SHA-1: ${signingDiag.formatColons(it)})"
-            }.orEmpty()
-            GoogleSignInOutcome.Error(
-                (e.localizedMessage?.takeIf { it.isNotBlank() }
-                    ?: "Não foi possível entrar com sua conta Google. Verifique sua conexão e tente novamente.") + sha1Hint
-            )
+            if (signingDiag.isMismatch) {
+                GoogleSignInOutcome.Error(
+                    "O Google recusou o login porque o SHA-1 deste APK (${signingDiag.formatColons(signingDiag.actualSha1Hex)}) não bate com o do Firebase (${signingDiag.formatColons(signingDiag.primaryExpectedSha1Hex)})."
+                )
+            } else {
+                val sha1Hint = signingDiag.actualSha1Hex?.let {
+                    " (SHA-1: ${signingDiag.formatColons(it)})"
+                }.orEmpty()
+                GoogleSignInOutcome.Error(
+                    (e.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: "Não foi possível entrar com sua conta Google. Verifique sua conexão e tente novamente.") + sha1Hint
+                )
+            }
         }
     }
 

@@ -139,6 +139,29 @@ fun UpdateCheckerSheet(
                 }
             }
 
+            val directReleaseUrl = remember(repoInput) {
+                com.example.data.remote.AppUpdateChecker.buildDirectReleaseUrl(repoInput)
+            }
+            if (updateInfo == null && directReleaseUrl != null) {
+                Button(
+                    onClick = { onOpenReleaseInBrowser(directReleaseUrl) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("update_open_direct_release_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Abrir Releases no GitHub (Direto)")
+                }
+            }
+
+            Text(
+                text = "Suas HQs, capas, pastas e progresso sincronizam automaticamente pela nuvem sem precisar baixar um novo APK. Atualize o APK apenas quando houver novidades no app.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
             if (updateInfo != null) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),

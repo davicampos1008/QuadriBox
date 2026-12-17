@@ -72,10 +72,11 @@ fun GoogleAuthScreen(
     val firebaseReady = remember { FirebaseAuthHelper.isFirebaseConfigured(context) }
     val signingDiag = remember { FirebaseAuthHelper.inspectSigningDiagnostic(context) }
     var isLoading by remember { mutableStateOf(false) }
-    var isCheckingAutoSignIn by remember { mutableStateOf(firebaseReady && !signingDiag.isMismatch) }
+    var isCheckingAutoSignIn by remember { mutableStateOf(firebaseReady) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var sha1CopiedFeedback by remember { mutableStateOf(false) }
 
-    // Allow checking GitHub releases directly from the auth screen if this APK was built without google-services.json
+    // Allow checking GitHub releases directly from the auth screen
     var showUpdateSheet by remember { mutableStateOf(false) }
     var githubRepoInput by remember(savedGithubRepo) {
         mutableStateOf(AppUpdateChecker.resolveEffectiveRepo(savedGithubRepo))
@@ -101,6 +102,7 @@ fun GoogleAuthScreen(
         scope.launch {
             isLoading = true
             errorMessage = null
+            sha1CopiedFeedback = false
             when (val outcome = FirebaseAuthHelper.signInWithGoogleInteractive(context)) {
                 is GoogleSignInOutcome.Success -> {
                     isLoading = false
@@ -224,7 +226,7 @@ fun GoogleAuthScreen(
                     }
                 }
 
-                if (!firebaseReady || signingDiag.isMismatch || errorMessage != null) {
+                if (!firebaseReady || errorMessage != null) {
                     Surface(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -232,14 +234,10 @@ fun GoogleAuthScreen(
                     ) {
                         Column(
                             modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = when {
-                                    errorMessage != null -> errorMessage.orEmpty()
-                                    !firebaseReady -> "Configuração do Firebase ausente neste APK do GitHub."
-                                    else -> "Assinatura (SHA-1) deste APK diferente da cadastrada no Firebase."
-                                },
+                                text = errorMessage ?: "Configuração do Firebase ausente neste APK do GitHub.",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onErrorContainer
@@ -250,14 +248,26 @@ fun GoogleAuthScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.92f)
                                 )
-                            } else if (signingDiag.isMismatch && errorMessage == null) {
-                                Text(
-                                    text = "APK atual: ${signingDiag.formatColons(signingDiag.actualSha1Hex)}\n" +
-                                        "Firebase espera: ${signingDiag.formatColons(signingDiag.expectedSha1Hex)}\n" +
-                                        "Adicione o Secret ANDROID_KEYSTORE_BASE64 no GitHub (ou use o APK gerado direto pelo AI Studio) e atualize.",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.92f)
-                                )
+                            } else if (signingDiag.isMismatch && !signingDiag.actualSha1Hex.isNullOrBlank()) {
+                                val formattedSha1 = signingDiag.formatColons(signingDiag.actualSha1Hex)
+                                OutlinedButton(
+                                    onClick = {
+                                        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                            as? android.content.ClipboardManager
+                                        clipboard?.setPrimaryClip(
+                                            android.content.ClipData.newPlainText("QuadriBox SHA-1", formattedSha1)
+                                        )
+                                        sha1CopiedFeedback = true
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("copy_apk_sha1_button")
+                                ) {
+                                    Text(
+                                        if (sha1CopiedFeedback) "SHA-1 copiado!" else "Copiar SHA-1 deste APK"
+                                    )
+                                }
                             }
                         }
                     }
@@ -294,19 +304,17 @@ fun GoogleAuthScreen(
                     }
                 }
 
-                if (!firebaseReady || signingDiag.isMismatch) {
-                    OutlinedButton(
-                        onClick = { showUpdateSheet = true },
-                        shape = MaterialTheme.shapes.large,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("auth_check_apk_update_button")
-                    ) {
-                        Icon(Icons.Default.SystemUpdate, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Buscar Novo APK Atualizado no GitHub")
-                    }
+                OutlinedButton(
+                    onClick = { showUpdateSheet = true },
+                    shape = MaterialTheme.shapes.large,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("auth_check_apk_update_button")
+                ) {
+                    Icon(Icons.Default.SystemUpdate, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Atualizações no GitHub")
                 }
 
                 Text(

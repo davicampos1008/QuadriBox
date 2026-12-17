@@ -35,11 +35,10 @@ android {
       resValue("string", "default_web_client_id", "")
     }
     val expectedSha1 = Regex("\"certificate_hash\"\\s*:\\s*\"([0-9a-fA-F]{40})\"")
-      .find(googleServicesText)
-      ?.groupValues
-      ?.getOrNull(1)
-      ?.lowercase()
-      .orEmpty()
+      .findAll(googleServicesText)
+      .map { it.groupValues[1].lowercase() }
+      .distinct()
+      .joinToString(",")
     buildConfigField("String", "EXPECTED_FIREBASE_SHA1", "\"$expectedSha1\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

@@ -107,8 +107,11 @@ jobs:
           fi
 
           keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey > /dev/null
-          SHA256=$(keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 -E 'SHA-?256' | awk '{print $NF}')
+          SHA1=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 -E 'SHA1:' | awk '{print $NF}')
+          SHA256=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 -E 'SHA256:' | awk '{print $NF}')
+          echo "sha1=${SHA1:-confirmada}" >> "$GITHUB_OUTPUT"
           echo "sha256=${SHA256:-confirmada}" >> "$GITHUB_OUTPUT"
+          echo "Impressão digital SHA-1 fixa:   ${SHA1:-confirmada}"
           echo "Impressão digital SHA-256 fixa: ${SHA256:-confirmada}"
 
       - name: Configurar Firebase (google-services.json)
@@ -139,11 +142,11 @@ jobs:
           PY
           if [ -s app/google-services.json ] && [ -s debug.keystore ]; then
             APK_SHA1=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 -E 'SHA1:' | awk '{print $NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]')
-            FB_SHA1=$(python3 -c 'import json; d=json.load(open("app/google-services.json")); print(next((oc.get("android_info",{}).get("certificate_hash","").lower() for c in d.get("client",[]) for oc in c.get("oauth_client",[]) if oc.get("client_type")==1), ""))')
+            FB_SHA1S=$(python3 -c 'import json; d=json.load(open("app/google-services.json")); print(",".join(oc.get("android_info",{}).get("certificate_hash","").lower() for c in d.get("client",[]) for oc in c.get("oauth_client",[]) if oc.get("client_type")==1))')
             echo "SHA-1 do APK:      ${APK_SHA1}"
-            echo "SHA-1 do Firebase: ${FB_SHA1}"
-            if [ -n "$FB_SHA1" ] && [ "$APK_SHA1" != "$FB_SHA1" ]; then
-              echo "::warning::ATENÇÃO! O SHA-1 da keystore usada no GitHub (${APK_SHA1}) é DIFERENTE do SHA-1 cadastrado no Firebase (${FB_SHA1}). O Login Google vai recusar o login até você adicionar o Secret ANDROID_KEYSTORE_BASE64 com a keystore do AI Studio."
+            echo "SHA-1 do Firebase: ${FB_SHA1S}"
+            if [ -n "$FB_SHA1S" ] && ! echo ",${FB_SHA1S}," | grep -q ",${APK_SHA1},"; then
+              echo "::warning::ATENÇÃO! O SHA-1 da keystore usada no GitHub (${APK_SHA1}) é DIFERENTE do SHA-1 cadastrado no Firebase (${FB_SHA1S}). Adicione o Secret ANDROID_KEYSTORE_BASE64 ou cadastre o SHA-1 deste APK no Firebase Console."
             fi
           fi
 
@@ -172,6 +175,7 @@ jobs:
           {
             "versionCode": ${{ steps.version.outputs.code }},
             "versionName": "${{ steps.version.outputs.name }}",
+            "sha1": "${{ steps.keystore.outputs.sha1 }}",
             "sha256": "${{ steps.keystore.outputs.sha256 }}",
             "repo": "${GITHUB_REPOSITORY}",
             "apkFileName": "QuadriBox-Android.apk"
@@ -182,6 +186,7 @@ jobs:
 
           - **Versão:** v${{ steps.version.outputs.name }} (versionCode `${{ steps.version.outputs.code }}`)
           - **Pacote:** `com.aistudio.quadribox.vrmkpx`
+          - **Assinatura fixa (SHA-1):** `${{ steps.keystore.outputs.sha1 }}`
           - **Assinatura fixa (SHA-256):** `${{ steps.keystore.outputs.sha256 }}`
 
           Baixe `QuadriBox-Android.apk` e instale normalmente para atualizar o QuadriBox mantendo suas HQs, contas do Drive e progresso de leitura.

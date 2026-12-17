@@ -86,7 +86,9 @@ import com.example.ui.viewmodel.TrailsViewModel
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
 
 object QuadriBoxRoutes {
@@ -139,6 +141,7 @@ private val topDestinations = listOf(
     )
 )
 
+@OptIn(FlowPreview::class)
 @Composable
 fun QuadriBoxApp(
     currentUser: FirebaseUser,
@@ -180,16 +183,18 @@ fun QuadriBoxApp(
         libraryViewModel.setSyncingExistingComics(true)
         libraryViewModel.setCloudSyncStatus("Lendo HQs existentes e sincronizando no Firebase…")
         firestoreSyncRepository.upsertUserProfile(currentUser)
-        // Scan all pre-existing comics on disk + Room, reorganize folders, and upload every HQ to Firebase
+        // Scan only new/unsynced pre-existing comics on disk + Room and upload them to Firebase
         launch {
             try {
-                val uploadedCount = comicRepository.scanAndSyncExistingComicsToCloud { done, total ->
+                val uploadedCount = comicRepository.scanAndSyncExistingComicsToCloud(
+                    forceFullUpload = false
+                ) { done, total ->
                     if (total > 0) {
                         libraryViewModel.setCloudSyncStatus("Enviando HQs existentes para o Firebase ($done/$total)…")
                     }
                 }
                 if (uploadedCount > 0) {
-                    libraryViewModel.showMessage("$uploadedCount HQ(s) existentes lidas e sincronizadas no Firebase!")
+                    libraryViewModel.showMessage("$uploadedCount HQ(s) sincronizadas no Firebase!")
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -199,9 +204,10 @@ fun QuadriBoxApp(
                 libraryViewModel.setSyncingExistingComics(false)
             }
         }
-        // Stream all cloud comics + reading progress from Firestore in real time
+        // Stream all cloud comics + reading progress from Firestore in real time (debounced to coalesce bursts)
         try {
             firestoreSyncRepository.observeUserComics(currentUser.uid)
+                .debounce(400L)
                 .catch { error ->
                     if (error is CancellationException) throw error
                     val message = when (error) {
@@ -584,7 +590,9 @@ fun QuadriBoxApp(
                                             libraryViewModel.setSyncingExistingComics(true)
                                             libraryViewModel.setCloudSyncStatus("Lendo e atualizando coleção no Firebase…")
                                             try {
-                                                val uploaded = comicRepository.scanAndSyncExistingComicsToCloud { done, total ->
+                                                val uploaded = comicRepository.scanAndSyncExistingComicsToCloud(
+                                                    forceFullUpload = true
+                                                ) { done, total ->
                                                     if (total > 0) {
                                                         libraryViewModel.setCloudSyncStatus("Enviando HQs para o Firebase ($done/$total)…")
                                                     }

@@ -97,7 +97,8 @@ class ComicRepository(
             local.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { byDriveId[it] = local }
         }
 
-        var importedOrUpdated = 0
+        val toInsert = mutableListOf<ComicEntity>()
+        val toUpdate = mutableListOf<ComicEntity>()
         for (cloud in cloudComics) {
             val extractedDriveId = cloud.remoteUrl?.let { extractDriveFileId(it) }
             val matchedLocal = byDocId[cloud.id]
@@ -141,12 +142,10 @@ class ComicRepository(
                     isDriveAuthRequired = cloud.driveAuthRequired,
                     isCompressedBundle = cloud.compressedBundle
                 )
-                val insertedId = comicDao.insertComic(entity)
-                val saved = entity.copy(id = insertedId)
-                byDocId[cloud.id] = saved
-                cloud.remoteUrl?.let { byRemoteUrl[it] = saved }
-                extractedDriveId?.let { byDriveId[it] = saved }
-                importedOrUpdated++
+                toInsert.add(entity)
+                byDocId[cloud.id] = entity
+                cloud.remoteUrl?.let { byRemoteUrl[it] = entity }
+                extractedDriveId?.let { byDriveId[it] = entity }
             } else {
                 val localLastRead = matchedLocal.lastReadAt ?: 0L
                 val cloudNewerRead = cloud.lastReadAtMs > localLastRead
@@ -178,27 +177,34 @@ class ComicRepository(
                     driveFileId = matchedLocal.driveFileId ?: extractedDriveId
                 )
                 if (updated != matchedLocal) {
-                    comicDao.updateComic(updated)
-                    importedOrUpdated++
+                    toUpdate.add(updated)
                 }
             }
         }
-        importedOrUpdated
+        if (toInsert.isNotEmpty()) {
+            comicDao.insertComics(toInsert)
+        }
+        if (toUpdate.isNotEmpty()) {
+            comicDao.updateComics(toUpdate)
+        }
+        toInsert.size + toUpdate.size
     }
 
     /**
-     * Scans ALL existing comics already on the device (both Room entries AND any comic files
-     * already stored inside the app's comics directory), normalizes their franchise/subfolder names
-     * and issue numbers, fills missing cover/page metadata, and uploads EVERY comic to Firebase Firestore!
+     * Scans existing comics on disk + Room, normalizes their franchise/subfolder hierarchy,
+     * and uploads only missing comics to Firebase Firestore (or all when `forceFullUpload = true`).
+     * Batches Room writes and throttles progress callbacks to eliminate UI/database storms.
      */
     suspend fun scanAndSyncExistingComicsToCloud(
+        forceFullUpload: Boolean = false,
         onProgress: (synced: Int, total: Int) -> Unit = { _, _ -> }
     ): Int = withContext(Dispatchers.IO) {
         val syncRepo = firestoreSyncRepository ?: return@withContext 0
-        if (syncRepo.currentUserId() == null) return@withContext 0
+        val uid = syncRepo.currentUserId() ?: return@withContext 0
 
         // 1. Discover any comic files already present in the local comics folder that aren't indexed yet
-        val existingPaths = comicDao.getAllComicsOnce()
+        val existingList = comicDao.getAllComicsOnce()
+        val existingPaths = existingList
             .map { it.filePath.trim() }
             .filter { it.isNotBlank() }
             .toMutableSet()
@@ -215,6 +221,7 @@ class ComicRepository(
             }
             .toList()
 
+        val newlyIndexed = mutableListOf<ComicEntity>()
         for (file in diskFiles) {
             runCatching {
                 val detected = archiveEngine.detectArchiveFormat(file)
@@ -227,36 +234,47 @@ class ComicRepository(
                 val cleanSeries = ComicMetadataParser.extractCleanFolderName(parsed.title, parentSeries.ifBlank { parsed.seriesName })
                 val hierarchicalPath = ComicMetadataParser.buildHierarchicalFolderPath(parsed.title, cleanSeries)
                 val (coverPath, totalPages) = archiveEngine.extractCoverImage(file)
-                val entity = ComicEntity(
-                    title = parsed.title,
-                    seriesName = cleanSeries,
-                    volumeNumber = parsed.volumeNumber,
-                    format = formatLabel,
-                    filePath = file.absolutePath,
-                    coverPath = coverPath,
-                    fileSizeBytes = file.length(),
-                    totalPages = totalPages,
-                    currentPage = 0,
-                    sourceLabel = "Dispositivo",
-                    addedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
-                    isDownloaded = true,
-                    folderPath = hierarchicalPath
+                newlyIndexed.add(
+                    ComicEntity(
+                        title = parsed.title,
+                        seriesName = cleanSeries,
+                        volumeNumber = parsed.volumeNumber,
+                        format = formatLabel,
+                        filePath = file.absolutePath,
+                        coverPath = coverPath,
+                        fileSizeBytes = file.length(),
+                        totalPages = totalPages,
+                        currentPage = 0,
+                        sourceLabel = "Dispositivo",
+                        addedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                        isDownloaded = true,
+                        folderPath = hierarchicalPath
+                    )
                 )
-                comicDao.insertComic(entity)
                 existingPaths.add(file.absolutePath)
             }
         }
+        if (newlyIndexed.isNotEmpty()) {
+            comicDao.insertComics(newlyIndexed)
+        }
 
-        // 2. Read all existing comics in Room, refresh clean folder hierarchy & missing local metadata, and upload to Firebase
-        val allLocal = comicDao.getAllComicsOnce()
-        val total = allLocal.size
-        if (total == 0) {
+        // 2. Read all existing comics in Room, batch-normalize folder hierarchy & upload missing ones to Firebase
+        val allLocal = if (newlyIndexed.isNotEmpty()) comicDao.getAllComicsOnce() else existingList
+        if (allLocal.isEmpty()) {
             onProgress(0, 0)
             return@withContext 0
         }
 
-        var syncedCount = 0
-        allLocal.forEachIndexed { index, comic ->
+        val existingCloudIds = if (forceFullUpload) {
+            emptySet()
+        } else {
+            syncRepo.fetchExistingCloudDocIds(uid)
+        }
+
+        val dirtyLocalUpdates = mutableListOf<ComicEntity>()
+        val comicsToUpload = mutableListOf<ComicEntity>()
+
+        for (comic in allLocal) {
             val parsed = ComicMetadataParser.parseFilename(comic.title)
             val cleanSeries = ComicMetadataParser.extractCleanFolderName(
                 rawTitle = comic.title,
@@ -287,123 +305,156 @@ class ComicRepository(
                 totalPages = refreshedPages
             )
             if (updatedComic != comic) {
-                comicDao.updateComic(updatedComic)
+                dirtyLocalUpdates.add(updatedComic)
             }
 
-            if (syncRepo.syncComicToCloud(updatedComic).isSuccess) {
+            val docId = syncRepo.computeCloudDocId(updatedComic)
+            if (forceFullUpload || docId !in existingCloudIds) {
+                comicsToUpload.add(updatedComic)
+            }
+        }
+
+        if (dirtyLocalUpdates.isNotEmpty()) {
+            comicDao.updateComics(dirtyLocalUpdates)
+        }
+
+        val totalToUpload = comicsToUpload.size
+        if (totalToUpload == 0) {
+            onProgress(0, 0)
+            return@withContext 0
+        }
+
+        var syncedCount = 0
+        var lastProgressEmitMs = 0L
+        comicsToUpload.forEachIndexed { index, comic ->
+            if (syncRepo.syncComicToCloud(comic).isSuccess) {
                 syncedCount++
             }
-            onProgress(index + 1, total)
+            val now = System.currentTimeMillis()
+            if (now - lastProgressEmitMs >= 450L || index == totalToUpload - 1) {
+                lastProgressEmitMs = now
+                onProgress(index + 1, totalToUpload)
+            }
         }
         syncedCount
     }
 
     suspend fun syncAllLocalComicsToCloud() {
-        scanAndSyncExistingComicsToCloud()
+        scanAndSyncExistingComicsToCloud(forceFullUpload = true)
     }
 
     private val attemptedAutoCoverIds = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
+    private val isEnrichingCovers = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
-     * Automatically ensures EVERY comic in the library gets a real cover whenever possible:
-     * 1. Extracts real page-1 cover from local archive files if missing on disk.
-     * 2. Looks up high-res covers online (grouped by clean series to avoid redundant API calls)
-     *    for cloud/Drive/synced comics missing a valid cover, downloads & verifies them locally,
-     *    and syncs the cover URL back to Firebase Firestore for all devices.
+     * Automatically ensures comics in the library get real covers in throttled background batches
+     * without blocking the UI thread or causing Room/Firestore write storms.
      */
     suspend fun enrichMissingCoversAutomatically(
         discoveryRepository: DiscoveryRepository,
-        maxSeriesPerPass: Int = 8
+        maxSeriesPerPass: Int = 5
     ): Int = withContext(Dispatchers.IO) {
-        val allComics = comicDao.getAllComicsOnce()
-        if (allComics.isEmpty()) return@withContext 0
+        if (!isEnrichingCovers.compareAndSet(false, true)) return@withContext 0
+        try {
+            val allComics = comicDao.getAllComicsOnce()
+            if (allComics.isEmpty()) return@withContext 0
 
-        var enrichedCount = 0
-        val needsOnlineCover = mutableListOf<ComicEntity>()
+            var enrichedCount = 0
+            val needsOnlineCover = mutableListOf<ComicEntity>()
+            val localExtractedUpdates = mutableListOf<ComicEntity>()
+            var cachedRemoteCount = 0
 
-        for (comic in allComics) {
-            val hasValidLocalCover = !comic.coverPath.isNullOrBlank() &&
-                File(comic.coverPath).let { it.exists() && it.length() > 128L }
-            if (hasValidLocalCover) continue
+            for (comic in allComics) {
+                val hasValidLocalCover = !comic.coverPath.isNullOrBlank() &&
+                    File(comic.coverPath).let { it.exists() && it.length() > 128L }
+                if (hasValidLocalCover) continue
 
-            // Step 1: Extract real cover directly from offline local archive if file exists
-            if (!comic.isCloudOnly && comic.filePath.isNotBlank()) {
-                val localFile = File(comic.filePath)
-                if (localFile.exists()) {
-                    val extracted = runCatching { archiveEngine.extractCoverImage(localFile) }.getOrNull()
-                    val newPath = extracted?.first
-                    if (!newPath.isNullOrBlank()) {
-                        val pages = extracted.second.takeIf { it > 0 } ?: comic.totalPages
-                        val updated = comic.copy(coverPath = newPath, totalPages = pages)
-                        comicDao.updateComic(updated)
-                        firestoreSyncRepository?.syncComicToCloud(updated)
-                        enrichedCount++
-                        continue
-                    }
-                }
-            }
-
-            // Step 2: Check if comic already has a valid, non-broken remote thumbnailUrl to cache locally
-            val existingThumb = comic.thumbnailUrl?.trim().orEmpty()
-            val isBrokenDriveArchiveThumb = existingThumb.contains("drive.google.com/thumbnail", ignoreCase = true) &&
-                comic.format.lowercase() in setOf("cbz", "cbr", "zip", "rar", "mobi", "epub")
-
-            if (existingThumb.startsWith("https://", ignoreCase = true) && !isBrokenDriveArchiveThumb) {
-                if (attemptedAutoCoverIds.add(comic.id)) {
-                    val cached = downloadAndApplyCover(comic.id, existingThumb)
-                    if (cached.isSuccess) {
-                        enrichedCount++
-                        continue
-                    }
-                }
-            }
-
-            if (attemptedAutoCoverIds.add(comic.id)) {
-                needsOnlineCover.add(comic)
-            }
-        }
-
-        // Step 3: Batch-enrich remaining coverless comics by clean series name (1 lookup per series!)
-        val bySeries = needsOnlineCover.groupBy { comic ->
-            ComicMetadataParser.extractCleanFolderName(comic.title, comic.seriesName)
-        }
-
-        var seriesLookedUp = 0
-        for ((seriesName, comicsInSeries) in bySeries) {
-            if (seriesLookedUp >= maxSeriesPerPass) break
-            if (seriesName.isBlank() || seriesName.equals("Avulsos", ignoreCase = true)) continue
-            seriesLookedUp++
-
-            val candidates = runCatching {
-                discoveryRepository.findCoversForComic(comicsInSeries.first().title, seriesName)
-            }.getOrDefault(emptyList())
-
-            var bestCoverUrl: String? = null
-            for (candidate in candidates.take(4)) {
-                val res = downloadAndApplyCover(comicsInSeries.first().id, candidate.imageUrl)
-                if (res.isSuccess) {
-                    bestCoverUrl = candidate.imageUrl
-                    enrichedCount++
-                    break
-                }
-            }
-
-            // Apply the verified cover URL to the remaining coverless issues in the same series
-            if (bestCoverUrl != null && comicsInSeries.size > 1) {
-                val firstUpdated = comicDao.getComicById(comicsInSeries.first().id)
-                val sharedLocalPath = firstUpdated?.coverPath
-                for (sibling in comicsInSeries.drop(1)) {
-                    if (!sharedLocalPath.isNullOrBlank()) {
-                        comicDao.updateCoverAndThumbnail(sibling.id, sharedLocalPath, bestCoverUrl)
-                        comicDao.getComicById(sibling.id)?.let { updated ->
-                            firestoreSyncRepository?.syncComicToCloud(updated)
+                // Step 1: Extract real cover directly from offline local archive if file exists
+                if (!comic.isCloudOnly && comic.filePath.isNotBlank()) {
+                    val localFile = File(comic.filePath)
+                    if (localFile.exists()) {
+                        val extracted = runCatching { archiveEngine.extractCoverImage(localFile) }.getOrNull()
+                        val newPath = extracted?.first
+                        if (!newPath.isNullOrBlank()) {
+                            val pages = extracted.second.takeIf { it > 0 } ?: comic.totalPages
+                            localExtractedUpdates.add(comic.copy(coverPath = newPath, totalPages = pages))
+                            enrichedCount++
+                            continue
                         }
+                    }
+                }
+
+                // Step 2: Cache valid remote thumbnailUrl locally (capped per pass to keep background light)
+                val existingThumb = comic.thumbnailUrl?.trim().orEmpty()
+                val isBrokenDriveArchiveThumb = existingThumb.contains("drive.google.com/thumbnail", ignoreCase = true) &&
+                    comic.format.lowercase() in setOf("cbz", "cbr", "zip", "rar", "mobi", "epub")
+
+                if (existingThumb.startsWith("https://", ignoreCase = true) && !isBrokenDriveArchiveThumb) {
+                    if (cachedRemoteCount < 10 && attemptedAutoCoverIds.add(comic.id)) {
+                        val cached = downloadAndApplyCover(comic.id, existingThumb)
+                        if (cached.isSuccess) {
+                            cachedRemoteCount++
+                            enrichedCount++
+                            continue
+                        }
+                    }
+                }
+
+                if (attemptedAutoCoverIds.add(comic.id)) {
+                    needsOnlineCover.add(comic)
+                }
+            }
+
+            if (localExtractedUpdates.isNotEmpty()) {
+                comicDao.updateComics(localExtractedUpdates)
+            }
+
+            // Step 3: Batch-enrich remaining coverless comics by clean series name (1 lookup per series!)
+            val bySeries = needsOnlineCover.groupBy { comic ->
+                ComicMetadataParser.extractCleanFolderName(comic.title, comic.seriesName)
+            }
+
+            var seriesLookedUp = 0
+            val siblingBatchUpdates = mutableListOf<ComicEntity>()
+            for ((seriesName, comicsInSeries) in bySeries) {
+                if (seriesLookedUp >= maxSeriesPerPass) break
+                if (seriesName.isBlank() || seriesName.equals("Avulsos", ignoreCase = true)) continue
+                seriesLookedUp++
+
+                val candidates = runCatching {
+                    discoveryRepository.findCoversForComic(comicsInSeries.first().title, seriesName)
+                }.getOrDefault(emptyList())
+
+                var bestCoverUrl: String? = null
+                for (candidate in candidates.take(3)) {
+                    val res = downloadAndApplyCover(comicsInSeries.first().id, candidate.imageUrl)
+                    if (res.isSuccess) {
+                        bestCoverUrl = candidate.imageUrl
                         enrichedCount++
+                        break
+                    }
+                }
+
+                if (bestCoverUrl != null && comicsInSeries.size > 1) {
+                    val firstUpdated = comicDao.getComicById(comicsInSeries.first().id)
+                    val sharedLocalPath = firstUpdated?.coverPath
+                    if (!sharedLocalPath.isNullOrBlank()) {
+                        for (sibling in comicsInSeries.drop(1)) {
+                            siblingBatchUpdates.add(
+                                sibling.copy(coverPath = sharedLocalPath, thumbnailUrl = bestCoverUrl)
+                            )
+                            enrichedCount++
+                        }
                     }
                 }
             }
+            if (siblingBatchUpdates.isNotEmpty()) {
+                comicDao.updateComics(siblingBatchUpdates)
+            }
+            enrichedCount
+        } finally {
+            isEnrichingCovers.set(false)
         }
-        enrichedCount
     }
 
     private val _activeTransfers = MutableStateFlow<Map<String, ActiveTransfer>>(emptyMap())

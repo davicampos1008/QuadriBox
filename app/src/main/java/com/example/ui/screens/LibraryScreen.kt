@@ -86,10 +86,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.filled.GridView
 import com.example.R
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicEntity
 import com.example.data.local.ComicRepositorySource
+import com.example.data.local.LibraryViewMode
 import com.example.data.remote.AppUpdateInfo
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material3.CircularProgressIndicator
@@ -100,15 +103,17 @@ import com.example.ui.components.ComicArtworkCover
 import com.example.ui.components.ComicCoverCard
 import com.example.ui.components.ComicEditBottomSheet
 import com.example.ui.components.ComicFolderCard
+import com.example.ui.components.ComicFolderListRow
+import com.example.ui.components.ComicListRow
 import com.example.ui.components.CoverSearchBottomSheet
 import com.example.ui.components.FranchiseFolderCard
+import com.example.ui.components.FranchiseFolderListRow
 import com.example.ui.components.InAppCatalogViewerDialog
 import com.example.ui.components.NextVolumesBottomSheet
 import com.example.ui.components.StorageCleanupBottomSheet
 import com.example.ui.viewmodel.LibraryFilter
 import com.example.ui.viewmodel.LibrarySort
 import com.example.ui.viewmodel.LibraryViewModel
-import java.io.File
 
 @Composable
 fun LibraryScreen(
@@ -165,6 +170,7 @@ fun LibraryScreen(
             }
         }
     ) { innerPadding ->
+        val isListMode = uiState.viewMode == LibraryViewMode.LIST
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minSize = 156.dp),
             contentPadding = PaddingValues(
@@ -174,7 +180,7 @@ fun LibraryScreen(
                 bottom = innerPadding.calculateBottomPadding() + 92.dp
             ),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isListMode) 8.dp else 14.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
@@ -258,7 +264,10 @@ fun LibraryScreen(
                         }
 
                         IconButton(
-                            onClick = { showStorageSheet = true },
+                            onClick = {
+                                viewModel.refreshCbrCacheSize()
+                                showStorageSheet = true
+                            },
                             modifier = Modifier.testTag("library_storage_cleanup_button")
                         ) {
                             Icon(
@@ -443,14 +452,41 @@ fun LibraryScreen(
                     }
                 }
 
-                // Filter chips (including Pastas toggle)
+                // View mode (Quadrados vs Lista) + Filter chips (including Pastas toggle)
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        FilterChip(
+                            selected = uiState.viewMode == LibraryViewMode.GRID,
+                            onClick = { viewModel.setViewMode(LibraryViewMode.GRID) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.GridView,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text("Quadrados") },
+                            modifier = Modifier.testTag("library_view_mode_grid")
+                        )
+                        FilterChip(
+                            selected = uiState.viewMode == LibraryViewMode.LIST,
+                            onClick = { viewModel.setViewMode(LibraryViewMode.LIST) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.ViewList,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text("Lista") },
+                            modifier = Modifier.testTag("library_view_mode_list")
+                        )
                         FilterChip(
                             selected = uiState.groupBySeries,
                             onClick = viewModel::toggleGroupBySeries,
@@ -543,17 +579,35 @@ fun LibraryScreen(
                         }
                     }
 
-                    items(openedSubfolder.comics, key = { it.id }) { comic ->
-                        ComicCoverCard(
-                            comic = comic,
-                            onOpenReader = { onOpenComic(comic) },
-                            onToggleFavorite = { viewModel.toggleFavorite(comic) },
-                            onSearchCover = { viewModel.openCoverSearch(comic) },
-                            onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
-                            onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
-                            onEditDetails = { viewModel.openEditComic(comic) },
-                            onDelete = { viewModel.deleteComic(comic) }
-                        )
+                    items(
+                        items = openedSubfolder.comics,
+                        key = { it.id },
+                        span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
+                        contentType = { if (isListMode) "comic_list" else "comic_grid" }
+                    ) { comic ->
+                        if (isListMode) {
+                            ComicListRow(
+                                comic = comic,
+                                onOpenReader = { onOpenComic(comic) },
+                                onToggleFavorite = { viewModel.toggleFavorite(comic) },
+                                onSearchCover = { viewModel.openCoverSearch(comic) },
+                                onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
+                                onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
+                                onEditDetails = { viewModel.openEditComic(comic) },
+                                onDelete = { viewModel.deleteComic(comic) }
+                            )
+                        } else {
+                            ComicCoverCard(
+                                comic = comic,
+                                onOpenReader = { onOpenComic(comic) },
+                                onToggleFavorite = { viewModel.toggleFavorite(comic) },
+                                onSearchCover = { viewModel.openCoverSearch(comic) },
+                                onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
+                                onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
+                                onEditDetails = { viewModel.openEditComic(comic) },
+                                onDelete = { viewModel.deleteComic(comic) }
+                            )
+                        }
                     }
                 } else if (uiState.groupBySeries && openedFranchise != null && openedFranchise.hasMultipleSubfolders) {
                     item(span = { GridItemSpan(maxLineSpan) }, key = "opened_franchise_header") {
@@ -608,31 +662,73 @@ fun LibraryScreen(
                         }
                     }
 
-                    items(openedFranchise.subfolders, key = { "sub_${it.folderName.lowercase()}" }) { subfolder ->
-                        ComicFolderCard(
-                            folder = subfolder,
-                            onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) }
-                        )
+                    items(
+                        items = openedFranchise.subfolders,
+                        key = { "sub_${it.folderName.lowercase()}" },
+                        span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
+                        contentType = { if (isListMode) "sub_list" else "sub_grid" }
+                    ) { subfolder ->
+                        if (isListMode) {
+                            ComicFolderListRow(
+                                folder = subfolder,
+                                onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) }
+                            )
+                        } else {
+                            ComicFolderCard(
+                                folder = subfolder,
+                                onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) }
+                            )
+                        }
                     }
                 } else if (uiState.groupBySeries && uiState.franchiseFolders.isNotEmpty()) {
-                    items(uiState.franchiseFolders, key = { "franchise_${it.franchiseName.lowercase()}" }) { franchise ->
-                        FranchiseFolderCard(
-                            franchise = franchise,
-                            onOpenFranchise = { viewModel.openFranchiseFolder(franchise) }
-                        )
+                    items(
+                        items = uiState.franchiseFolders,
+                        key = { "franchise_${it.franchiseName.lowercase()}" },
+                        span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
+                        contentType = { if (isListMode) "franchise_list" else "franchise_grid" }
+                    ) { franchise ->
+                        if (isListMode) {
+                            FranchiseFolderListRow(
+                                franchise = franchise,
+                                onOpenFranchise = { viewModel.openFranchiseFolder(franchise) }
+                            )
+                        } else {
+                            FranchiseFolderCard(
+                                franchise = franchise,
+                                onOpenFranchise = { viewModel.openFranchiseFolder(franchise) }
+                            )
+                        }
                     }
                 } else if (uiState.filteredComics.isNotEmpty()) {
-                    items(uiState.filteredComics, key = { it.id }) { comic ->
-                        ComicCoverCard(
-                            comic = comic,
-                            onOpenReader = { onOpenComic(comic) },
-                            onToggleFavorite = { viewModel.toggleFavorite(comic) },
-                            onSearchCover = { viewModel.openCoverSearch(comic) },
-                            onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
-                            onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
-                            onEditDetails = { viewModel.openEditComic(comic) },
-                            onDelete = { viewModel.deleteComic(comic) }
-                        )
+                    items(
+                        items = uiState.filteredComics,
+                        key = { it.id },
+                        span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
+                        contentType = { if (isListMode) "comic_list" else "comic_grid" }
+                    ) { comic ->
+                        if (isListMode) {
+                            ComicListRow(
+                                comic = comic,
+                                onOpenReader = { onOpenComic(comic) },
+                                onToggleFavorite = { viewModel.toggleFavorite(comic) },
+                                onSearchCover = { viewModel.openCoverSearch(comic) },
+                                onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
+                                onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
+                                onEditDetails = { viewModel.openEditComic(comic) },
+                                onDelete = { viewModel.deleteComic(comic) }
+                            )
+                        } else {
+                            ComicCoverCard(
+                                comic = comic,
+                                onOpenReader = { onOpenComic(comic) },
+                                onToggleFavorite = { viewModel.toggleFavorite(comic) },
+                                onSearchCover = { viewModel.openCoverSearch(comic) },
+                                onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
+                                onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
+                                onEditDetails = { viewModel.openEditComic(comic) },
+                                onDelete = { viewModel.deleteComic(comic) }
+                            )
+                        }
                     }
                 }
             }

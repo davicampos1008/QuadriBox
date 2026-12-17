@@ -33,8 +33,14 @@ interface ComicDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertComic(comic: ComicEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertComics(comics: List<ComicEntity>): List<Long>
+
     @Update
     suspend fun updateComic(comic: ComicEntity)
+
+    @Update
+    suspend fun updateComics(comics: List<ComicEntity>)
 
     @Query(
         """

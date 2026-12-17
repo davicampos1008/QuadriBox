@@ -28,6 +28,16 @@ enum class ReaderTintMode(val labelPt: String) {
     }
 }
 
+enum class LibraryViewMode(val labelPt: String) {
+    GRID("Quadrados"),
+    LIST("Lista");
+
+    companion object {
+        fun fromString(value: String?): LibraryViewMode =
+            entries.firstOrNull { it.name == value } ?: GRID
+    }
+}
+
 enum class ReaderOrientation(val labelPt: String) {
     AUTO("Automático"),
     PORTRAIT("Retrato"),
@@ -59,7 +69,8 @@ data class ReaderSettings(
     val homeShortcutPromptShown: Boolean = false,
     val connectedDriveAccounts: List<String> = emptyList(),
     val activeDriveAccountEmail: String? = null,
-    val githubUpdateRepo: String = ""
+    val githubUpdateRepo: String = "",
+    val libraryViewMode: LibraryViewMode = LibraryViewMode.GRID
 )
 
 class ReaderPreferences(private val context: Context) {
@@ -87,6 +98,7 @@ class ReaderPreferences(private val context: Context) {
         val CONNECTED_DRIVE_ACCOUNTS = stringPreferencesKey("connected_drive_accounts_v1")
         val ACTIVE_DRIVE_ACCOUNT = stringPreferencesKey("active_drive_account_v1")
         val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo_v1")
+        val LIBRARY_VIEW_MODE = stringPreferencesKey("library_view_mode_v1")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.quadriBoxDataStore.data.map { prefs ->
@@ -117,7 +129,8 @@ class ReaderPreferences(private val context: Context) {
             connectedDriveAccounts = accounts,
             activeDriveAccountEmail = prefs[Keys.ACTIVE_DRIVE_ACCOUNT]?.takeIf { it.isNotBlank() }
                 ?: accounts.firstOrNull(),
-            githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO].orEmpty()
+            githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO].orEmpty(),
+            libraryViewMode = LibraryViewMode.fromString(prefs[Keys.LIBRARY_VIEW_MODE])
         )
     }
 
@@ -237,6 +250,10 @@ class ReaderPreferences(private val context: Context) {
             .removePrefix("github.com/")
             .trim('/')
         context.quadriBoxDataStore.edit { it[Keys.GITHUB_UPDATE_REPO] = clean }
+    }
+
+    suspend fun setLibraryViewMode(mode: LibraryViewMode) {
+        context.quadriBoxDataStore.edit { it[Keys.LIBRARY_VIEW_MODE] = mode.name }
     }
 
     suspend fun addConnectedDriveAccount(email: String) {

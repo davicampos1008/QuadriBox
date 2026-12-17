@@ -1,6 +1,6 @@
 package com.example.ui.components
 
-import androidx.compose.foundation.Canvas
+import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -22,14 +22,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
+import coil.size.Size
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicEntity
 import java.io.File
@@ -44,11 +49,12 @@ private data class ComicPosterPalette(
 )
 
 /**
- * Guarantees that EVERY comic across the entire app ALWAYS displays a crisp, readable cover:
- * 1. Local extracted/cached cover file (`coverPath`), if it exists on disk.
+ * Guarantees that EVERY comic across the entire app ALWAYS displays a crisp, readable cover
+ * with zero main-thread disk I/O and downsampled RGB_565 bitmaps for smooth 60fps scrolling:
+ * 1. Local extracted/cached cover file (`coverPath`), decoded asynchronously by Coil.
  * 2. Remote `thumbnailUrl`, with real `onError` / `onSuccess` state tracking.
- * 3. Instant franchise-themed illustrated comic cover poster underneath while loading, offline,
- *    or if any remote image fails (HTTP 403/404/broken link) — NEVER a blank grey box!
+ * 3. Instant lightweight franchise-themed poster underneath while loading, offline,
+ *    or if any remote image fails — NEVER a blank grey box!
  */
 @Composable
 fun ComicArtworkCover(
@@ -62,8 +68,9 @@ fun ComicArtworkCover(
     compact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val localCoverFile = remember(coverPath) {
-        coverPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 128L }
+        coverPath?.trim()?.takeIf { it.isNotBlank() }?.let { File(it) }
     }
     val validRemoteUrl = remember(thumbnailUrl, format) {
         thumbnailUrl?.trim()?.takeIf { url ->
@@ -71,13 +78,32 @@ fun ComicArtworkCover(
                 !isLikelyBrokenDriveArchiveThumb(url, format)
         }
     }
-    val imageModel: Any? = localCoverFile ?: validRemoteUrl
-    var imageLoaded by remember(imageModel) { mutableStateOf(false) }
-    var imageFailed by remember(imageModel) { mutableStateOf(false) }
+
+    var localFailed by remember(localCoverFile) { mutableStateOf(false) }
+    var remoteFailed by remember(validRemoteUrl) { mutableStateOf(false) }
+
+    val activeModel: Any? = when {
+        localCoverFile != null && !localFailed -> localCoverFile
+        validRemoteUrl != null && !remoteFailed -> validRemoteUrl
+        else -> null
+    }
+    var imageLoaded by remember(activeModel) { mutableStateOf(false) }
+
+    val imageRequest = remember(context, activeModel, compact) {
+        activeModel?.let { model ->
+            val targetSize = if (compact) Size(140, 210) else Size(320, 480)
+            ImageRequest.Builder(context)
+                .data(model)
+                .size(targetSize)
+                .precision(Precision.INEXACT)
+                .bitmapConfig(Bitmap.Config.RGB_565)
+                .crossfade(false)
+                .build()
+        }
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Always render the stylized franchise comic poster underneath so there is NEVER a blank box
-        if (!imageLoaded || imageFailed || imageModel == null) {
+        if (!imageLoaded || imageRequest == null) {
             StylizedComicPosterFallback(
                 title = title,
                 seriesName = seriesName,
@@ -87,15 +113,19 @@ fun ComicArtworkCover(
             )
         }
 
-        if (imageModel != null && !imageFailed) {
+        if (imageRequest != null) {
             AsyncImage(
-                model = imageModel,
+                model = imageRequest,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
                 onSuccess = { imageLoaded = true },
                 onError = {
                     imageLoaded = false
-                    imageFailed = true
+                    if (activeModel === localCoverFile) {
+                        localFailed = true
+                    } else {
+                        remoteFailed = true
+                    }
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -139,13 +169,14 @@ private fun StylizedComicPosterFallback(
     compact: Boolean
 ) {
     val cleanSeries = remember(title, seriesName) {
-        ComicMetadataParser.extractCleanFolderName(title, seriesName)
+        seriesName.trim().takeIf { it.isNotBlank() }
+            ?: ComicMetadataParser.extractCleanFolderName(title, seriesName)
     }
-    val franchise = remember(title, cleanSeries) {
-        ComicMetadataParser.detectKnownFranchise(title, cleanSeries) ?: cleanSeries
+    val franchise = remember(cleanSeries) {
+        ComicMetadataParser.detectKnownFranchise(cleanSeries, cleanSeries) ?: cleanSeries
     }
     val issueNum = remember(title, volumeNumber) {
-        ComicMetadataParser.extractSortableIssueNumber(title, volumeNumber)
+        volumeNumber ?: ComicMetadataParser.extractSortableIssueNumber(title, null)
             .takeIf { it != Int.MAX_VALUE }
     }
     val palette = remember(franchise) { resolvePosterPalette(franchise) }
@@ -158,45 +189,21 @@ private fun StylizedComicPosterFallback(
                     colors = listOf(palette.topColor, palette.bottomColor)
                 )
             )
-    ) {
-        // Comic-book halftone dots & dynamic burst lines
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-            // Subtle diagonal speed beams
-            for (i in 0..4) {
-                val startX = w * (0.15f + i * 0.22f)
+            .drawBehind {
+                // Fast 2-primitive comic accent (replaces expensive 60+ halftone circle loop)
+                drawCircle(
+                    color = palette.accentColor.copy(alpha = 0.20f),
+                    radius = size.width * 0.44f,
+                    center = Offset(size.width * 0.80f, size.height * 0.22f)
+                )
                 drawLine(
                     color = palette.accentColor.copy(alpha = 0.14f),
-                    start = Offset(startX, 0f),
-                    end = Offset(startX - w * 0.35f, h),
-                    strokeWidth = w * 0.035f
+                    start = Offset(size.width * 0.65f, 0f),
+                    end = Offset(size.width * 0.12f, size.height),
+                    strokeWidth = size.width * 0.08f
                 )
             }
-            // Comic halftone dot matrix in upper half
-            val step = (w / 9f).coerceAtLeast(12f)
-            var y = step * 0.6f
-            while (y < h * 0.65f) {
-                var x = step * 0.5f
-                while (x < w) {
-                    val radius = (step * 0.11f) * (1f - (y / h) * 0.7f)
-                    drawCircle(
-                        color = Color.White.copy(alpha = 0.08f),
-                        radius = radius.coerceAtLeast(1.2f),
-                        center = Offset(x, y)
-                    )
-                    x += step
-                }
-                y += step
-            }
-            // Bold comic panel highlight circle
-            drawCircle(
-                color = palette.accentColor.copy(alpha = 0.22f),
-                radius = w * 0.42f,
-                center = Offset(w * 0.78f, h * 0.24f)
-            )
-        }
-
+    ) {
         // Inner comic border frame
         Box(
             modifier = Modifier
@@ -204,7 +211,7 @@ private fun StylizedComicPosterFallback(
                 .padding(if (compact) 4.dp else 7.dp)
                 .border(
                     width = if (compact) 1.dp else 1.5.dp,
-                    color = Color.White.copy(alpha = 0.24f),
+                    color = Color.White.copy(alpha = 0.22f),
                     shape = RoundedCornerShape(if (compact) 6.dp else 10.dp)
                 )
         )

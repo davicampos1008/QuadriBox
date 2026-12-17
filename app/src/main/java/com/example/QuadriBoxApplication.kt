@@ -1,6 +1,10 @@
 package com.example
 
 import android.app.Application
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import com.example.data.archive.ComicArchiveEngine
 import com.example.data.local.QuadriBoxDatabase
 import com.example.data.local.ReaderPreferences
@@ -11,13 +15,14 @@ import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.TrailDiscoveryRepository
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
+import java.io.File
 
 /**
  * Application-scoped dependency container shared between MainActivity / ViewModels
  * and BackgroundImportService so background scans, unpacks, and downloads stay alive
  * even when the user switches screens or leaves the app.
  */
-class QuadriBoxApplication : Application() {
+class QuadriBoxApplication : Application(), ImageLoaderFactory {
 
     val database: QuadriBoxDatabase by lazy { QuadriBoxDatabase.getInstance(this) }
     val archiveEngine: ComicArchiveEngine by lazy { ComicArchiveEngine(this) }
@@ -53,6 +58,25 @@ class QuadriBoxApplication : Application() {
         super.onCreate()
         instance = this
         DownloadNotificationHelper.ensureChannel(this)
+    }
+
+    override fun newImageLoader(): ImageLoader {
+        return ImageLoader.Builder(this)
+            .memoryCache {
+                MemoryCache.Builder(this)
+                    .maxSizePercent(0.25)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(cacheDir, "coil_covers_cache"))
+                    .maxSizeBytes(80L * 1024L * 1024L)
+                    .build()
+            }
+            .allowRgb565(true)
+            .respectCacheHeaders(false)
+            .crossfade(120)
+            .build()
     }
 
     companion object {

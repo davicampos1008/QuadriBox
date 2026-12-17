@@ -155,6 +155,27 @@ class FirestoreComicSyncRepository(
     }
 
     /**
+     * Fetches existing cloud document IDs once so startup sync only uploads comics that are
+     * genuinely missing from Firestore instead of rewriting the entire library on every launch.
+     */
+    suspend fun fetchExistingCloudDocIds(userId: String): Set<String> {
+        return try {
+            val snap = firestore.collection("users")
+                .document(userId)
+                .collection("comics")
+                .limit(500)
+                .get()
+                .await()
+            snap.documents.map { it.id }.toSet()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed fetching existing cloud doc IDs: ${e.message}")
+            emptySet()
+        }
+    }
+
+    /**
      * Creates or updates a comic document in `/users/{uid}/comics/{comicId}`,
      * preserving `createdAt` and `userId` on updates per security rules.
      */

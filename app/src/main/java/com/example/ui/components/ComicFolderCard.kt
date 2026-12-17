@@ -64,7 +64,6 @@ fun FranchiseFolderCard(
 ) {
     val isMultiSeries = franchise.hasMultipleSubfolders
     val primaryCover = franchise.coverComic
-    val secondaryCovers = franchise.previewCovers.drop(1).take(2)
 
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -137,43 +136,17 @@ fun FranchiseFolderCard(
                 }
             }
 
-            // Cover showcase (main cover + subtle stacked side strips for multi-series franchise folders)
+            // Single crisp downsampled primary cover (3x faster scrolling than decoding 3 covers per card)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(0.78f)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             ) {
-                if (isMultiSeries && secondaryCovers.isNotEmpty()) {
-                    Row(modifier = Modifier.fillMaxSize()) {
-                        Box(modifier = Modifier.weight(0.72f).fillMaxSize()) {
-                            ComicCoverPreviewImage(
-                                comic = primaryCover,
-                                contentDescription = "Pasta ${franchise.franchiseName}"
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(2.dp))
-                        Column(
-                            modifier = Modifier.weight(0.28f).fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            secondaryCovers.forEach { extra ->
-                                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                                    ComicCoverPreviewImage(
-                                        comic = extra,
-                                        contentDescription = null,
-                                        compact = true
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    ComicCoverPreviewImage(
-                        comic = primaryCover,
-                        contentDescription = "Pasta ${franchise.franchiseName}"
-                    )
-                }
+                ComicCoverPreviewImage(
+                    comic = primaryCover,
+                    contentDescription = "Pasta ${franchise.franchiseName}"
+                )
 
                 Box(
                     modifier = Modifier

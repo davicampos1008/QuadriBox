@@ -29,6 +29,7 @@
         <intent>
             <action android:name="android.intent.action.OPEN_DOCUMENT_TREE" />
         </intent>
+        <package android:name="com.google.android.apps.docs" />
     </queries>
 
     <application
@@ -95,6 +96,13 @@
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-rar-compressed" />
                 <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+
+            <!-- Receive shared Google Drive folder / file links directly from the installed Google Drive app -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
     </application>

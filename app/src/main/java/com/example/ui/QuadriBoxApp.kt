@@ -64,11 +64,12 @@ import com.example.data.local.ReaderPreferences
 import com.example.data.notifications.DownloadNotificationHelper
 import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.AppUpdateInfo
+import com.example.data.remote.FirestoreComicSyncRepository
 import com.example.data.remote.GoogleDriveAuthManager
+import com.example.data.repository.ComicRepository
 import com.example.data.service.BackgroundImportService
 import com.example.data.service.BackgroundImportTask
 import com.example.ui.components.CloudComicActionSheet
-import com.example.ui.components.DriveAuthFallbackSheet
 import com.example.ui.components.GlobalBackgroundImportBar
 import com.example.ui.components.UpdateCheckerSheet
 import com.example.ui.screens.ComicReaderScreen
@@ -82,6 +83,10 @@ import com.example.ui.viewmodel.LibraryViewModel
 import com.example.ui.viewmodel.OnlineStreamRequest
 import com.example.ui.viewmodel.ReaderViewModel
 import com.example.ui.viewmodel.TrailsViewModel
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 
 object QuadriBoxRoutes {
@@ -136,6 +141,9 @@ private val topDestinations = listOf(
 
 @Composable
 fun QuadriBoxApp(
+    currentUser: FirebaseUser,
+    firestoreSyncRepository: FirestoreComicSyncRepository,
+    comicRepository: ComicRepository,
     libraryViewModel: LibraryViewModel,
     trailsViewModel: TrailsViewModel,
     driveViewModel: DriveViewModel,
@@ -146,8 +154,11 @@ fun QuadriBoxApp(
     androidExportFolderLabel: String?,
     savedGithubRepo: String,
     onToggleTheme: () -> Unit,
+    onSignOut: () -> Unit,
     incomingFileUri: Uri?,
-    onConsumedIncomingUri: () -> Unit
+    onConsumedIncomingUri: () -> Unit,
+    incomingSharedLink: String?,
+    onConsumedIncomingLink: () -> Unit
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
@@ -164,9 +175,56 @@ fun QuadriBoxApp(
     var pendingDriveAuthEmail by remember { mutableStateOf<String?>(null) }
     var selectedCloudComic by remember { mutableStateOf<ComicEntity?>(null) }
 
-    // Guided Browser OAuth Fallback Sheet state (for GitHub APKs / multi-account Drive auth)
-    var showDriveAuthFallbackSheet by remember { mutableStateOf(false) }
-    var driveAuthFallbackReason by remember { mutableStateOf<String?>(null) }
+    // Real-time Firebase Firestore cross-device sync (runs strictly while authenticated via key(uid))
+    LaunchedEffect(currentUser.uid) {
+        libraryViewModel.setSyncingExistingComics(true)
+        libraryViewModel.setCloudSyncStatus("Lendo HQs existentes e sincronizando no Firebase…")
+        firestoreSyncRepository.upsertUserProfile(currentUser)
+        // Scan all pre-existing comics on disk + Room, reorganize folders, and upload every HQ to Firebase
+        launch {
+            try {
+                val uploadedCount = comicRepository.scanAndSyncExistingComicsToCloud { done, total ->
+                    if (total > 0) {
+                        libraryViewModel.setCloudSyncStatus("Enviando HQs existentes para o Firebase ($done/$total)…")
+                    }
+                }
+                if (uploadedCount > 0) {
+                    libraryViewModel.showMessage("$uploadedCount HQ(s) existentes lidas e sincronizadas no Firebase!")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Handled gracefully by snapshot status below
+            } finally {
+                libraryViewModel.setSyncingExistingComics(false)
+            }
+        }
+        // Stream all cloud comics + reading progress from Firestore in real time
+        try {
+            firestoreSyncRepository.observeUserComics(currentUser.uid)
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    val message = when (error) {
+                        is FirebaseFirestoreException -> "Sincronização pausada (${error.code.name})"
+                        else -> "Sincronização temporariamente indisponível"
+                    }
+                    libraryViewModel.setCloudSyncStatus(message)
+                }
+                .collect { cloudComics ->
+                    val mergedCount = comicRepository.mergeCloudComicsIntoLocal(cloudComics)
+                    libraryViewModel.setCloudSyncStatus(
+                        "Firebase sincronizado • ${cloudComics.size} HQ(s) na conta"
+                    )
+                    if (mergedCount > 0) {
+                        libraryViewModel.showMessage("$mergedCount HQ(s) e leituras atualizadas da sua conta Google!")
+                    }
+                }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            libraryViewModel.setCloudSyncStatus("Modo offline • sincroniza ao reconectar")
+        }
+    }
 
     // GitHub Release Update Checker state
     val effectiveGithubRepo = remember(savedGithubRepo) {
@@ -231,18 +289,42 @@ fun QuadriBoxApp(
         }
     }
 
-    val openDriveFallback: (String?) -> Unit = { reason ->
-        driveAuthFallbackReason = reason
-        showDriveAuthFallbackSheet = true
+    val openInstalledGoogleDriveApp: () -> Unit = {
+        val driveIntent = context.packageManager.getLaunchIntentForPackage("com.google.android.apps.docs")
+        if (driveIntent != null) {
+            driveIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching {
+                context.startActivity(driveIntent)
+                Toast.makeText(
+                    context,
+                    "No app do Google Drive, toque em Compartilhar → QuadriBox na pasta ou HQ!",
+                    Toast.LENGTH_LONG
+                ).show()
+            }.onFailure {
+                Toast.makeText(context, "Não foi possível abrir o app do Google Drive.", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://drive.google.com")))
+            }.onFailure {
+                Toast.makeText(context, "Instale ou abra o app do Google Drive para compartilhar suas HQs.", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
-    // Native In-App Google Drive OAuth2 Consent Launcher (with automatic fallback sheet on Play Services block)
+    val notifyUseInstalledDriveApp: (String?) -> Unit = { _ ->
+        driveViewModel.reportError(
+            "Dica: toque em \"Abrir App do Google Drive\" acima e use Compartilhar → QuadriBox em qualquer pasta ou HQ!"
+        )
+    }
+
+    // Native In-App Google Drive OAuth2 Consent Launcher (never opens confusing OAuth Playground)
     val googleDriveConsentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         val hostActivity = activity
         if (hostActivity == null) {
-            openDriveFallback("Use a autorização rápida pelo navegador abaixo para conectar sua conta Google Drive.")
+            notifyUseInstalledDriveApp(null)
             return@rememberLauncherForActivityResult
         }
         GoogleDriveAuthManager.handleConsentResult(
@@ -256,7 +338,7 @@ fun QuadriBoxApp(
             },
             onNeedsBrowserFallback = { reason, _ ->
                 pendingDriveAuthEmail = null
-                openDriveFallback(reason)
+                notifyUseInstalledDriveApp(reason)
             }
         )
     }
@@ -276,12 +358,12 @@ fun QuadriBoxApp(
                     googleDriveConsentLauncher.launch(intentSenderRequest)
                 }.onFailure {
                     pendingDriveAuthEmail = null
-                    openDriveFallback("Não foi possível abrir o consentimento nativo. Conecte sua conta pelo navegador abaixo!")
+                    notifyUseInstalledDriveApp(null)
                 }
             },
             onNeedsBrowserFallback = { reason, _ ->
                 pendingDriveAuthEmail = null
-                openDriveFallback(reason)
+                notifyUseInstalledDriveApp(reason)
             }
         )
     }
@@ -387,6 +469,23 @@ fun QuadriBoxApp(
         }
     }
 
+    // Handle shared Google Drive folder / file links sent directly from the installed Google Drive app
+    LaunchedEffect(incomingSharedLink) {
+        val link = incomingSharedLink?.trim().orEmpty()
+        if (link.isNotBlank()) {
+            BackgroundImportService.enqueue(
+                context,
+                BackgroundImportTask.CatalogDriveLinkOrFolder(rawLink = link)
+            )
+            Toast.makeText(
+                context,
+                "Link do Google Drive recebido! Catalogando e salvando na sua conta Firebase…",
+                Toast.LENGTH_LONG
+            ).show()
+            onConsumedIncomingLink()
+        }
+    }
+
     val navigateTopLevel: (String) -> Unit = { route ->
         navController.navigate(route) {
             popUpTo(navController.graph.findStartDestination().id) {
@@ -474,9 +573,35 @@ fun QuadriBoxApp(
                                 LibraryScreen(
                                     viewModel = libraryViewModel,
                                     darkTheme = darkTheme,
+                                    userDisplayName = currentUser.displayName,
+                                    userEmail = currentUser.email,
+                                    userPhotoUrl = currentUser.photoUrl?.toString(),
                                     androidExportFolderLabel = androidExportFolderLabel,
                                     updateInfo = updateInfo,
                                     onOpenUpdateChecker = { showUpdateSheet = true },
+                                    onSyncNow = {
+                                        coroutineScope.launch {
+                                            libraryViewModel.setSyncingExistingComics(true)
+                                            libraryViewModel.setCloudSyncStatus("Lendo e atualizando coleção no Firebase…")
+                                            try {
+                                                val uploaded = comicRepository.scanAndSyncExistingComicsToCloud { done, total ->
+                                                    if (total > 0) {
+                                                        libraryViewModel.setCloudSyncStatus("Enviando HQs para o Firebase ($done/$total)…")
+                                                    }
+                                                }
+                                                libraryViewModel.showMessage(
+                                                    if (uploaded > 0) {
+                                                        "$uploaded HQ(s) lidas e atualizadas no Firebase!"
+                                                    } else {
+                                                        "Coleção sincronizada na sua conta Google!"
+                                                    }
+                                                )
+                                            } finally {
+                                                libraryViewModel.setSyncingExistingComics(false)
+                                            }
+                                        }
+                                    },
+                                    onSignOut = onSignOut,
                                     onToggleTheme = onToggleTheme,
                                     onRequestAndroidFolderAccess = { androidDestFolderPicker.launch(null) },
                                     onOpenComic = openComicOrCloud,
@@ -507,9 +632,7 @@ fun QuadriBoxApp(
                                 DriveHubScreen(
                                     viewModel = driveViewModel,
                                     onAuthorizeGoogleAccount = authorizeGoogleDriveInApp,
-                                    onOpenBrowserDriveAuth = {
-                                        openDriveFallback(null)
-                                    },
+                                    onOpenInstalledDriveApp = openInstalledGoogleDriveApp,
                                     onPickFromDriveDocuments = launchComicPicker,
                                     onPickFolderTree = { folderTreePicker.launch(null) },
                                     onPickAndroidDestinationFolder = { androidDestFolderPicker.launch(null) },
@@ -577,30 +700,6 @@ fun QuadriBoxApp(
                 }
             }
         }
-    }
-
-    // Guided Multi-Account Google Drive Browser OAuth Sheet (auto-opens if Play Services rejects APK SHA-1)
-    if (showDriveAuthFallbackSheet) {
-        DriveAuthFallbackSheet(
-            reasonMessage = driveAuthFallbackReason,
-            onOpenGoogleOAuthInBrowser = {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(GoogleDriveAuthManager.OAUTH_PLAYGROUND_DRIVE_URL))
-                runCatching { context.startActivity(intent) }.onFailure {
-                    Toast.makeText(context, "Não foi possível abrir o navegador.", Toast.LENGTH_SHORT).show()
-                }
-            },
-            onConnectWithToken = { token ->
-                driveViewModel.connectDriveAccountWithToken(token) {
-                    showDriveAuthFallbackSheet = false
-                    driveAuthFallbackReason = null
-                }
-            },
-            onOpenAndroidDrivePicker = launchComicPicker,
-            onDismiss = {
-                showDriveAuthFallbackSheet = false
-                driveAuthFallbackReason = null
-            }
-        )
     }
 
     // GitHub Release Update Checker Sheet (Play-Policy compliant — opens GitHub Release in browser)

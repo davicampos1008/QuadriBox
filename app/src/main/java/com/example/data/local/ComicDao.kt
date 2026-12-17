@@ -12,6 +12,9 @@ interface ComicDao {
     @Query("SELECT * FROM comics ORDER BY COALESCE(lastReadAt, addedAt) DESC")
     fun observeAllComics(): Flow<List<ComicEntity>>
 
+    @Query("SELECT * FROM comics ORDER BY COALESCE(lastReadAt, addedAt) DESC")
+    suspend fun getAllComicsOnce(): List<ComicEntity>
+
     @Query("SELECT * FROM comics WHERE id = :comicId")
     fun observeComicById(comicId: Long): Flow<ComicEntity?>
 
@@ -85,6 +88,9 @@ interface ComicDao {
 
     @Query("UPDATE comics SET coverPath = :coverPath WHERE id = :comicId")
     suspend fun updateCoverPath(comicId: Long, coverPath: String)
+
+    @Query("UPDATE comics SET coverPath = :coverPath, thumbnailUrl = :thumbnailUrl WHERE id = :comicId")
+    suspend fun updateCoverAndThumbnail(comicId: Long, coverPath: String, thumbnailUrl: String)
 
     @Query("UPDATE comics SET isFavorite = :isFavorite WHERE id = :comicId")
     suspend fun updateFavorite(comicId: Long, isFavorite: Boolean)

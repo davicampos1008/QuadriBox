@@ -16,7 +16,9 @@ import com.example.data.local.ReaderPreferences
 import com.example.data.local.ReadingMode
 import com.example.data.local.SaveDestination
 import com.example.data.notifications.DownloadNotificationHelper
+import com.example.data.remote.CloudComic
 import com.example.data.remote.DriveFileDto
+import com.example.data.remote.FirestoreComicSyncRepository
 import com.example.data.remote.NetworkModule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -62,12 +64,238 @@ class ComicRepository(
     private val context: Context,
     private val comicDao: ComicDao,
     val archiveEngine: ComicArchiveEngine,
-    private val readerPreferences: ReaderPreferences
+    private val readerPreferences: ReaderPreferences,
+    private val firestoreSyncRepository: FirestoreComicSyncRepository? = null
 ) {
     private val smartStorage = SmartStorageManager(context)
-    private val driveScanner = DriveCatalogScanner(comicDao)
+    private val driveScanner = DriveCatalogScanner(
+        comicDao = comicDao,
+        onComicCataloged = { comic ->
+            firestoreSyncRepository?.syncComicToCloud(comic)
+        }
+    )
 
     val allComicsFlow: Flow<List<ComicEntity>> = comicDao.observeAllComics()
+
+    /**
+     * Merges comics synced from the user's Firebase Firestore account into the local Room shelf.
+     * - Comics not present on this device are imported as cloud-ready (0 MB) with their link, cover URL,
+     *   normalized folder name, and reading progress/favorites/bookmarks intact so opening them downloads locally.
+     * - Existing local comics adopt newer cross-device reading progress, favorites, bookmarks, and cover URLs.
+     */
+    suspend fun mergeCloudComicsIntoLocal(cloudComics: List<CloudComic>): Int = withContext(Dispatchers.IO) {
+        if (cloudComics.isEmpty()) return@withContext 0
+        val existingList = comicDao.getAllComicsOnce()
+        val byDocId = mutableMapOf<String, ComicEntity>()
+        val byRemoteUrl = mutableMapOf<String, ComicEntity>()
+        val byDriveId = mutableMapOf<String, ComicEntity>()
+
+        for (local in existingList) {
+            firestoreSyncRepository?.computeCloudDocId(local)?.let { byDocId[it] = local }
+            local.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { byRemoteUrl[it] = local }
+            local.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { byDriveId[it] = local }
+        }
+
+        var importedOrUpdated = 0
+        for (cloud in cloudComics) {
+            val extractedDriveId = cloud.remoteUrl?.let { extractDriveFileId(it) }
+            val matchedLocal = byDocId[cloud.id]
+                ?: cloud.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { byRemoteUrl[it] }
+                ?: extractedDriveId?.let { byDriveId[it] }
+
+            val cleanFolder = ComicMetadataParser.extractCleanFolderName(
+                rawTitle = cloud.title,
+                fallbackSeries = cloud.folderName.ifBlank { cloud.seriesName }
+            )
+
+            if (matchedLocal == null) {
+                val entity = ComicEntity(
+                    title = cloud.title.ifBlank { "Quadrinho Sem Título" },
+                    seriesName = cleanFolder,
+                    volumeNumber = cloud.volumeNumber,
+                    author = cloud.author,
+                    format = cloud.format.ifBlank { "CBZ" },
+                    filePath = "",
+                    coverPath = null,
+                    fileSizeBytes = cloud.fileSizeBytes,
+                    totalPages = cloud.totalPages,
+                    currentPage = cloud.currentPage,
+                    isFavorite = cloud.favorite,
+                    isCompleted = cloud.completed,
+                    readingMode = cloud.readingMode.ifBlank { ReadingMode.LTR.name },
+                    sourceLabel = cloud.sourceLabel.ifBlank { "Nuvem Firebase" },
+                    driveFileId = extractedDriveId,
+                    bookmarkedPagesCsv = cloud.bookmarks,
+                    addedAt = cloud.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                    lastReadAt = cloud.lastReadAtMs.takeIf { it > 0L },
+                    isDownloaded = false,
+                    remoteUrl = cloud.remoteUrl,
+                    folderPath = cleanFolder,
+                    thumbnailUrl = cloud.thumbnailUrl,
+                    driveAccountEmail = cloud.driveAccountEmail,
+                    isDriveAuthRequired = cloud.driveAuthRequired,
+                    isCompressedBundle = cloud.compressedBundle
+                )
+                val insertedId = comicDao.insertComic(entity)
+                val saved = entity.copy(id = insertedId)
+                byDocId[cloud.id] = saved
+                cloud.remoteUrl?.let { byRemoteUrl[it] = saved }
+                extractedDriveId?.let { byDriveId[it] = saved }
+                importedOrUpdated++
+            } else {
+                val localLastRead = matchedLocal.lastReadAt ?: 0L
+                val cloudNewerRead = cloud.lastReadAtMs > localLastRead
+                val mergedCurrentPage = if (cloudNewerRead) cloud.currentPage else matchedLocal.currentPage
+                val mergedCompleted = if (cloudNewerRead) cloud.completed else (matchedLocal.isCompleted || cloud.completed)
+                val mergedLastRead = maxOf(localLastRead, cloud.lastReadAtMs).takeIf { it > 0L }
+                val mergedTotalPages = maxOf(matchedLocal.totalPages, cloud.totalPages)
+                val mergedBookmarks = (matchedLocal.bookmarkedPages + cloud.bookmarks.split(",").mapNotNull { it.trim().toIntOrNull() })
+                    .sorted()
+                    .joinToString(",")
+                val mergedThumb = matchedLocal.thumbnailUrl?.takeIf { it.isNotBlank() } ?: cloud.thumbnailUrl
+                val mergedRemote = matchedLocal.remoteUrl?.takeIf { it.isNotBlank() } ?: cloud.remoteUrl
+                val mergedSeries = cleanFolder
+
+                val updated = matchedLocal.copy(
+                    seriesName = mergedSeries,
+                    folderPath = mergedSeries,
+                    volumeNumber = matchedLocal.volumeNumber ?: cloud.volumeNumber,
+                    author = matchedLocal.author.ifBlank { cloud.author },
+                    currentPage = mergedCurrentPage,
+                    totalPages = mergedTotalPages,
+                    isCompleted = mergedCompleted,
+                    isFavorite = if (cloudNewerRead) cloud.favorite else (matchedLocal.isFavorite || cloud.favorite),
+                    bookmarkedPagesCsv = mergedBookmarks,
+                    readingMode = if (cloudNewerRead && cloud.readingMode.isNotBlank()) cloud.readingMode else matchedLocal.readingMode,
+                    lastReadAt = mergedLastRead,
+                    thumbnailUrl = mergedThumb,
+                    remoteUrl = mergedRemote,
+                    driveFileId = matchedLocal.driveFileId ?: extractedDriveId
+                )
+                if (updated != matchedLocal) {
+                    comicDao.updateComic(updated)
+                    importedOrUpdated++
+                }
+            }
+        }
+        importedOrUpdated
+    }
+
+    /**
+     * Scans ALL existing comics already on the device (both Room entries AND any comic files
+     * already stored inside the app's comics directory), normalizes their franchise/subfolder names
+     * and issue numbers, fills missing cover/page metadata, and uploads EVERY comic to Firebase Firestore!
+     */
+    suspend fun scanAndSyncExistingComicsToCloud(
+        onProgress: (synced: Int, total: Int) -> Unit = { _, _ -> }
+    ): Int = withContext(Dispatchers.IO) {
+        val syncRepo = firestoreSyncRepository ?: return@withContext 0
+        if (syncRepo.currentUserId() == null) return@withContext 0
+
+        // 1. Discover any comic files already present in the local comics folder that aren't indexed yet
+        val existingPaths = comicDao.getAllComicsOnce()
+            .map { it.filePath.trim() }
+            .filter { it.isNotBlank() }
+            .toMutableSet()
+
+        val diskFiles = archiveEngine.comicsDir
+            .walkTopDown()
+            .maxDepth(4)
+            .filter { file ->
+                file.isFile &&
+                    !file.name.endsWith(".tmp", ignoreCase = true) &&
+                    ComicMetadataParser.extractFormatFromNameOrMime(file.name) != null &&
+                    !ComicMetadataParser.isCompressedBundleName(file.name) &&
+                    file.absolutePath !in existingPaths
+            }
+            .toList()
+
+        for (file in diskFiles) {
+            runCatching {
+                val detected = archiveEngine.detectArchiveFormat(file)
+                val formatLabel = formatLabelForDetected(detected) ?: return@runCatching
+                val parsed = ComicMetadataParser.parseFilename(file.name)
+                val parentSeries = file.parentFile
+                    ?.takeIf { it != archiveEngine.comicsDir }
+                    ?.name
+                    .orEmpty()
+                val cleanSeries = ComicMetadataParser.extractCleanFolderName(parsed.title, parentSeries.ifBlank { parsed.seriesName })
+                val hierarchicalPath = ComicMetadataParser.buildHierarchicalFolderPath(parsed.title, cleanSeries)
+                val (coverPath, totalPages) = archiveEngine.extractCoverImage(file)
+                val entity = ComicEntity(
+                    title = parsed.title,
+                    seriesName = cleanSeries,
+                    volumeNumber = parsed.volumeNumber,
+                    format = formatLabel,
+                    filePath = file.absolutePath,
+                    coverPath = coverPath,
+                    fileSizeBytes = file.length(),
+                    totalPages = totalPages,
+                    currentPage = 0,
+                    sourceLabel = "Dispositivo",
+                    addedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    isDownloaded = true,
+                    folderPath = hierarchicalPath
+                )
+                comicDao.insertComic(entity)
+                existingPaths.add(file.absolutePath)
+            }
+        }
+
+        // 2. Read all existing comics in Room, refresh clean folder hierarchy & missing local metadata, and upload to Firebase
+        val allLocal = comicDao.getAllComicsOnce()
+        val total = allLocal.size
+        if (total == 0) {
+            onProgress(0, 0)
+            return@withContext 0
+        }
+
+        var syncedCount = 0
+        allLocal.forEachIndexed { index, comic ->
+            val parsed = ComicMetadataParser.parseFilename(comic.title)
+            val cleanSeries = ComicMetadataParser.extractCleanFolderName(
+                rawTitle = comic.title,
+                fallbackSeries = comic.seriesName.ifBlank { comic.folderPath }
+            )
+            val hierarchicalPath = ComicMetadataParser.buildHierarchicalFolderPath(comic.title, cleanSeries)
+            val resolvedVolume = comic.volumeNumber ?: parsed.volumeNumber
+
+            var refreshedCoverPath = comic.coverPath
+            var refreshedPages = comic.totalPages
+            if (!comic.isCloudOnly && comic.filePath.isNotBlank()) {
+                val localFile = File(comic.filePath)
+                val coverMissing = refreshedCoverPath.isNullOrBlank() || !File(refreshedCoverPath).exists()
+                if (localFile.exists() && (coverMissing || refreshedPages <= 0)) {
+                    runCatching { archiveEngine.extractCoverImage(localFile) }
+                        .onSuccess { (newCover, pages) ->
+                            if (!newCover.isNullOrBlank()) refreshedCoverPath = newCover
+                            if (pages > 0) refreshedPages = pages
+                        }
+                }
+            }
+
+            val updatedComic = comic.copy(
+                seriesName = cleanSeries,
+                folderPath = hierarchicalPath,
+                volumeNumber = resolvedVolume,
+                coverPath = refreshedCoverPath,
+                totalPages = refreshedPages
+            )
+            if (updatedComic != comic) {
+                comicDao.updateComic(updatedComic)
+            }
+
+            if (syncRepo.syncComicToCloud(updatedComic).isSuccess) {
+                syncedCount++
+            }
+            onProgress(index + 1, total)
+        }
+        syncedCount
+    }
+
+    suspend fun syncAllLocalComicsToCloud() {
+        scanAndSyncExistingComicsToCloud()
+    }
 
     private val _activeTransfers = MutableStateFlow<Map<String, ActiveTransfer>>(emptyMap())
     val activeTransfers: StateFlow<Map<String, ActiveTransfer>> = _activeTransfers.asStateFlow()
@@ -222,9 +450,10 @@ class ComicRepository(
                     }
                     val fmt = ComicMetadataParser.extractFormatFromNameOrMime(meta.name, meta.mimeType) ?: "CBZ"
                     val parsed = ComicMetadataParser.parseFilename(meta.name)
+                    val cleanFolder = ComicMetadataParser.extractCleanFolderName(parsed.title, parsed.seriesName)
                     val entity = ComicEntity(
                         title = parsed.title,
-                        seriesName = parsed.seriesName,
+                        seriesName = cleanFolder,
                         volumeNumber = parsed.volumeNumber,
                         format = fmt,
                         filePath = "",
@@ -234,14 +463,15 @@ class ComicRepository(
                         addedAt = System.currentTimeMillis(),
                         isDownloaded = false,
                         remoteUrl = "https://www.googleapis.com/drive/v3/files/${meta.id}?alt=media",
-                        folderPath = "Google Drive",
-                        thumbnailUrl = meta.thumbnailLink,
+                        folderPath = cleanFolder,
+                        thumbnailUrl = meta.thumbnailLink ?: "https://drive.google.com/thumbnail?id=${meta.id}&sz=w400",
                         driveAccountEmail = email,
                         isDriveAuthRequired = true,
                         isCompressedBundle = fmt == "ZIP" || fmt == "RAR"
                     )
-                    comicDao.insertComic(entity)
-                    return@withContext Result.success("\"${entity.title}\" ($fmt) adicionado online! Toque nele na estante para abrir ou descompactar.")
+                    val insertedId = comicDao.insertComic(entity)
+                    firestoreSyncRepository?.syncComicToCloud(entity.copy(id = insertedId))
+                    return@withContext Result.success("\"${entity.title}\" ($fmt) adicionado online e salvo na sua conta! Toque nele na estante para abrir.")
                 }
             }
 
@@ -255,9 +485,10 @@ class ComicRepository(
             val probedName = probeRemoteFilename(downloadUrl) ?: "Quadrinho Drive ($fileId).cbz"
             val fmt = ComicMetadataParser.extractFormatFromNameOrMime(probedName) ?: "CBZ"
             val parsed = ComicMetadataParser.parseFilename(probedName)
+            val cleanFolder = ComicMetadataParser.extractCleanFolderName(parsed.title, parsed.seriesName)
             val entity = ComicEntity(
                 title = parsed.title,
-                seriesName = parsed.seriesName,
+                seriesName = cleanFolder,
                 volumeNumber = parsed.volumeNumber,
                 format = fmt,
                 filePath = "",
@@ -266,14 +497,15 @@ class ComicRepository(
                 addedAt = System.currentTimeMillis(),
                 isDownloaded = false,
                 remoteUrl = downloadUrl,
-                folderPath = "Link do Drive",
+                folderPath = cleanFolder,
                 thumbnailUrl = "https://drive.google.com/thumbnail?id=$fileId&sz=w400",
                 driveAccountEmail = null,
                 isDriveAuthRequired = false,
                 isCompressedBundle = fmt == "ZIP" || fmt == "RAR"
             )
-            comicDao.insertComic(entity)
-            return@withContext Result.success("\"${entity.title}\" ($fmt) adicionado online sem ocupar memória! Toque para abrir.")
+            val insertedId = comicDao.insertComic(entity)
+            firestoreSyncRepository?.syncComicToCloud(entity.copy(id = insertedId))
+            return@withContext Result.success("\"${entity.title}\" ($fmt) adicionado online e salvo na sua conta! Toque para abrir.")
         }
 
         // Direct HTTPS archive/comic URL (non-Drive): catalog online without downloading upfront!
@@ -286,9 +518,10 @@ class ComicRepository(
                 .ifBlank { probeRemoteFilename(trimmed) ?: "Quadrinho Online.cbz" }
             val fmt = ComicMetadataParser.extractFormatFromNameOrMime(rawName) ?: "CBZ"
             val parsed = ComicMetadataParser.parseFilename(rawName)
+            val cleanFolder = ComicMetadataParser.extractCleanFolderName(parsed.title, parsed.seriesName)
             val entity = ComicEntity(
                 title = parsed.title,
-                seriesName = parsed.seriesName,
+                seriesName = cleanFolder,
                 volumeNumber = parsed.volumeNumber,
                 format = fmt,
                 filePath = "",
@@ -297,11 +530,12 @@ class ComicRepository(
                 addedAt = System.currentTimeMillis(),
                 isDownloaded = false,
                 remoteUrl = trimmed,
-                folderPath = "Links Online",
+                folderPath = cleanFolder,
                 isCompressedBundle = fmt == "ZIP" || fmt == "RAR"
             )
-            comicDao.insertComic(entity)
-            return@withContext Result.success("\"${entity.title}\" ($fmt) catalogado online! Toque para ler ou baixar.")
+            val insertedId = comicDao.insertComic(entity)
+            firestoreSyncRepository?.syncComicToCloud(entity.copy(id = insertedId))
+            return@withContext Result.success("\"${entity.title}\" ($fmt) catalogado online e sincronizado na conta!")
         }
 
         Result.failure(
@@ -579,11 +813,14 @@ class ComicRepository(
                 totalPages = totalPages,
                 format = formatLabel
             )
+            comicDao.getComicById(comic.id)?.let { updated ->
+                firestoreSyncRepository?.syncComicToCloud(updated)
+            }
             Result.success(
                 MaterializedComicResult(
                     primaryComicId = comic.id,
                     unpackedCount = 1,
-                    summary = "\"${comic.title}\" ($formatLabel) pronta para leitura!"
+                    summary = "\"${comic.title}\" ($formatLabel) salva neste aparelho e pronta para leitura!"
                 )
             )
         } catch (t: Throwable) {
@@ -1478,7 +1715,10 @@ class ComicRepository(
                             oldFile.delete()
                         }
                     }
-                    comicDao.updateCoverPath(comicId, coverFile.absolutePath)
+                    comicDao.updateCoverAndThumbnail(comicId, coverFile.absolutePath, imageUrl)
+                    comicDao.getComicById(comicId)?.let { updated ->
+                        firestoreSyncRepository?.syncComicToCloud(updated)
+                    }
                     coverFile.absolutePath
                 }
             }
@@ -1497,14 +1737,23 @@ class ComicRepository(
             isCompleted = completed,
             lastReadAt = System.currentTimeMillis()
         )
+        comicDao.getComicById(comicId)?.let { updated ->
+            firestoreSyncRepository?.syncReadingStateToCloud(updated)
+        }
     }
 
     suspend fun toggleFavorite(comic: ComicEntity) {
         comicDao.updateFavorite(comic.id, !comic.isFavorite)
+        comicDao.getComicById(comic.id)?.let { updated ->
+            firestoreSyncRepository?.syncReadingStateToCloud(updated)
+        }
     }
 
     suspend fun updateReadingMode(comicId: Long, mode: ReadingMode) {
         comicDao.updateReadingMode(comicId, mode.name)
+        comicDao.getComicById(comicId)?.let { updated ->
+            firestoreSyncRepository?.syncReadingStateToCloud(updated)
+        }
     }
 
     suspend fun toggleBookmark(comic: ComicEntity, pageIndex: Int): Set<Int> {
@@ -1514,6 +1763,9 @@ class ComicRepository(
         }
         val csv = current.sorted().joinToString(",")
         comicDao.updateBookmarks(comic.id, csv)
+        comicDao.getComicById(comic.id)?.let { updated ->
+            firestoreSyncRepository?.syncReadingStateToCloud(updated)
+        }
         return current
     }
 
@@ -1525,20 +1777,27 @@ class ComicRepository(
         author: String,
         readingMode: ReadingMode
     ) {
-        comicDao.updateComic(
-            comic.copy(
-                title = title.trim().ifBlank { comic.title },
-                seriesName = seriesName.trim().ifBlank { comic.seriesName },
-                volumeNumber = volumeNumber,
-                author = author.trim(),
-                readingMode = readingMode.name
-            )
+        val cleanTitle = title.trim().ifBlank { comic.title }
+        val cleanSeries = ComicMetadataParser.extractCleanFolderName(
+            rawTitle = seriesName.trim().ifBlank { cleanTitle },
+            fallbackSeries = comic.seriesName
         )
+        val updated = comic.copy(
+            title = cleanTitle,
+            seriesName = cleanSeries,
+            folderPath = cleanSeries,
+            volumeNumber = volumeNumber,
+            author = author.trim(),
+            readingMode = readingMode.name
+        )
+        comicDao.updateComic(updated)
+        firestoreSyncRepository?.syncComicToCloud(updated)
     }
 
     suspend fun deleteComic(comic: ComicEntity) = withContext(Dispatchers.IO) {
         deleteLocalFileForComic(comic)
         comicDao.deleteComicById(comic.id)
+        firestoreSyncRepository?.deleteComicFromCloud(comic)
         comic.coverPath?.let { cover ->
             val coverFile = File(cover)
             if (coverFile.exists() && coverFile.canonicalPath.startsWith(archiveEngine.coversDir.canonicalPath)) {
@@ -1792,9 +2051,10 @@ class ComicRepository(
             }
         }
 
+        val normalizedSeries = ComicMetadataParser.extractCleanFolderName(finalTitle, finalSeries)
         val entity = ComicEntity(
             title = finalTitle,
-            seriesName = finalSeries,
+            seriesName = normalizedSeries,
             volumeNumber = overrideVolume ?: parsed.volumeNumber,
             author = overrideAuthor,
             synopsis = overrideSynopsis,
@@ -1806,9 +2066,14 @@ class ComicRepository(
             currentPage = 0,
             sourceLabel = sourceLabel,
             driveFileId = resolvedDriveId,
-            addedAt = System.currentTimeMillis()
+            addedAt = System.currentTimeMillis(),
+            folderPath = normalizedSeries,
+            remoteUrl = resolvedDriveId?.let { "https://www.googleapis.com/drive/v3/files/$it?alt=media" },
+            thumbnailUrl = resolvedDriveId?.let { "https://drive.google.com/thumbnail?id=$it&sz=w400" }
         )
         val insertedId = comicDao.insertComic(entity)
+        val savedEntity = entity.copy(id = insertedId)
+        firestoreSyncRepository?.syncComicToCloud(savedEntity)
         val folderSummary = summaryParts.joinToString(" • ")
         if (applyExternalDestinationSync) {
             DownloadNotificationHelper.notifyComicDownloaded(
@@ -1818,7 +2083,7 @@ class ComicRepository(
             )
         }
         return SavedComicResult(
-            comic = entity.copy(id = insertedId),
+            comic = savedEntity,
             folderSummary = folderSummary
         )
     }

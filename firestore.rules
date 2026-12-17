@@ -1,0 +1,156 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(val) {
+      return val is timestamp && val <= request.time;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+             isValidOptionalString(data, 'email', 200) &&
+             isValidOptionalString(data, 'photoUrl', 500) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidFormat(fmt) {
+      return fmt is string && fmt in ['CBZ', 'CBR', 'PDF', 'MOBI', 'EPUB', 'ZIP', 'RAR'];
+    }
+
+    function isValidReadingMode(mode) {
+      return mode is string && mode in ['LTR', 'RTL', 'WEBTOON'];
+    }
+
+    function isValidCloudComic(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+             data.seriesName is string && data.seriesName.size() >= 1 && data.seriesName.size() <= 200 &&
+             data.folderName is string && data.folderName.size() >= 1 && data.folderName.size() <= 200 &&
+             data.folderPath is string && data.folderPath.size() <= 300 &&
+             data.author is string && data.author.size() <= 200 &&
+             isValidFormat(data.format) &&
+             (!('volumeNumber' in data) || data.volumeNumber == null || (data.volumeNumber is int && data.volumeNumber >= 0 && data.volumeNumber <= 99999)) &&
+             isValidOptionalString(data, 'remoteUrl', 2000) &&
+             isValidOptionalString(data, 'thumbnailUrl', 2000) &&
+             data.sourceLabel is string && data.sourceLabel.size() <= 120 &&
+             isValidOptionalString(data, 'driveAccountEmail', 200) &&
+             data.driveAuthRequired is bool &&
+             data.compressedBundle is bool &&
+             data.fileSizeBytes is int && data.fileSizeBytes >= 0 &&
+             data.totalPages is int && data.totalPages >= 0 && data.totalPages <= 50000 &&
+             data.currentPage is int && data.currentPage >= 0 && data.currentPage <= 50000 &&
+             data.completed is bool &&
+             data.favorite is bool &&
+             data.bookmarks is string && data.bookmarks.size() <= 2000 &&
+             isValidReadingMode(data.readingMode) &&
+             data.lastReadAtMs is int && data.lastReadAtMs >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- /users/{userId} ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // --- /users/{userId}/comics/{comicId} ---
+      match /comics/{comicId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(comicId);
+        allow list: if isOwner(userId) && isValidId(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(comicId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'seriesName', 'folderName', 'folderPath',
+                           'author', 'format', 'sourceLabel', 'driveAuthRequired',
+                           'compressedBundle', 'fileSizeBytes', 'totalPages',
+                           'currentPage', 'completed', 'favorite', 'bookmarks',
+                           'readingMode', 'lastReadAtMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'seriesName', 'folderName', 'folderPath',
+                           'author', 'format', 'volumeNumber', 'remoteUrl', 'thumbnailUrl',
+                           'sourceLabel', 'driveAccountEmail', 'driveAuthRequired',
+                           'compressedBundle', 'fileSizeBytes', 'totalPages',
+                           'currentPage', 'completed', 'favorite', 'bookmarks',
+                           'readingMode', 'lastReadAtMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidCloudComic(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(comicId) &&
+                         isValidCloudComic(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           // Action: Progress & reading state sync
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'currentPage', 'totalPages', 'completed', 'favorite',
+                             'bookmarks', 'readingMode', 'lastReadAtMs', 'updatedAt'
+                           ]) ||
+                           // Action: Metadata, cover, folder, or remote link sync
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'title', 'seriesName', 'folderName', 'folderPath', 'author',
+                             'format', 'volumeNumber', 'remoteUrl', 'thumbnailUrl',
+                             'sourceLabel', 'driveAccountEmail', 'driveAuthRequired',
+                             'compressedBundle', 'fileSizeBytes', 'totalPages',
+                             'currentPage', 'completed', 'favorite', 'bookmarks',
+                             'readingMode', 'lastReadAtMs', 'updatedAt'
+                           ])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(comicId);
+      }
+    }
+  }
+}

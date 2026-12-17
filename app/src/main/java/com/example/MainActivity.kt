@@ -7,7 +7,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.core.content.IntentCompat
@@ -16,24 +18,30 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.ReaderSettings
 import com.example.data.notifications.DownloadNotificationHelper
+import com.example.data.remote.FirebaseAuthHelper
 import com.example.ui.QuadriBoxApp
+import com.example.ui.screens.GoogleAuthScreen
 import com.example.ui.theme.QuadriBoxTheme
 import com.example.ui.viewmodel.DiscoverViewModel
 import com.example.ui.viewmodel.DriveViewModel
 import com.example.ui.viewmodel.LibraryViewModel
 import com.example.ui.viewmodel.ReaderViewModel
 import com.example.ui.viewmodel.TrailsViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
     private var incomingUri by mutableStateOf<Uri?>(null)
+    private var incomingSharedLink by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
         incomingUri = extractIncomingComicUri(intent)
+        incomingSharedLink = extractIncomingSharedLink(intent)
 
         val app = QuadriBoxApplication.getInstance(applicationContext)
         DownloadNotificationHelper.ensureChannel(applicationContext)
@@ -42,6 +50,7 @@ class MainActivity : ComponentActivity() {
         val discoveryRepository = app.discoveryRepository
         val trailRepository = app.trailRepository
         val readerPreferences = app.readerPreferences
+        val firestoreSyncRepository = app.firestoreSyncRepository
 
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -72,26 +81,47 @@ class MainActivity : ComponentActivity() {
             )
             val settings = loadedSettings ?: ReaderSettings()
             val scope = rememberCoroutineScope()
+            val authFlow = remember { FirebaseAuthHelper.authStateFlow() }
+            val currentUser by authFlow.collectAsStateWithLifecycle(
+                initialValue = Firebase.auth.currentUser
+            )
 
             QuadriBoxTheme(darkTheme = settings.darkTheme) {
-                QuadriBoxApp(
-                    libraryViewModel = libraryViewModel,
-                    trailsViewModel = trailsViewModel,
-                    driveViewModel = driveViewModel,
-                    discoverViewModel = discoverViewModel,
-                    readerViewModel = readerViewModel,
-                    readerPreferences = readerPreferences,
-                    darkTheme = settings.darkTheme,
-                    androidExportFolderLabel = settings.androidExportFolderLabel,
-                    savedGithubRepo = settings.githubUpdateRepo,
-                    onToggleTheme = {
-                        scope.launch {
-                            readerPreferences.setDarkTheme(!settings.darkTheme)
-                        }
-                    },
-                    incomingFileUri = incomingUri,
-                    onConsumedIncomingUri = { incomingUri = null }
-                )
+                val signedInUser = currentUser
+                if (signedInUser == null) {
+                    GoogleAuthScreen()
+                } else {
+                    key(signedInUser.uid) {
+                        QuadriBoxApp(
+                            currentUser = signedInUser,
+                            firestoreSyncRepository = firestoreSyncRepository,
+                            comicRepository = comicRepository,
+                            libraryViewModel = libraryViewModel,
+                            trailsViewModel = trailsViewModel,
+                            driveViewModel = driveViewModel,
+                            discoverViewModel = discoverViewModel,
+                            readerViewModel = readerViewModel,
+                            readerPreferences = readerPreferences,
+                            darkTheme = settings.darkTheme,
+                            androidExportFolderLabel = settings.androidExportFolderLabel,
+                            savedGithubRepo = settings.githubUpdateRepo,
+                            onToggleTheme = {
+                                scope.launch {
+                                    readerPreferences.setDarkTheme(!settings.darkTheme)
+                                }
+                            },
+                            onSignOut = {
+                                scope.launch {
+                                    FirebaseAuthHelper.signOutSafely(this@MainActivity)
+                                }
+                            },
+                            incomingFileUri = incomingUri,
+                            onConsumedIncomingUri = { incomingUri = null },
+                            incomingSharedLink = incomingSharedLink,
+                            onConsumedIncomingLink = { incomingSharedLink = null }
+                        )
+                    }
+                }
             }
         }
     }
@@ -100,6 +130,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         extractIncomingComicUri(intent)?.let { incomingUri = it }
+        extractIncomingSharedLink(intent)?.let { incomingSharedLink = it }
     }
 
     private fun extractIncomingComicUri(intent: Intent?): Uri? {
@@ -109,5 +140,14 @@ class MainActivity : ComponentActivity() {
             Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
             else -> null
         }
+    }
+
+    private fun extractIncomingSharedLink(intent: Intent?): String? {
+        if (intent == null || intent.action != Intent.ACTION_SEND) return null
+        if (intent.type != "text/plain") return null
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        if (sharedText.isBlank()) return null
+        val urlMatch = Regex("""https://[^\s"'<>]+""").find(sharedText)
+        return urlMatch?.value?.trimEnd('.', ',', ';', ')')
     }
 }

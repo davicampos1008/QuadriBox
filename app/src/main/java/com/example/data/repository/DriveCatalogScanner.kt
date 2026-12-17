@@ -24,7 +24,8 @@ data class DriveBrowseResult(
  * into Room as online-only entries (0 bytes downloaded) so device memory stays free until opened.
  */
 class DriveCatalogScanner(
-    private val comicDao: ComicDao
+    private val comicDao: ComicDao,
+    private val onComicCataloged: suspend (ComicEntity) -> Unit = {}
 ) {
 
     suspend fun browseDriveFolder(
@@ -212,9 +213,14 @@ class DriveCatalogScanner(
                 }
 
                 val parsed = ComicMetadataParser.parseFilename(item.dto.name)
-                val seriesName = item.seriesFolder
+                val cleanTitleSeries = ComicMetadataParser.extractCleanFolderName(parsed.title, parsed.seriesName)
+                val folderHint = item.seriesFolder
                     .takeIf { it.isNotBlank() && !it.equals("Meu Drive", ignoreCase = true) && !it.equals("Pasta do Drive", ignoreCase = true) }
-                    ?: parsed.seriesName
+                val seriesName = if (parsed.volumeNumber != null) {
+                    cleanTitleSeries
+                } else {
+                    ComicMetadataParser.extractCleanFolderName(folderHint ?: cleanTitleSeries, cleanTitleSeries)
+                }
                 val isBundle = item.format == "ZIP" || item.format == "RAR"
 
                 val entity = ComicEntity(
@@ -232,13 +238,14 @@ class DriveCatalogScanner(
                     addedAt = System.currentTimeMillis(),
                     isDownloaded = false,
                     remoteUrl = "https://www.googleapis.com/drive/v3/files/${item.dto.id}?alt=media",
-                    folderPath = item.fullFolderPath,
-                    thumbnailUrl = item.dto.thumbnailLink,
+                    folderPath = seriesName,
+                    thumbnailUrl = item.dto.thumbnailLink ?: "https://drive.google.com/thumbnail?id=${item.dto.id}&sz=w400",
                     driveAccountEmail = accountEmail,
                     isDriveAuthRequired = true,
                     isCompressedBundle = isBundle
                 )
-                comicDao.insertComic(entity)
+                val insertedId = comicDao.insertComic(entity)
+                runCatching { onComicCataloged(entity.copy(id = insertedId)) }
                 addedCount++
             }
 
@@ -380,9 +387,14 @@ class DriveCatalogScanner(
                 }
 
                 val parsed = ComicMetadataParser.parseFilename(item.name)
-                val seriesName = item.folderSeries
+                val cleanTitleSeries = ComicMetadataParser.extractCleanFolderName(parsed.title, parsed.seriesName)
+                val folderHint = item.folderSeries
                     .takeIf { it.isNotBlank() && it != "Pasta Compartilhada" }
-                    ?: parsed.seriesName
+                val seriesName = if (parsed.volumeNumber != null) {
+                    cleanTitleSeries
+                } else {
+                    ComicMetadataParser.extractCleanFolderName(folderHint ?: cleanTitleSeries, cleanTitleSeries)
+                }
                 val isBundle = item.format == "ZIP" || item.format == "RAR"
 
                 val entity = ComicEntity(
@@ -400,13 +412,14 @@ class DriveCatalogScanner(
                     addedAt = System.currentTimeMillis(),
                     isDownloaded = false,
                     remoteUrl = "https://drive.usercontent.google.com/download?id=${item.id}&export=download&confirm=t",
-                    folderPath = item.folderPath,
+                    folderPath = seriesName,
                     thumbnailUrl = "https://drive.google.com/thumbnail?id=${item.id}&sz=w400",
                     driveAccountEmail = null,
                     isDriveAuthRequired = false,
                     isCompressedBundle = isBundle
                 )
-                comicDao.insertComic(entity)
+                val insertedId = comicDao.insertComic(entity)
+                runCatching { onComicCataloged(entity.copy(id = insertedId)) }
                 added++
             }
 

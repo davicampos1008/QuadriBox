@@ -5,9 +5,11 @@ import com.example.data.archive.ComicArchiveEngine
 import com.example.data.local.QuadriBoxDatabase
 import com.example.data.local.ReaderPreferences
 import com.example.data.notifications.DownloadNotificationHelper
+import com.example.data.remote.FirestoreComicSyncRepository
 import com.example.data.repository.ComicRepository
 import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.TrailDiscoveryRepository
+import com.google.firebase.firestore.FirebaseFirestore
 
 /**
  * Application-scoped dependency container shared between MainActivity / ViewModels
@@ -19,12 +21,19 @@ class QuadriBoxApplication : Application() {
     val database: QuadriBoxDatabase by lazy { QuadriBoxDatabase.getInstance(this) }
     val archiveEngine: ComicArchiveEngine by lazy { ComicArchiveEngine(this) }
     val readerPreferences: ReaderPreferences by lazy { ReaderPreferences(this) }
+    val firestore: FirebaseFirestore by lazy {
+        FirebaseFirestore.getInstance(getString(R.string.firestore_database_id))
+    }
+    val firestoreSyncRepository: FirestoreComicSyncRepository by lazy {
+        FirestoreComicSyncRepository(firestore)
+    }
     val comicRepository: ComicRepository by lazy {
         ComicRepository(
             context = this,
             comicDao = database.comicDao(),
             archiveEngine = archiveEngine,
-            readerPreferences = readerPreferences
+            readerPreferences = readerPreferences,
+            firestoreSyncRepository = firestoreSyncRepository
         )
     }
     val discoveryRepository: DiscoveryRepository by lazy { DiscoveryRepository() }

@@ -100,7 +100,7 @@ import java.io.File
 fun DriveHubScreen(
     viewModel: DriveViewModel,
     onAuthorizeGoogleAccount: (emailOrNullToPickNew: String?) -> Unit,
-    onOpenBrowserDriveAuth: () -> Unit = {},
+    onOpenInstalledDriveApp: () -> Unit = {},
     onPickFromDriveDocuments: () -> Unit,
     onPickFolderTree: () -> Unit,
     onPickAndroidDestinationFolder: () -> Unit,
@@ -230,15 +230,35 @@ fun DriveHubScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Text(
-                                text = "Autorize sua conta Google diretamente no QuadriBox para navegar no Meu Drive e Compartilhados. A catalogação analisa todas as pastas e subpastas sem baixar nada (0 MB) — só baixa ou lê online quando você abrir a HQ.",
+                                text = "Use o app do Google Drive instalado no seu celular (toque em Compartilhar → QuadriBox em qualquer pasta ou HQ) ou conecte sua conta Google abaixo. Tudo que você catalogar é salvo automaticamente na sua conta Firebase para todos os seus aparelhos!",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
+                            // Primary 1-tap button to open the already-working installed Google Drive app directly!
+                            Button(
+                                onClick = onOpenInstalledDriveApp,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.secondary,
+                                    contentColor = MaterialTheme.colorScheme.onSecondary
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                                    .testTag("drive_open_installed_app_button")
+                            ) {
+                                Icon(Icons.Default.AddToDrive, contentDescription = null)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Abrir App do Google Drive",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
                             // Multi-account switcher chips
                             if (uiState.connectedAccounts.isNotEmpty()) {
                                 Text(
-                                    text = "Contas Google adicionadas (${uiState.connectedAccounts.size})",
+                                    text = "Contas Google conectadas (${uiState.connectedAccounts.size})",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.secondary,
                                     fontWeight = FontWeight.Bold
@@ -280,44 +300,28 @@ fun DriveHubScreen(
                                 }
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Button(
-                                    onClick = { onAuthorizeGoogleAccount(null) },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(50.dp)
-                                        .testTag("drive_connect_google_account_button")
-                                ) {
-                                    Icon(
-                                        imageVector = if (uiState.connectedAccounts.isEmpty()) Icons.Default.AddToDrive else Icons.Default.PersonAdd,
-                                        contentDescription = null
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        if (uiState.connectedAccounts.isEmpty()) {
-                                            "Autorizar Conta Google Drive"
-                                        } else {
-                                            "Adicionar Outra Conta"
-                                        },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-
                             OutlinedButton(
-                                onClick = onOpenBrowserDriveAuth,
+                                onClick = { onAuthorizeGoogleAccount(null) },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
-                                    .testTag("drive_connect_browser_oauth_button")
+                                    .testTag("drive_connect_google_account_button")
                             ) {
-                                Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    imageVector = if (uiState.connectedAccounts.isEmpty()) Icons.Default.VerifiedUser else Icons.Default.PersonAdd,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Autorizar pelo Navegador (Qualquer Conta Google)")
+                                Text(
+                                    if (uiState.connectedAccounts.isEmpty()) {
+                                        "Autorizar Drive Dentro do App"
+                                    } else {
+                                        "Adicionar Outra Conta Google"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
 
                             // Interactive Real Google Drive Folder Browser when authorized

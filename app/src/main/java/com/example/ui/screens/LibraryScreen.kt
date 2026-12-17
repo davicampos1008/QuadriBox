@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,15 +25,20 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
@@ -85,11 +91,16 @@ import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicEntity
 import com.example.data.local.ComicRepositorySource
 import com.example.data.remote.AppUpdateInfo
+import androidx.compose.material.icons.filled.FolderCopy
+import androidx.compose.material3.CircularProgressIndicator
+import com.example.ui.components.AccountSyncBottomSheet
 import com.example.ui.components.ActiveTransfersBanner
 import com.example.ui.components.AndroidPermissionsSheet
 import com.example.ui.components.ComicCoverCard
 import com.example.ui.components.ComicEditBottomSheet
+import com.example.ui.components.ComicFolderCard
 import com.example.ui.components.CoverSearchBottomSheet
+import com.example.ui.components.FranchiseFolderCard
 import com.example.ui.components.InAppCatalogViewerDialog
 import com.example.ui.components.NextVolumesBottomSheet
 import com.example.ui.components.StorageCleanupBottomSheet
@@ -102,9 +113,14 @@ import java.io.File
 fun LibraryScreen(
     viewModel: LibraryViewModel,
     darkTheme: Boolean,
+    userDisplayName: String? = null,
+    userEmail: String? = null,
+    userPhotoUrl: String? = null,
     androidExportFolderLabel: String? = null,
     updateInfo: AppUpdateInfo? = null,
     onOpenUpdateChecker: () -> Unit = {},
+    onSyncNow: () -> Unit = {},
+    onSignOut: () -> Unit = {},
     onToggleTheme: () -> Unit,
     onRequestAndroidFolderAccess: () -> Unit = {},
     onOpenComic: (ComicEntity) -> Unit,
@@ -117,7 +133,13 @@ fun LibraryScreen(
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var showStorageSheet by remember { mutableStateOf(false) }
     var showPermissionsSheet by remember { mutableStateOf(false) }
+    var showAccountSheet by remember { mutableStateOf(false) }
     var inAppRepoViewer by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    // Support system back gesture/button when browsing inside a franchise or subfolder
+    BackHandler(enabled = uiState.activeFranchiseFolder != null || uiState.activeFolderGroup != null) {
+        viewModel.navigateFolderBack()
+    }
 
     LaunchedEffect(uiState.snackbarMessage) {
         uiState.snackbarMessage?.let { msg ->
@@ -185,6 +207,29 @@ fun LibraryScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { showAccountSheet = true },
+                            modifier = Modifier.testTag("library_account_sync_button")
+                        ) {
+                            if (!userPhotoUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = userPhotoUrl,
+                                    contentDescription = "Conta Google e sincronização Firebase",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .border(1.5.dp, MaterialTheme.colorScheme.secondary, CircleShape)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.AccountCircle,
+                                    contentDescription = "Conta Google e sincronização Firebase",
+                                    tint = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                        }
+
                         IconButton(
                             onClick = onOpenUpdateChecker,
                             modifier = Modifier.testTag("library_update_checker_button")
@@ -312,6 +357,39 @@ fun LibraryScreen(
                 }
             }
 
+            // Live Firebase Sync Progress Banner (when scanning & uploading existing local HQs)
+            if (uiState.isSyncingExistingComics && !uiState.cloudSyncStatus.isNullOrBlank()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("library_firebase_sync_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            Text(
+                                text = uiState.cloudSyncStatus.orEmpty(),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+
             // Active transfers progress
             if (uiState.activeTransfers.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
@@ -364,7 +442,7 @@ fun LibraryScreen(
                     }
                 }
 
-                // Filter chips
+                // Filter chips (including Pastas toggle)
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Row(
                         modifier = Modifier
@@ -372,6 +450,19 @@ fun LibraryScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        FilterChip(
+                            selected = uiState.groupBySeries,
+                            onClick = viewModel::toggleGroupBySeries,
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.FolderCopy,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text("Pastas (${uiState.franchiseFolders.size})") },
+                            modifier = Modifier.testTag("library_group_series_chip")
+                        )
                         LibraryFilter.entries.forEach { filter ->
                             FilterChip(
                                 selected = uiState.filter == filter,
@@ -380,78 +471,167 @@ fun LibraryScreen(
                                 modifier = Modifier.testTag("library_filter_${filter.name.lowercase()}")
                             )
                         }
-                        FilterChip(
-                            selected = uiState.groupBySeries,
-                            onClick = viewModel::toggleGroupBySeries,
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Default.Layers,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            label = { Text("Por Pasta/Série") },
-                            modifier = Modifier.testTag("library_group_series_chip")
-                        )
                     }
                 }
 
-                // Comics Grid (Grouped by Folder/Series or Flat)
-                if (uiState.filteredComics.isNotEmpty()) {
-                    if (uiState.groupBySeries) {
-                        val grouped = uiState.filteredComics.groupBy {
-                            it.folderPath.ifBlank { it.seriesName }.ifBlank { "Avulsos" }
-                        }
-                        grouped.forEach { (seriesName, itemsInSeries) ->
-                            item(span = { GridItemSpan(maxLineSpan) }, key = "series_header_$seriesName") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(top = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                // Comics Grid:
+                // 1) Inside a Subfolder -> ordered issues (1st to last)
+                // 2) Inside a Franchise Folder (Batman, Vingadores, Homem-Aranha) -> Subfolder cards
+                // 3) Root Shelf (Pastas mode) -> Franchise Folder Cards
+                // 4) Flat All Comics mode -> All ComicCoverCards
+                val openedFranchise = uiState.activeFranchiseFolder
+                val openedSubfolder = uiState.activeFolderGroup
+                if (uiState.groupBySeries && openedSubfolder != null) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "opened_subfolder_header") {
+                        Surface(
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                    MaterialTheme.shapes.large
+                                )
+                                .testTag("library_opened_folder_header")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                IconButton(
+                                    onClick = viewModel::navigateFolderBack,
+                                    modifier = Modifier.testTag("library_folder_back_button")
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Voltar"
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Default.Folder,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    if (openedFranchise != null && openedFranchise.hasMultipleSubfolders) {
+                                        Text(
+                                            text = "${openedFranchise.franchiseName} ›",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                     Text(
-                                        text = seriesName,
+                                        text = openedSubfolder.folderName,
                                         style = MaterialTheme.typography.titleLarge,
-                                        color = MaterialTheme.colorScheme.onBackground,
+                                        fontWeight = FontWeight.Bold,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${itemsInSeries.size} item(ns)",
+                                        text = "${openedSubfolder.totalCount} edição(ões) do 1º ao último • ${openedSubfolder.offlineCount} offline • ${openedSubfolder.cloudCount} nuvem",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.secondary
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
-                            items(itemsInSeries, key = { it.id }) { comic ->
-                                ComicCoverCard(
-                                    comic = comic,
-                                    onOpenReader = { onOpenComic(comic) },
-                                    onToggleFavorite = { viewModel.toggleFavorite(comic) },
-                                    onSearchCover = { viewModel.openCoverSearch(comic) },
-                                    onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
-                                    onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
-                                    onEditDetails = { viewModel.openEditComic(comic) },
-                                    onDelete = { viewModel.deleteComic(comic) }
+                        }
+                    }
+
+                    items(openedSubfolder.comics, key = { it.id }) { comic ->
+                        ComicCoverCard(
+                            comic = comic,
+                            onOpenReader = { onOpenComic(comic) },
+                            onToggleFavorite = { viewModel.toggleFavorite(comic) },
+                            onSearchCover = { viewModel.openCoverSearch(comic) },
+                            onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
+                            onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
+                            onEditDetails = { viewModel.openEditComic(comic) },
+                            onDelete = { viewModel.deleteComic(comic) }
+                        )
+                    }
+                } else if (uiState.groupBySeries && openedFranchise != null && openedFranchise.hasMultipleSubfolders) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "opened_franchise_header") {
+                        Surface(
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    1.5.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                                    MaterialTheme.shapes.large
                                 )
+                                .testTag("library_opened_franchise_header")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                IconButton(
+                                    onClick = viewModel::navigateFolderBack,
+                                    modifier = Modifier.testTag("library_franchise_back_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Voltar para estante"
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Default.FolderCopy,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = openedFranchise.franchiseName,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${openedFranchise.subfolders.size} subpastas de títulos • ${openedFranchise.totalCount} HQs no total",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
-                    } else {
-                        items(uiState.filteredComics, key = { it.id }) { comic ->
-                            ComicCoverCard(
-                                comic = comic,
-                                onOpenReader = { onOpenComic(comic) },
-                                onToggleFavorite = { viewModel.toggleFavorite(comic) },
-                                onSearchCover = { viewModel.openCoverSearch(comic) },
-                                onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
-                                onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
-                                onEditDetails = { viewModel.openEditComic(comic) },
-                                onDelete = { viewModel.deleteComic(comic) }
-                            )
-                        }
+                    }
+
+                    items(openedFranchise.subfolders, key = { "sub_${it.folderName.lowercase()}" }) { subfolder ->
+                        ComicFolderCard(
+                            folder = subfolder,
+                            onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) }
+                        )
+                    }
+                } else if (uiState.groupBySeries && uiState.franchiseFolders.isNotEmpty()) {
+                    items(uiState.franchiseFolders, key = { "franchise_${it.franchiseName.lowercase()}" }) { franchise ->
+                        FranchiseFolderCard(
+                            franchise = franchise,
+                            onOpenFranchise = { viewModel.openFranchiseFolder(franchise) }
+                        )
+                    }
+                } else if (uiState.filteredComics.isNotEmpty()) {
+                    items(uiState.filteredComics, key = { it.id }) { comic ->
+                        ComicCoverCard(
+                            comic = comic,
+                            onOpenReader = { onOpenComic(comic) },
+                            onToggleFavorite = { viewModel.toggleFavorite(comic) },
+                            onSearchCover = { viewModel.openCoverSearch(comic) },
+                            onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
+                            onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
+                            onEditDetails = { viewModel.openEditComic(comic) },
+                            onDelete = { viewModel.deleteComic(comic) }
+                        )
                     }
                 }
             }
@@ -526,6 +706,18 @@ fun LibraryScreen(
             persistedFolderLabel = androidExportFolderLabel,
             onRequestAndroidFolderAccess = onRequestAndroidFolderAccess,
             onDismiss = { showPermissionsSheet = false }
+        )
+    }
+
+    if (showAccountSheet) {
+        AccountSyncBottomSheet(
+            displayName = userDisplayName,
+            email = userEmail,
+            photoUrl = userPhotoUrl,
+            cloudSyncStatus = uiState.cloudSyncStatus,
+            onSyncNow = onSyncNow,
+            onSignOut = onSignOut,
+            onDismiss = { showAccountSheet = false }
         )
     }
 
@@ -667,13 +859,24 @@ private fun ContinueReadingHeroCard(
                         .clip(MaterialTheme.shapes.small)
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 ) {
-                    if (!comic.coverPath.isNullOrBlank() && File(comic.coverPath).exists()) {
-                        AsyncImage(
-                            model = File(comic.coverPath),
-                            contentDescription = comic.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                    val heroCoverFile = comic.coverPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
+                    when {
+                        heroCoverFile != null -> {
+                            AsyncImage(
+                                model = heroCoverFile,
+                                contentDescription = comic.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        !comic.thumbnailUrl.isNullOrBlank() -> {
+                            AsyncImage(
+                                model = comic.thumbnailUrl,
+                                contentDescription = comic.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
 

@@ -1,0 +1,320 @@
+package com.example.data.remote
+
+import android.util.Log
+import androidx.annotation.Keep
+import com.example.data.archive.ComicMetadataParser
+import com.example.data.local.ComicEntity
+import com.example.data.local.ReadingMode
+import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.ServerTimestamp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.tasks.await
+import java.security.MessageDigest
+
+@Keep
+@IgnoreExtraProperties
+data class CloudComic(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val title: String = "",
+    val seriesName: String = "",
+    val folderName: String = "",
+    val folderPath: String = "",
+    val author: String = "",
+    val format: String = "CBZ",
+    val volumeNumber: Int? = null,
+    val remoteUrl: String? = null,
+    val thumbnailUrl: String? = null,
+    val sourceLabel: String = "Dispositivo",
+    val driveAccountEmail: String? = null,
+    val driveAuthRequired: Boolean = false,
+    val compressedBundle: Boolean = false,
+    val fileSizeBytes: Long = 0L,
+    val totalPages: Int = 0,
+    val currentPage: Int = 0,
+    val completed: Boolean = false,
+    val favorite: Boolean = false,
+    val bookmarks: String = "",
+    val readingMode: String = ReadingMode.LTR.name,
+    val lastReadAtMs: Long = 0L,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+/**
+ * Real-time Firebase Firestore cloud catalog & cross-device reading sync repository.
+ * Uses the provisioned database instance (`R.string.firestore_database_id`) and mirrors
+ * `/users/{userId}` and `/users/{userId}/comics/{comicId}` rules strictly.
+ */
+class FirestoreComicSyncRepository(
+    private val firestore: FirebaseFirestore
+) {
+    private val supportedFormats = setOf("CBZ", "CBR", "PDF", "MOBI", "EPUB", "ZIP", "RAR")
+    private val supportedReadingModes = setOf("LTR", "RTL", "WEBTOON")
+
+    fun currentUserId(): String? = Firebase.auth.currentUser?.uid
+
+    /**
+     * Generates a deterministic, rules-valid Firestore document ID (`^[a-zA-Z0-9_\-]+$`, max 128 chars)
+     * so the same comic imported on two devices resolves to the exact same Firestore document.
+     */
+    fun computeCloudDocId(comic: ComicEntity): String {
+        val driveId = comic.driveFileId?.trim().orEmpty()
+        val remote = comic.remoteUrl?.trim().orEmpty()
+        val canonicalKey = when {
+            driveId.isNotBlank() -> "drive:$driveId"
+            remote.isNotBlank() -> "url:$remote"
+            else -> {
+                val folder = ComicMetadataParser.extractCleanFolderName(comic.title, comic.seriesName)
+                "local:${folder.lowercase()}|${comic.title.trim().lowercase()}|${comic.volumeNumber ?: -1}|${comic.format.uppercase()}"
+            }
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(canonicalKey.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(12).joinToString("") { "%02x".format(it) }
+        return "c_$hex"
+    }
+
+    suspend fun upsertUserProfile(user: FirebaseUser): Result<Unit> {
+        val uid = user.uid
+        val path = "users/$uid"
+        return try {
+            val docRef = firestore.collection("users").document(uid)
+            val snap = docRef.get().await()
+            val displayName = (user.displayName?.trim()?.takeIf { it.isNotBlank() }
+                ?: user.email?.substringBefore('@')?.takeIf { it.isNotBlank() }
+                ?: "Leitor QuadriBox").take(120)
+            val email = user.email?.trim()?.take(200)
+            val photoUrl = user.photoUrl?.toString()?.take(500)
+
+            if (snap.exists()) {
+                val updateData = mapOf<String, Any?>(
+                    "displayName" to displayName,
+                    "email" to email,
+                    "photoUrl" to photoUrl,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                docRef.update(updateData).await()
+            } else {
+                val createData = mapOf<String, Any?>(
+                    "userId" to uid,
+                    "displayName" to displayName,
+                    "email" to email,
+                    "photoUrl" to photoUrl,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                docRef.set(createData).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed upserting profile at $path: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Streams all cloud comics for the authenticated user in real time.
+     * Caller MUST only collect this flow when `userId` is authenticated (gated by `key(user.uid)`).
+     */
+    fun observeUserComics(userId: String): Flow<List<CloudComic>> = callbackFlow {
+        val path = "users/$userId/comics"
+        val query = firestore.collection("users")
+            .document(userId)
+            .collection("comics")
+            .orderBy("updatedAt", Query.Direction.DESCENDING)
+            .limit(500)
+
+        val registration = query.addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                Log.e(TAG, "Snapshot listener error on $path: ${error.code} - ${error.message}")
+                close(error)
+                return@addSnapshotListener
+            }
+            val comics = snapshot
+                ?.toObjects(CloudComic::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                .orEmpty()
+            trySend(comics)
+        }
+        awaitClose { registration.remove() }
+    }
+
+    /**
+     * Creates or updates a comic document in `/users/{uid}/comics/{comicId}`,
+     * preserving `createdAt` and `userId` on updates per security rules.
+     */
+    suspend fun syncComicToCloud(comic: ComicEntity): Result<Unit> {
+        val uid = currentUserId() ?: return Result.success(Unit)
+        val docId = computeCloudDocId(comic)
+        val path = "users/$uid/comics/$docId"
+        return try {
+            val docRef = firestore.collection("users")
+                .document(uid)
+                .collection("comics")
+                .document(docId)
+
+            val cleanFolder = ComicMetadataParser.extractCleanFolderName(comic.title, comic.seriesName)
+                .take(200)
+                .ifBlank { "Avulsos" }
+            val safeTitle = comic.title.trim().take(300).ifBlank { "Quadrinho Sem Título" }
+            val safeSeries = comic.seriesName.trim().take(200).ifBlank { cleanFolder }
+            val safeFolderPath = ComicMetadataParser
+                .buildHierarchicalFolderPath(safeTitle, safeSeries)
+                .take(300)
+            val safeAuthor = comic.author.trim().take(200)
+            val safeFormat = comic.format.trim().uppercase().let { if (it in supportedFormats) it else "CBZ" }
+            val safeVolume = comic.volumeNumber?.coerceIn(0, 99999)
+            val safeRemoteUrl = (comic.remoteUrl?.trim()?.takeIf { it.isNotBlank() }
+                ?: comic.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { id ->
+                    if (comic.isDriveAuthRequired) {
+                        "https://www.googleapis.com/drive/v3/files/$id?alt=media"
+                    } else {
+                        "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+                    }
+                })?.take(2000)
+            val safeThumbUrl = (comic.thumbnailUrl?.trim()?.takeIf { it.isNotBlank() }
+                ?: comic.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { id ->
+                    "https://drive.google.com/thumbnail?id=$id&sz=w400"
+                })?.take(2000)
+            val safeSource = comic.sourceLabel.trim().take(120).ifBlank { "Dispositivo" }
+            val safeDriveEmail = comic.driveAccountEmail?.trim()?.takeIf { it.isNotBlank() }?.take(200)
+            val safeReadingMode = comic.readingMode.trim().uppercase().let {
+                if (it in supportedReadingModes) it else ReadingMode.LTR.name
+            }
+            val safeTotalPages = comic.totalPages.coerceIn(0, 50000)
+            val safeCurrentPage = comic.currentPage.coerceIn(0, 50000)
+            val safeFileSize = comic.fileSizeBytes.coerceAtLeast(0L)
+            val safeBookmarks = comic.bookmarkedPagesCsv.trim().take(2000)
+            val safeLastRead = (comic.lastReadAt ?: 0L).coerceAtLeast(0L)
+
+            val mutableFields = mutableMapOf<String, Any?>(
+                "title" to safeTitle,
+                "seriesName" to safeSeries,
+                "folderName" to cleanFolder,
+                "folderPath" to safeFolderPath,
+                "author" to safeAuthor,
+                "format" to safeFormat,
+                "volumeNumber" to safeVolume,
+                "remoteUrl" to safeRemoteUrl,
+                "thumbnailUrl" to safeThumbUrl,
+                "sourceLabel" to safeSource,
+                "driveAccountEmail" to safeDriveEmail,
+                "driveAuthRequired" to comic.isDriveAuthRequired,
+                "compressedBundle" to comic.isCompressedBundle,
+                "fileSizeBytes" to safeFileSize,
+                "totalPages" to safeTotalPages,
+                "currentPage" to safeCurrentPage,
+                "completed" to comic.isCompleted,
+                "favorite" to comic.isFavorite,
+                "bookmarks" to safeBookmarks,
+                "readingMode" to safeReadingMode,
+                "lastReadAtMs" to safeLastRead,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+
+            val snap = docRef.get().await()
+            if (snap.exists()) {
+                val updatePayload = mutableFields.filterValues { it != null }
+                docRef.update(updatePayload).await()
+            } else {
+                val createPayload = (mutableFields + mapOf(
+                    "userId" to uid,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )).filterValues { it != null }
+                docRef.set(createPayload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            Log.e(TAG, "Firestore sync error on $path: ${e.code} - ${e.message}")
+            Result.failure(e)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected sync error on $path: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Lightweight progress/favorites/bookmarks update matching the exact allowed progress keys in firestore.rules.
+     * Falls back to full `syncComicToCloud` if the comic hasn't been uploaded yet.
+     */
+    suspend fun syncReadingStateToCloud(comic: ComicEntity): Result<Unit> {
+        val uid = currentUserId() ?: return Result.success(Unit)
+        val docId = computeCloudDocId(comic)
+        val path = "users/$uid/comics/$docId"
+        return try {
+            val docRef = firestore.collection("users")
+                .document(uid)
+                .collection("comics")
+                .document(docId)
+
+            val safeReadingMode = comic.readingMode.trim().uppercase().let {
+                if (it in supportedReadingModes) it else ReadingMode.LTR.name
+            }
+            val payload = mapOf<String, Any>(
+                "currentPage" to comic.currentPage.coerceIn(0, 50000),
+                "totalPages" to comic.totalPages.coerceIn(0, 50000),
+                "completed" to comic.isCompleted,
+                "favorite" to comic.isFavorite,
+                "bookmarks" to comic.bookmarkedPagesCsv.trim().take(2000),
+                "readingMode" to safeReadingMode,
+                "lastReadAtMs" to (comic.lastReadAt ?: System.currentTimeMillis()).coerceAtLeast(0L),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.update(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                syncComicToCloud(comic)
+            } else {
+                Log.e(TAG, "Firestore progress sync error on $path: ${e.code} - ${e.message}")
+                Result.failure(e)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected progress sync error on $path: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteComicFromCloud(comic: ComicEntity): Result<Unit> {
+        val uid = currentUserId() ?: return Result.success(Unit)
+        val docId = computeCloudDocId(comic)
+        val path = "users/$uid/comics/$docId"
+        return try {
+            firestore.collection("users")
+                .document(uid)
+                .collection("comics")
+                .document(docId)
+                .delete()
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed deleting cloud comic $path: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    companion object {
+        private const val TAG = "FirestoreComicSync"
+    }
+}

@@ -3,6 +3,8 @@ package com.example.data.remote
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
@@ -10,6 +12,7 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.NoCredentialException
+import com.example.BuildConfig
 import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
@@ -27,6 +30,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import java.security.MessageDigest
 
 /**
  * Unwraps any Compose / ContextWrapper chain safely to locate the host Activity
@@ -44,6 +48,18 @@ sealed interface GoogleSignInOutcome {
     data class Error(val message: String) : GoogleSignInOutcome
 }
 
+data class SigningDiagnostic(
+    val actualSha1Hex: String?,
+    val expectedSha1Hex: String,
+    val isMismatch: Boolean
+) {
+    fun formatColons(hex: String?): String {
+        val clean = hex?.trim()?.uppercase().orEmpty()
+        if (clean.length != 40) return clean.ifBlank { "desconhecida" }
+        return clean.chunked(2).joinToString(":")
+    }
+}
+
 object FirebaseAuthHelper {
     private const val TAG = "QuadriBoxAuth"
 
@@ -54,6 +70,45 @@ object FirebaseAuthHelper {
     fun currentUserOrNull(context: Context): FirebaseUser? {
         if (!isFirebaseConfigured(context)) return null
         return runCatching { Firebase.auth.currentUser }.getOrNull()
+    }
+
+    /**
+     * Reads the running APK's own signing certificate SHA-1 and compares it against the
+     * certificate_hash declared in google-services.json to detect CI keystore mismatches instantly.
+     */
+    fun inspectSigningDiagnostic(context: Context): SigningDiagnostic {
+        val expected = BuildConfig.EXPECTED_FIREBASE_SHA1.trim().lowercase()
+        val actual = getApkSigningSha1Hex(context)?.lowercase()
+        val mismatch = expected.isNotBlank() && !actual.isNullOrBlank() && actual != expected
+        return SigningDiagnostic(
+            actualSha1Hex = actual,
+            expectedSha1Hex = expected,
+            isMismatch = mismatch
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getApkSigningSha1Hex(context: Context): String? {
+        return runCatching {
+            val pm = context.packageManager
+            val certBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                val signingInfo = info.signingInfo ?: return null
+                val sigs = if (signingInfo.hasMultipleSigners()) {
+                    signingInfo.apkContentsSigners
+                } else {
+                    signingInfo.signingCertificateHistory
+                }
+                sigs?.firstOrNull()?.toByteArray()
+            } else {
+                val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+                info.signatures?.firstOrNull()?.toByteArray()
+            }
+            if (certBytes == null) return null
+            MessageDigest.getInstance("SHA-1")
+                .digest(certBytes)
+                .joinToString("") { "%02x".format(it) }
+        }.getOrNull()
     }
 
     fun authStateFlow(context: Context): Flow<FirebaseUser?> = callbackFlow {
@@ -76,6 +131,7 @@ object FirebaseAuthHelper {
     suspend fun attemptAutoSignIn(context: Context): FirebaseUser? {
         if (!isFirebaseConfigured(context)) return null
         Firebase.auth.currentUser?.let { return it }
+        if (inspectSigningDiagnostic(context).isMismatch) return null
         val activity = context.findHostActivity() ?: return null
         val webClientId = runCatching { context.getString(R.string.default_web_client_id) }
             .getOrNull()
@@ -130,6 +186,15 @@ object FirebaseAuthHelper {
                 "Este APK foi compilado sem o google-services.json do Firebase. Adicione o Secret GOOGLE_SERVICES_JSON no GitHub Actions e gere um novo APK."
             )
         }
+        val signingDiag = inspectSigningDiagnostic(context)
+        if (signingDiag.isMismatch) {
+            return GoogleSignInOutcome.Error(
+                "A assinatura (SHA-1) deste APK não bate com a do Firebase!\n" +
+                    "• APK instalado: ${signingDiag.formatColons(signingDiag.actualSha1Hex)}\n" +
+                    "• Esperado pelo Firebase: ${signingDiag.formatColons(signingDiag.expectedSha1Hex)}\n" +
+                    "No GitHub, o APK foi assinado com outra chave. Adicione o Secret ANDROID_KEYSTORE_BASE64 com a chave do AI Studio (ou instale o APK exportado direto do AI Studio)."
+            )
+        }
         val webClientId = runCatching { context.getString(R.string.default_web_client_id) }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
@@ -160,18 +225,45 @@ object FirebaseAuthHelper {
                     GoogleSignInOutcome.Error("Conta Google validada, mas a sessão não foi iniciada.")
                 }
             } else {
-                GoogleSignInOutcome.Error("Tipo de credencial Google não reconhecido.")
+                GoogleSignInOutcome.Error("Tipo de credencial Google não reconhecido (${credential.type}).")
             }
         } catch (e: GetCredentialCancellationException) {
-            Log.w(TAG, "Usuário cancelou o login com Google", e)
-            GoogleSignInOutcome.Cancelled
+            val detail = e.message?.trim().orEmpty()
+            Log.w(TAG, "Google Sign-In cancelled or dismissed: $detail", e)
+            val lower = detail.lowercase()
+            val looksLikeAuthConfigError = lower.contains("reauth") ||
+                lower.contains("16") ||
+                lower.contains("10:") ||
+                lower.contains("284") ||
+                lower.contains("developer") ||
+                lower.contains("caller") ||
+                lower.contains("authorized") ||
+                lower.contains("failed") ||
+                lower.contains("mismatch") ||
+                lower.contains("config") ||
+                lower.contains("one tap") ||
+                lower.contains("error")
+            val isPlainUserCancel = detail.isBlank() ||
+                ((lower.contains("cancel") || lower.contains("dismiss")) && !looksLikeAuthConfigError)
+            if (!isPlainUserCancel) {
+                val sha1Text = signingDiag.formatColons(signingDiag.actualSha1Hex)
+                GoogleSignInOutcome.Error(
+                    "O Google Play Services recusou o login após escolher a conta ($detail). " +
+                        "SHA-1 deste APK: $sha1Text."
+                )
+            } else {
+                GoogleSignInOutcome.Cancelled
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Erro ao fazer login com Google via Credential Manager", e)
+            val sha1Hint = signingDiag.actualSha1Hex?.let {
+                " (SHA-1: ${signingDiag.formatColons(it)})"
+            }.orEmpty()
             GoogleSignInOutcome.Error(
-                e.localizedMessage?.takeIf { it.isNotBlank() }
-                    ?: "Não foi possível entrar com sua conta Google. Verifique sua conexão e tente novamente."
+                (e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Não foi possível entrar com sua conta Google. Verifique sua conexão e tente novamente.") + sha1Hint
             )
         }
     }

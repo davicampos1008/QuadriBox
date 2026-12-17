@@ -70,8 +70,9 @@ fun GoogleAuthScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val firebaseReady = remember { FirebaseAuthHelper.isFirebaseConfigured(context) }
+    val signingDiag = remember { FirebaseAuthHelper.inspectSigningDiagnostic(context) }
     var isLoading by remember { mutableStateOf(false) }
-    var isCheckingAutoSignIn by remember { mutableStateOf(firebaseReady) }
+    var isCheckingAutoSignIn by remember { mutableStateOf(firebaseReady && !signingDiag.isMismatch) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     // Allow checking GitHub releases directly from the auth screen if this APK was built without google-services.json
@@ -223,7 +224,7 @@ fun GoogleAuthScreen(
                     }
                 }
 
-                if (!firebaseReady || errorMessage != null) {
+                if (!firebaseReady || signingDiag.isMismatch || errorMessage != null) {
                     Surface(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -234,15 +235,26 @@ fun GoogleAuthScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = errorMessage
-                                    ?: "Configuração do Firebase ausente neste APK do GitHub.",
+                                text = when {
+                                    errorMessage != null -> errorMessage.orEmpty()
+                                    !firebaseReady -> "Configuração do Firebase ausente neste APK do GitHub."
+                                    else -> "Assinatura (SHA-1) deste APK diferente da cadastrada no Firebase."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onErrorContainer
                             )
                             if (!firebaseReady) {
                                 Text(
-                                    text = "No GitHub, abra Settings → Secrets and variables → Actions → New repository secret, crie GOOGLE_SERVICES_JSON com o conteúdo de app/google-services.json e rode o Actions novamente. Depois toque abaixo para baixar a nova versão.",
+                                    text = "No GitHub, abra Settings → Secrets and variables → Actions → New repository secret, crie GOOGLE_SERVICES_JSON com o conteúdo de app/google-services.json e rode o Actions novamente.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.92f)
+                                )
+                            } else if (signingDiag.isMismatch && errorMessage == null) {
+                                Text(
+                                    text = "APK atual: ${signingDiag.formatColons(signingDiag.actualSha1Hex)}\n" +
+                                        "Firebase espera: ${signingDiag.formatColons(signingDiag.expectedSha1Hex)}\n" +
+                                        "Adicione o Secret ANDROID_KEYSTORE_BASE64 no GitHub (ou use o APK gerado direto pelo AI Studio) e atualize.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.92f)
                                 )
@@ -282,7 +294,7 @@ fun GoogleAuthScreen(
                     }
                 }
 
-                if (!firebaseReady) {
+                if (!firebaseReady || signingDiag.isMismatch) {
                     OutlinedButton(
                         onClick = { showUpdateSheet = true },
                         shape = MaterialTheme.shapes.large,

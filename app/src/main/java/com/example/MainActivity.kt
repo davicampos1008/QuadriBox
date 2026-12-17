@@ -80,10 +80,20 @@ class MainActivity : ComponentActivity() {
             )
             val settings = loadedSettings ?: ReaderSettings()
             val scope = rememberCoroutineScope()
-            val authFlow = remember { FirebaseAuthHelper.authStateFlow(applicationContext) }
-            val currentUser by authFlow.collectAsStateWithLifecycle(
-                initialValue = FirebaseAuthHelper.currentUserOrNull(applicationContext)
-            )
+            var currentUser by remember {
+                mutableStateOf(FirebaseAuthHelper.currentUserOrNull(applicationContext))
+            }
+            androidx.compose.runtime.DisposableEffect(Unit) {
+                if (!FirebaseAuthHelper.isFirebaseConfigured(applicationContext)) {
+                    onDispose { }
+                } else {
+                    val listener = com.google.firebase.auth.FirebaseAuth.AuthStateListener { auth ->
+                        currentUser = auth.currentUser
+                    }
+                    Firebase.auth.addAuthStateListener(listener)
+                    onDispose { Firebase.auth.removeAuthStateListener(listener) }
+                }
+            }
 
             QuadriBoxTheme(darkTheme = settings.darkTheme) {
                 val signedInUser = currentUser
@@ -92,6 +102,9 @@ class MainActivity : ComponentActivity() {
                         savedGithubRepo = settings.githubUpdateRepo,
                         onSaveGithubRepo = { repo ->
                             scope.launch { readerPreferences.setGithubUpdateRepo(repo) }
+                        },
+                        onSignedIn = {
+                            currentUser = FirebaseAuthHelper.currentUserOrNull(applicationContext)
                         }
                     )
                 } else {

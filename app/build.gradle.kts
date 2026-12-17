@@ -29,11 +29,18 @@ android {
     // the google-services plugin skips generating R.string.default_web_client_id.
     // Provide an empty fallback only when google-services.json is absent or lacks a web OAuth client.
     val googleServicesFile = file("google-services.json")
-    val hasWebOAuthClient = googleServicesFile.exists() &&
-      Regex("\"client_type\"\\s*:\\s*3").containsMatchIn(googleServicesFile.readText())
+    val googleServicesText = if (googleServicesFile.exists()) googleServicesFile.readText() else ""
+    val hasWebOAuthClient = Regex("\"client_type\"\\s*:\\s*3").containsMatchIn(googleServicesText)
     if (!hasWebOAuthClient) {
       resValue("string", "default_web_client_id", "")
     }
+    val expectedSha1 = Regex("\"certificate_hash\"\\s*:\\s*\"([0-9a-fA-F]{40})\"")
+      .find(googleServicesText)
+      ?.groupValues
+      ?.getOrNull(1)
+      ?.lowercase()
+      .orEmpty()
+    buildConfigField("String", "EXPECTED_FIREBASE_SHA1", "\"$expectedSha1\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -137,6 +137,15 @@ jobs:
           else:
               print("::warning::app/google-services.json não encontrado. Adicione o Secret GOOGLE_SERVICES_JSON em Settings > Secrets and variables > Actions para ativar o Login Google/Firebase neste APK.")
           PY
+          if [ -s app/google-services.json ] && [ -s debug.keystore ]; then
+            APK_SHA1=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 -E 'SHA1:' | awk '{print $NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]')
+            FB_SHA1=$(python3 -c 'import json; d=json.load(open("app/google-services.json")); print(next((oc.get("android_info",{}).get("certificate_hash","").lower() for c in d.get("client",[]) for oc in c.get("oauth_client",[]) if oc.get("client_type")==1), ""))')
+            echo "SHA-1 do APK:      ${APK_SHA1}"
+            echo "SHA-1 do Firebase: ${FB_SHA1}"
+            if [ -n "$FB_SHA1" ] && [ "$APK_SHA1" != "$FB_SHA1" ]; then
+              echo "::warning::ATENÇÃO! O SHA-1 da keystore usada no GitHub (${APK_SHA1}) é DIFERENTE do SHA-1 cadastrado no Firebase (${FB_SHA1}). O Login Google vai recusar o login até você adicionar o Secret ANDROID_KEYSTORE_BASE64 com a keystore do AI Studio."
+            fi
+          fi
 
       - name: Compilar APK Android com versão atualizável
         run: |

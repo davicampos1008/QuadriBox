@@ -18,6 +18,7 @@ import com.example.data.repository.ComicRepository
 import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.OnlineDownloadableComic
 import com.example.data.repository.TrailDiscoveryRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -375,23 +376,37 @@ class ReaderViewModel(
     }
 
     suspend fun loadPageBitmap(pageIndex: Int, targetWidthPx: Int = 1440): Bitmap? {
-        val online = activeOnlineIndex
-        if (online != null) {
-            return onlineStreamer.loadOnlinePageBitmap(online, pageIndex, targetWidthPx)
+        return try {
+            val online = activeOnlineIndex
+            if (online != null) {
+                onlineStreamer.loadOnlinePageBitmap(online, pageIndex, targetWidthPx)
+            } else {
+                val file = activeComicFile ?: return null
+                val archive = activeArchive ?: return null
+                comicRepository.archiveEngine.loadPageBitmap(file, archive, pageIndex, targetWidthPx)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
         }
-        val file = activeComicFile ?: return null
-        val archive = activeArchive ?: return null
-        return comicRepository.archiveEngine.loadPageBitmap(file, archive, pageIndex, targetWidthPx)
     }
 
     suspend fun loadThumbnailBitmap(pageIndex: Int): Bitmap? {
-        val online = activeOnlineIndex
-        if (online != null) {
-            return onlineStreamer.loadOnlinePageBitmap(online, pageIndex, targetWidthPx = 220)
+        return try {
+            val online = activeOnlineIndex
+            if (online != null) {
+                onlineStreamer.loadOnlinePageBitmap(online, pageIndex, targetWidthPx = 220)
+            } else {
+                val file = activeComicFile ?: return null
+                val archive = activeArchive ?: return null
+                comicRepository.archiveEngine.loadThumbnailBitmap(file, archive, pageIndex)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
         }
-        val file = activeComicFile ?: return null
-        val archive = activeArchive ?: return null
-        return comicRepository.archiveEngine.loadThumbnailBitmap(file, archive, pageIndex)
     }
 
     private fun prefetchAround(pageIndex: Int) {
@@ -401,7 +416,7 @@ class ReaderViewModel(
             listOf(pageIndex + 1, pageIndex + 2, pageIndex - 1)
                 .filter { it in 0 until total }
                 .forEach { idx ->
-                    loadPageBitmap(idx, targetWidthPx = 1320)
+                    runCatching { loadPageBitmap(idx, targetWidthPx = 1320) }
                 }
         }
     }

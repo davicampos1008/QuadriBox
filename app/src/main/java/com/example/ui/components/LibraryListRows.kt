@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -61,9 +62,11 @@ import com.example.ui.viewmodel.ComicFranchiseFolder
 fun FranchiseFolderListRow(
     franchise: ComicFranchiseFolder,
     onOpenFranchise: () -> Unit,
+    onDownloadFolderOffline: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isMultiSeries = franchise.hasMultipleSubfolders
+    var menuExpanded by remember { mutableStateOf(false) }
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -176,6 +179,34 @@ fun FranchiseFolderListRow(
                 )
             }
 
+            if (franchise.cloudCount > 0 && onDownloadFolderOffline != null) {
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.testTag("franchise_row_download_menu_${franchise.franchiseName}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CloudDownload,
+                            contentDescription = "Baixar pasta ${franchise.franchiseName}",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Baixar pasta toda (${franchise.cloudCount})") },
+                            leadingIcon = { Icon(Icons.Outlined.CloudDownload, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onDownloadFolderOffline()
+                            }
+                        )
+                    }
+                }
+            }
+
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = "Abrir pasta",
@@ -193,8 +224,10 @@ fun FranchiseFolderListRow(
 fun ComicFolderListRow(
     folder: ComicFolderGroup,
     onOpenFolder: () -> Unit,
+    onDownloadFolderOffline: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -282,6 +315,34 @@ fun ComicFolderListRow(
                 )
             }
 
+            if (folder.cloudCount > 0 && onDownloadFolderOffline != null) {
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.testTag("folder_row_download_menu_${folder.folderName}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CloudDownload,
+                            contentDescription = "Baixar subpasta ${folder.folderName}",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Baixar pasta toda (${folder.cloudCount})") },
+                            leadingIcon = { Icon(Icons.Outlined.CloudDownload, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onDownloadFolderOffline()
+                            }
+                        )
+                    }
+                }
+            }
+
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = "Abrir subpasta",
@@ -304,7 +365,6 @@ fun ComicListRow(
     onToggleFavorite: () -> Unit,
     onSearchCover: () -> Unit,
     onSearchNextVolumes: () -> Unit,
-    onUploadToDrive: () -> Unit,
     onEditDetails: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier
@@ -475,14 +535,6 @@ fun ComicListRow(
                         onClick = {
                             menuExpanded = false
                             onSearchNextVolumes()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Enviar p/ Drive (Pasta)") },
-                        leadingIcon = { Icon(Icons.Default.CloudDownload, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onUploadToDrive()
                         }
                     )
                     DropdownMenuItem(

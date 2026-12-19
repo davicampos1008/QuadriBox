@@ -173,8 +173,8 @@ object FirebaseAuthHelper {
             null
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Auto sign-in skipped: ${e.message}")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Auto sign-in skipped: ${t.message}")
             null
         }
     }
@@ -261,8 +261,8 @@ object FirebaseAuthHelper {
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Erro ao fazer login com Google via Credential Manager", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Erro ao fazer login com Google via Credential Manager", t)
             if (signingDiag.isMismatch) {
                 GoogleSignInOutcome.Error(
                     "O Google recusou o login porque o SHA-1 deste APK (${signingDiag.formatColons(signingDiag.actualSha1Hex)}) não bate com o do Firebase (${signingDiag.formatColons(signingDiag.primaryExpectedSha1Hex)})."
@@ -272,7 +272,7 @@ object FirebaseAuthHelper {
                     " (SHA-1: ${signingDiag.formatColons(it)})"
                 }.orEmpty()
                 GoogleSignInOutcome.Error(
-                    (e.localizedMessage?.takeIf { it.isNotBlank() }
+                    (t.localizedMessage?.takeIf { it.isNotBlank() }
                         ?: "Não foi possível entrar com sua conta Google. Verifique sua conexão e tente novamente.") + sha1Hint
                 )
             }

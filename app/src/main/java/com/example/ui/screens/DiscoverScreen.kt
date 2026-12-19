@@ -19,7 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -371,7 +371,7 @@ fun DiscoverScreen(
                         }
                     }
                 } else {
-                    items(uiState.filteredDownloadableComics, key = { it.id }) { comic ->
+                    itemsIndexed(uiState.filteredDownloadableComics, key = { idx, item -> "dl_${idx}_${item.id}" }) { _, comic ->
                         val savedId = uiState.downloadedExternalIds["ia_${comic.id}"]
                         DownloadableComicRowCard(
                             item = comic,
@@ -598,7 +598,7 @@ fun DiscoverScreen(
                     }
                 }
 
-                items(uiState.repositories, key = { it.id }) { repo ->
+                itemsIndexed(uiState.repositories, key = { idx, repo -> "repo_${idx}_${repo.id}" }) { _, repo ->
                     RepositorySourceCard(
                         repo = repo,
                         searchQuery = uiState.query.trim(),
@@ -645,7 +645,7 @@ fun DiscoverScreen(
                     }
                 }
             } else {
-                items(uiState.catalogItems, key = { it.id }) { catalogItem ->
+                itemsIndexed(uiState.catalogItems, key = { idx, item -> "cat_${idx}_${item.id}" }) { _, catalogItem ->
                     CatalogComicRowCard(
                         item = catalogItem,
                         onFindAndReadInApp = {

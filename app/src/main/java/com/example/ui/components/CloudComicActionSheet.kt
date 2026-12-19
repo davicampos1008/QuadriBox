@@ -167,9 +167,9 @@ fun CloudComicActionSheet(
 
             Text(
                 text = when {
-                    isBundle -> "Este item é um pacote compactado (.${comic.format}). O QuadriBox vai baixar em segundo plano, descompactar automaticamente todas as HQs dentro dele (.CBR, .CBZ, .PDF, .MOBI, .EPUB) e abrir a leitura."
-                    canStreamOnline -> "Esta HQ está catalogada 100% online sem ocupar espaço. Você pode ler página por página online agora ou baixar para ler sem internet."
-                    else -> "Esta HQ está catalogada online sem ocupar memória. Ao abrir, o QuadriBox baixa em segundo plano com barra de progresso no topo e abre assim que terminar."
+                    isBundle -> "Este item é um pacote compactado (.${comic.format}). O QuadriBox vai baixar e descompactar todas as HQs em segundo plano e avisar no topo quando concluir."
+                    canStreamOnline -> "Esta HQ está catalogada 100% online sem ocupar espaço. Você pode ler página por página online agora ou baixar em segundo plano sem interromper sua leitura."
+                    else -> "Esta HQ está catalogada online sem ocupar memória. Ela será baixada em segundo plano e você receberá um aviso no topo com botão Abrir quando terminar."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -197,7 +197,7 @@ fun CloudComicActionSheet(
                 ) {
                     Icon(Icons.Default.CloudDownload, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Baixar para Ler Offline")
+                    Text("Baixar para Ler Offline (2º Plano)")
                 }
             } else {
                 Button(
@@ -214,9 +214,9 @@ fun CloudComicActionSheet(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         if (isBundle) {
-                            "Baixar e Descompactar Todas as HQs"
+                            "Baixar e Descompactar em 2º Plano"
                         } else {
-                            "Baixar em 2º Plano e Abrir (${comic.format})"
+                            "Baixar em 2º Plano (${comic.format})"
                         }
                     )
                 }

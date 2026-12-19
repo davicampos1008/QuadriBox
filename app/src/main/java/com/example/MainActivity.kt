@@ -1,17 +1,40 @@
 package com.example
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -27,6 +50,7 @@ import com.example.ui.viewmodel.DriveViewModel
 import com.example.ui.viewmodel.LibraryViewModel
 import com.example.ui.viewmodel.ReaderViewModel
 import com.example.ui.viewmodel.TrailsViewModel
+import com.example.util.CrashGuard
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
@@ -35,6 +59,7 @@ class MainActivity : ComponentActivity() {
 
     private var incomingUri by mutableStateOf<Uri?>(null)
     private var incomingSharedLink by mutableStateOf<String?>(null)
+    private var incomingOpenComicId by mutableStateOf<Long?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -42,6 +67,7 @@ class MainActivity : ComponentActivity() {
 
         incomingUri = extractIncomingComicUri(intent)
         incomingSharedLink = extractIncomingSharedLink(intent)
+        incomingOpenComicId = extractNotificationOpenComicId(intent)
 
         val app = QuadriBoxApplication.getInstance(applicationContext)
         DownloadNotificationHelper.ensureChannel(applicationContext)
@@ -80,6 +106,9 @@ class MainActivity : ComponentActivity() {
             )
             val settings = loadedSettings ?: ReaderSettings()
             val scope = rememberCoroutineScope()
+            var pendingCrashReport by remember {
+                mutableStateOf(CrashGuard.consumeLastCrashReport(applicationContext))
+            }
             var currentUser by remember {
                 mutableStateOf(FirebaseAuthHelper.currentUserOrNull(applicationContext))
             }
@@ -90,8 +119,10 @@ class MainActivity : ComponentActivity() {
                     val listener = com.google.firebase.auth.FirebaseAuth.AuthStateListener { auth ->
                         currentUser = auth.currentUser
                     }
-                    Firebase.auth.addAuthStateListener(listener)
-                    onDispose { Firebase.auth.removeAuthStateListener(listener) }
+                    runCatching { Firebase.auth.addAuthStateListener(listener) }
+                    onDispose {
+                        runCatching { Firebase.auth.removeAuthStateListener(listener) }
+                    }
                 }
             }
 
@@ -111,7 +142,7 @@ class MainActivity : ComponentActivity() {
                     key(signedInUser.uid) {
                         QuadriBoxApp(
                             currentUser = signedInUser,
-                            firestoreSyncRepository = app.firestoreSyncRepository,
+                            firestoreSyncRepository = app.firestoreSyncRepositoryOrNull,
                             comicRepository = comicRepository,
                             libraryViewModel = libraryViewModel,
                             trailsViewModel = trailsViewModel,
@@ -135,9 +166,79 @@ class MainActivity : ComponentActivity() {
                             incomingFileUri = incomingUri,
                             onConsumedIncomingUri = { incomingUri = null },
                             incomingSharedLink = incomingSharedLink,
-                            onConsumedIncomingLink = { incomingSharedLink = null }
+                            onConsumedIncomingLink = { incomingSharedLink = null },
+                            incomingOpenComicId = incomingOpenComicId,
+                            onConsumedOpenComicId = { incomingOpenComicId = null }
                         )
                     }
+                }
+
+                pendingCrashReport?.let { crash ->
+                    AlertDialog(
+                        onDismissRequest = { pendingCrashReport = null },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        },
+                        title = {
+                            Text("O app fechou na sessão anterior")
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "Registramos o motivo (${crash.formattedTime}) para ajudar a diagnosticar qualquer falha:",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier.heightIn(max = 220.dp)
+                                ) {
+                                    Text(
+                                        text = crash.fullDetails,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(10.dp)
+                                    )
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = { pendingCrashReport = null },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("crash_report_close_button")
+                            ) {
+                                Text("Fechar")
+                            }
+                        },
+                        dismissButton = {
+                            OutlinedButton(
+                                onClick = {
+                                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    clipboard?.setPrimaryClip(
+                                        ClipData.newPlainText("QuadriBox Crash", crash.fullDetails)
+                                    )
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Relatório do erro copiado!",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("crash_report_copy_button")
+                            ) {
+                                Text("Copiar Erro")
+                            }
+                        }
+                    )
                 }
             }
         }
@@ -148,6 +249,12 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         extractIncomingComicUri(intent)?.let { incomingUri = it }
         extractIncomingSharedLink(intent)?.let { incomingSharedLink = it }
+        extractNotificationOpenComicId(intent)?.let { incomingOpenComicId = it }
+    }
+
+    private fun extractNotificationOpenComicId(intent: Intent?): Long? {
+        val comicId = intent?.getLongExtra(DownloadNotificationHelper.EXTRA_OPEN_COMIC_ID, -1L) ?: -1L
+        return comicId.takeIf { it > 0L }
     }
 
     private fun extractIncomingComicUri(intent: Intent?): Uri? {

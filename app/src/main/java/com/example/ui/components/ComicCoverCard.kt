@@ -66,7 +66,6 @@ fun ComicCoverCard(
     onToggleFavorite: () -> Unit,
     onSearchCover: () -> Unit,
     onSearchNextVolumes: () -> Unit,
-    onUploadToDrive: () -> Unit,
     onEditDetails: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier
@@ -318,14 +317,6 @@ fun ComicCoverCard(
                             onClick = {
                                 menuExpanded = false
                                 onSearchNextVolumes()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Enviar p/ Drive (Pasta)") },
-                            leadingIcon = { Icon(Icons.Default.CloudDownload, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onUploadToDrive()
                             }
                         )
                         DropdownMenuItem(

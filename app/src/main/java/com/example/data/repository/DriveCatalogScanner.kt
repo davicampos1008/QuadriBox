@@ -369,7 +369,7 @@ class DriveCatalogScanner(
             if (discoveredFiles.isEmpty()) {
                 throw ComicArchiveException(
                     "Nenhum arquivo CBR, CBZ, PDF, MOBI, EPUB, ZIP ou RAR acessível foi encontrado neste link. " +
-                        "Se a pasta for privada da sua conta, conecte seu Google Drive acima com 1 toque para ler todas as pastas!"
+                        "No Google Drive, abra os 3 pontinhos da pasta → Compartilhar e mude para \"Qualquer pessoa com o link\" antes de copiar!"
                 )
             }
 

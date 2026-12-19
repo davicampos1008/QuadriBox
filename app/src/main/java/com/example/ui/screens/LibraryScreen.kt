@@ -80,7 +80,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,6 +101,7 @@ import com.example.ui.components.ActiveTransfersBanner
 import com.example.ui.components.AndroidPermissionsSheet
 import com.example.ui.components.ComicArtworkCover
 import com.example.ui.components.ComicCoverCard
+import com.example.ui.components.DownsampledDrawableBanner
 import com.example.ui.components.ComicEditBottomSheet
 import com.example.ui.components.ComicFolderCard
 import com.example.ui.components.ComicFolderListRow
@@ -131,6 +131,7 @@ fun LibraryScreen(
     onToggleTheme: () -> Unit,
     onRequestAndroidFolderAccess: () -> Unit = {},
     onOpenComic: (ComicEntity) -> Unit,
+    onDownloadFolderOffline: (folderName: String, comics: List<ComicEntity>) -> Unit = { _, _ -> },
     onPickComicFiles: () -> Unit,
     onGoToDriveTab: () -> Unit,
     onGoToDiscoverTab: (String?) -> Unit
@@ -590,48 +591,73 @@ fun LibraryScreen(
                                 )
                                 .testTag("library_opened_folder_header")
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 8.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                IconButton(
-                                    onClick = viewModel::navigateFolderBack,
-                                    modifier = Modifier.testTag("library_folder_back_button")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                        contentDescription = "Voltar"
-                                    )
-                                }
-                                Icon(
-                                    imageVector = Icons.Default.Folder,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    if (openedFranchise != null && openedFranchise.hasMultipleSubfolders) {
-                                        Text(
-                                            text = "${openedFranchise.franchiseName} ›",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            fontWeight = FontWeight.Bold
+                                    IconButton(
+                                        onClick = viewModel::navigateFolderBack,
+                                        modifier = Modifier.testTag("library_folder_back_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                            contentDescription = "Voltar"
                                         )
                                     }
-                                    Text(
-                                        text = openedSubfolder.folderName,
-                                        style = MaterialTheme.typography.titleLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                    Icon(
+                                        imageVector = Icons.Default.Folder,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
                                     )
-                                    Text(
-                                        text = "${openedSubfolder.totalCount} edição(ões) do 1º ao último • ${openedSubfolder.offlineCount} offline • ${openedSubfolder.cloudCount} nuvem",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        if (openedFranchise != null && openedFranchise.hasMultipleSubfolders) {
+                                            Text(
+                                                text = "${openedFranchise.franchiseName} ›",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Text(
+                                            text = openedSubfolder.folderName,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${openedSubfolder.totalCount} edição(ões) do 1º ao último • ${openedSubfolder.offlineCount} offline • ${openedSubfolder.cloudCount} nuvem",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+
+                                if (openedSubfolder.cloudCount > 0) {
+                                    Button(
+                                        onClick = {
+                                            onDownloadFolderOffline(
+                                                openedSubfolder.folderName,
+                                                openedSubfolder.comics
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 6.dp)
+                                            .height(48.dp)
+                                            .testTag("library_download_subfolder_button")
+                                    ) {
+                                        Icon(Icons.Outlined.CloudDownload, contentDescription = null)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Baixar Pasta Toda (${openedSubfolder.cloudCount})")
+                                    }
                                 }
                             }
                         }
@@ -650,7 +676,6 @@ fun LibraryScreen(
                                 onToggleFavorite = { viewModel.toggleFavorite(comic) },
                                 onSearchCover = { viewModel.openCoverSearch(comic) },
                                 onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
-                                onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
                                 onEditDetails = { viewModel.openEditComic(comic) },
                                 onDelete = { viewModel.deleteComic(comic) }
                             )
@@ -661,7 +686,6 @@ fun LibraryScreen(
                                 onToggleFavorite = { viewModel.toggleFavorite(comic) },
                                 onSearchCover = { viewModel.openCoverSearch(comic) },
                                 onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
-                                onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
                                 onEditDetails = { viewModel.openEditComic(comic) },
                                 onDelete = { viewModel.deleteComic(comic) }
                             )
@@ -681,40 +705,65 @@ fun LibraryScreen(
                                 )
                                 .testTag("library_opened_franchise_header")
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 8.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                IconButton(
-                                    onClick = viewModel::navigateFolderBack,
-                                    modifier = Modifier.testTag("library_franchise_back_button")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
+                                    IconButton(
+                                        onClick = viewModel::navigateFolderBack,
+                                        modifier = Modifier.testTag("library_franchise_back_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                            contentDescription = "Voltar para estante"
+                                        )
+                                    }
                                     Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                        contentDescription = "Voltar para estante"
+                                        imageVector = Icons.Default.FolderCopy,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
                                     )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = openedFranchise.franchiseName,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${openedFranchise.subfolders.size} subpastas de títulos • ${openedFranchise.totalCount} HQs no total",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
-                                Icon(
-                                    imageVector = Icons.Default.FolderCopy,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = openedFranchise.franchiseName,
-                                        style = MaterialTheme.typography.titleLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "${openedFranchise.subfolders.size} subpastas de títulos • ${openedFranchise.totalCount} HQs no total",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+
+                                if (openedFranchise.cloudCount > 0) {
+                                    Button(
+                                        onClick = {
+                                            onDownloadFolderOffline(
+                                                openedFranchise.franchiseName,
+                                                openedFranchise.allComics
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 6.dp)
+                                            .height(48.dp)
+                                            .testTag("library_download_franchise_button")
+                                    ) {
+                                        Icon(Icons.Outlined.CloudDownload, contentDescription = null)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Baixar Pasta Toda (${openedFranchise.cloudCount})")
+                                    }
                                 }
                             }
                         }
@@ -729,12 +778,18 @@ fun LibraryScreen(
                         if (isListMode) {
                             ComicFolderListRow(
                                 folder = subfolder,
-                                onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) }
+                                onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) },
+                                onDownloadFolderOffline = {
+                                    onDownloadFolderOffline(subfolder.folderName, subfolder.comics)
+                                }
                             )
                         } else {
                             ComicFolderCard(
                                 folder = subfolder,
-                                onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) }
+                                onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) },
+                                onDownloadFolderOffline = {
+                                    onDownloadFolderOffline(subfolder.folderName, subfolder.comics)
+                                }
                             )
                         }
                     }
@@ -748,12 +803,18 @@ fun LibraryScreen(
                         if (isListMode) {
                             FranchiseFolderListRow(
                                 franchise = franchise,
-                                onOpenFranchise = { viewModel.openFranchiseFolder(franchise) }
+                                onOpenFranchise = { viewModel.openFranchiseFolder(franchise) },
+                                onDownloadFolderOffline = {
+                                    onDownloadFolderOffline(franchise.franchiseName, franchise.allComics)
+                                }
                             )
                         } else {
                             FranchiseFolderCard(
                                 franchise = franchise,
-                                onOpenFranchise = { viewModel.openFranchiseFolder(franchise) }
+                                onOpenFranchise = { viewModel.openFranchiseFolder(franchise) },
+                                onDownloadFolderOffline = {
+                                    onDownloadFolderOffline(franchise.franchiseName, franchise.allComics)
+                                }
                             )
                         }
                     }
@@ -771,7 +832,6 @@ fun LibraryScreen(
                                 onToggleFavorite = { viewModel.toggleFavorite(comic) },
                                 onSearchCover = { viewModel.openCoverSearch(comic) },
                                 onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
-                                onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
                                 onEditDetails = { viewModel.openEditComic(comic) },
                                 onDelete = { viewModel.deleteComic(comic) }
                             )
@@ -782,7 +842,6 @@ fun LibraryScreen(
                                 onToggleFavorite = { viewModel.toggleFavorite(comic) },
                                 onSearchCover = { viewModel.openCoverSearch(comic) },
                                 onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
-                                onUploadToDrive = { viewModel.uploadComicToDrive(comic) },
                                 onEditDetails = { viewModel.openEditComic(comic) },
                                 onDelete = { viewModel.deleteComic(comic) }
                             )
@@ -1107,10 +1166,9 @@ private fun EmptyLibraryShowcase(
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_empty_shelf_1797429898567),
+                    DownsampledDrawableBanner(
+                        drawableResId = R.drawable.img_empty_shelf_1797429898567,
                         contentDescription = stringResource(R.string.cd_empty_shelf_art),
-                        contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
                     Box(

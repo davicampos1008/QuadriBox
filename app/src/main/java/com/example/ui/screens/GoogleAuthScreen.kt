@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -47,10 +46,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -63,6 +60,7 @@ import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.AppUpdateInfo
 import com.example.data.remote.FirebaseAuthHelper
 import com.example.data.remote.GoogleSignInOutcome
+import com.example.ui.components.DownsampledDrawableBanner
 import com.example.ui.components.UpdateAvailableAlertDialog
 import com.example.ui.components.UpdateCheckerSheet
 import kotlinx.coroutines.delay
@@ -178,10 +176,9 @@ fun GoogleAuthScreen(
                                 .fillMaxWidth()
                                 .aspectRatio(16f / 9f)
                         ) {
-                            Image(
-                                painter = painterResource(id = R.drawable.img_empty_shelf_1797429898567),
+                            DownsampledDrawableBanner(
+                                drawableResId = R.drawable.img_empty_shelf_1797429898567,
                                 contentDescription = stringResource(R.string.cd_empty_shelf_art),
-                                contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
                             Box(

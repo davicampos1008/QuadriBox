@@ -26,7 +26,9 @@ object DownloadNotificationHelper {
     private const val PROGRESS_CHANNEL_DESC = "Progresso na barra superior ao catalogar pastas do Drive, baixar ou descompactar HQs"
 
     const val FOREGROUND_IMPORT_NOTIFICATION_ID = 4201
+    const val DOWNLOAD_COMPLETED_NOTIFICATION_ID = 4202
     const val ACTION_CANCEL_BACKGROUND_IMPORT = "com.example.action.CANCEL_BG_IMPORT"
+    const val EXTRA_OPEN_COMIC_ID = "extra_open_comic_id"
 
     fun hasNotificationPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -115,45 +117,63 @@ object DownloadNotificationHelper {
         context: Context,
         title: String,
         summary: String,
-        isError: Boolean = false
+        isError: Boolean = false,
+        comicId: Long? = null,
+        notificationId: Int? = null
     ) {
         if (!hasNotificationPermission(context)) return
         ensureChannel(context)
 
         val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            if (comicId != null && comicId > 0L) {
+                putExtra(EXTRA_OPEN_COMIC_ID, comicId)
+            }
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            title.hashCode(),
+            (comicId?.toInt() ?: title.hashCode()),
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(if (isError) "Aviso na importação" else title)
             .setContentText(summary)
             .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setOnlyAlertOnce(comicId != null)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
-            .build()
 
-        runCatching {
-            NotificationManagerCompat.from(context).notify(
-                (title.hashCode() and 0x7FFFFFFF).coerceAtLeast(200),
-                notification
+        if (!isError && comicId != null && comicId > 0L) {
+            builder.addAction(
+                android.R.drawable.ic_media_play,
+                "Abrir",
+                pendingIntent
             )
+        }
+
+        val resolvedId = notificationId ?: (title.hashCode() and 0x7FFFFFFF).coerceAtLeast(200)
+        runCatching {
+            NotificationManagerCompat.from(context).notify(resolvedId, builder.build())
         }
     }
 
-    fun notifyComicDownloaded(context: Context, title: String, folderSummary: String) {
+    fun notifyComicDownloaded(
+        context: Context,
+        title: String,
+        folderSummary: String,
+        comicId: Long? = null
+    ) {
         notifyImportCompleted(
             context = context,
-            title = "HQ pronta para ler offline",
-            summary = "$title — $folderSummary",
-            isError = false
+            title = "Download completo: $title",
+            summary = folderSummary,
+            isError = false,
+            comicId = comicId,
+            notificationId = DOWNLOAD_COMPLETED_NOTIFICATION_ID
         )
     }
 }

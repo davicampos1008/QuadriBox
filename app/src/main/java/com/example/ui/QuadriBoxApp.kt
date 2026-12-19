@@ -1,10 +1,7 @@
 package com.example.ui
 
 import android.Manifest
-import android.accounts.AccountManager
-import android.app.Activity
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -46,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -64,18 +62,21 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.R
+import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicEntity
 import com.example.data.local.ReaderPreferences
 import com.example.data.notifications.DownloadNotificationHelper
 import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.AppUpdateInfo
 import com.example.data.remote.FirestoreComicSyncRepository
-import com.example.data.remote.GoogleDriveAuthManager
+import com.example.data.remote.NetworkModule
 import com.example.data.repository.ComicRepository
 import com.example.data.service.BackgroundImportService
 import com.example.data.service.BackgroundImportTask
 import com.example.ui.components.CloudComicActionSheet
+import com.example.ui.components.DownloadCompletedPrompt
 import com.example.ui.components.GlobalBackgroundImportBar
+import com.example.ui.components.GlobalDownloadCompletedBar
 import com.example.ui.components.UpdateAvailableAlertDialog
 import com.example.ui.components.UpdateCheckerSheet
 import com.example.ui.screens.ComicReaderScreen
@@ -153,7 +154,7 @@ private val topDestinations = listOf(
 @Composable
 fun QuadriBoxApp(
     currentUser: FirebaseUser,
-    firestoreSyncRepository: FirestoreComicSyncRepository,
+    firestoreSyncRepository: FirestoreComicSyncRepository?,
     comicRepository: ComicRepository,
     libraryViewModel: LibraryViewModel,
     trailsViewModel: TrailsViewModel,
@@ -169,11 +170,12 @@ fun QuadriBoxApp(
     incomingFileUri: Uri?,
     onConsumedIncomingUri: () -> Unit,
     incomingSharedLink: String?,
-    onConsumedIncomingLink: () -> Unit
+    onConsumedIncomingLink: () -> Unit,
+    incomingOpenComicId: Long? = null,
+    onConsumedOpenComicId: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() }
     val coroutineScope = rememberCoroutineScope()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
@@ -183,13 +185,17 @@ fun QuadriBoxApp(
     val backgroundProgress by BackgroundImportService.progress.collectAsStateWithLifecycle()
 
     var pendingDiscoverQuery by remember { mutableStateOf<String?>(null) }
-    var pendingDriveAuthEmail by remember { mutableStateOf<String?>(null) }
     var selectedCloudComic by remember { mutableStateOf<ComicEntity?>(null) }
+    var completedDownloadPrompt by remember { mutableStateOf<DownloadCompletedPrompt?>(null) }
 
     // Real-time, silent Firebase Firestore bidirectional sync (runs strictly while authenticated via key(uid))
     // 1. Pulls any comics present in Firebase that are missing locally on every launch & in real time (silently, zero UI lag).
     // 2. After receiving the current cloud IDs from the first snapshot, uploads ONLY newly detected local comics not yet in Firebase.
-    LaunchedEffect(currentUser.uid) {
+    LaunchedEffect(currentUser.uid, firestoreSyncRepository) {
+        if (firestoreSyncRepository == null) {
+            libraryViewModel.setCloudSyncStatus("Modo offline • sincronização indisponível")
+            return@LaunchedEffect
+        }
         launch(Dispatchers.IO) {
             runCatching { firestoreSyncRepository.upsertUserProfile(currentUser) }
         }
@@ -228,7 +234,7 @@ fun QuadriBoxApp(
                 }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             libraryViewModel.setCloudSyncStatus("Modo offline • sincroniza ao reconectar")
         }
     }
@@ -290,18 +296,35 @@ fun QuadriBoxApp(
         }
     }
 
-    // Listen to background service completions (shows toast + auto-opens on-demand comic when ready!)
+    // Listen to background completions: NEVER auto-open the reader; show top Abrir/Não prompt instead
     LaunchedEffect(Unit) {
         BackgroundImportService.outcomes.collect { outcome ->
-            Toast.makeText(
-                context,
-                outcome.message,
-                if (outcome.isError) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
-            ).show()
-            outcome.openComicId?.let { readyComicId ->
-                navController.navigate(QuadriBoxRoutes.readerRoute(readyComicId))
+            val readyId = outcome.readyComicId
+            if (readyId != null && !outcome.isError) {
+                val title = outcome.readyComicTitle?.takeIf { it.isNotBlank() } ?: "HQ pronta para ler"
+                completedDownloadPrompt = DownloadCompletedPrompt(
+                    comicId = readyId,
+                    title = title,
+                    completedCount = (completedDownloadPrompt?.completedCount ?: 0) + 1
+                )
+            } else {
+                Toast.makeText(
+                    context,
+                    outcome.message,
+                    if (outcome.isError) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                ).show()
             }
         }
+    }
+
+    // Only open a downloaded comic automatically if the user explicitly tapped "Abrir" in Android notification
+    LaunchedEffect(incomingOpenComicId) {
+        val targetId = incomingOpenComicId ?: return@LaunchedEffect
+        if (targetId > 0L) {
+            completedDownloadPrompt = null
+            navController.navigate(QuadriBoxRoutes.readerRoute(targetId))
+        }
+        onConsumedOpenComicId()
     }
 
     val openInstalledGoogleDriveApp: () -> Unit = {
@@ -312,7 +335,7 @@ fun QuadriBoxApp(
                 context.startActivity(driveIntent)
                 Toast.makeText(
                     context,
-                    "No app do Google Drive, toque em Compartilhar → QuadriBox na pasta ou HQ!",
+                    "No Drive, copie o link da pasta (libere para 'Qualquer pessoa com o link') e cole aqui no QuadriBox!",
                     Toast.LENGTH_LONG
                 ).show()
             }.onFailure {
@@ -322,88 +345,7 @@ fun QuadriBoxApp(
             runCatching {
                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://drive.google.com")))
             }.onFailure {
-                Toast.makeText(context, "Instale ou abra o app do Google Drive para compartilhar suas HQs.", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    val notifyUseInstalledDriveApp: (String?) -> Unit = { reason ->
-        driveViewModel.reportError(
-            reason?.takeIf { it.isNotBlank() }
-                ?: "Dica: toque em \"Abrir App do Google Drive\" acima e use Compartilhar → QuadriBox em qualquer pasta ou HQ!"
-        )
-    }
-
-    // Native In-App Google Drive OAuth2 Consent Launcher (never opens confusing OAuth Playground)
-    val googleDriveConsentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartIntentSenderForResult()
-    ) { result ->
-        val hostActivity = activity
-        if (hostActivity == null) {
-            notifyUseInstalledDriveApp(null)
-            return@rememberLauncherForActivityResult
-        }
-        GoogleDriveAuthManager.handleConsentResult(
-            activity = hostActivity,
-            resultCode = result.resultCode,
-            data = result.data,
-            pendingEmail = pendingDriveAuthEmail,
-            onAuthorized = { accessToken, email ->
-                driveViewModel.onGoogleAccountAuthorized(email ?: pendingDriveAuthEmail, accessToken)
-                pendingDriveAuthEmail = null
-            },
-            onNeedsBrowserFallback = { reason, _ ->
-                pendingDriveAuthEmail = null
-                notifyUseInstalledDriveApp(reason)
-            }
-        )
-    }
-
-    val startDriveAuthorizationForEmail: (String?) -> Unit = { email ->
-        pendingDriveAuthEmail = email
-        GoogleDriveAuthManager.authorizeDriveAccount(
-            context = context,
-            accountEmail = email,
-            onAuthorized = { accessToken, resolvedEmail ->
-                driveViewModel.onGoogleAccountAuthorized(resolvedEmail ?: email, accessToken)
-                pendingDriveAuthEmail = null
-            },
-            onNeedsConsent = { intentSenderRequest, resolvedEmail ->
-                pendingDriveAuthEmail = resolvedEmail ?: email
-                runCatching {
-                    googleDriveConsentLauncher.launch(intentSenderRequest)
-                }.onFailure {
-                    pendingDriveAuthEmail = null
-                    notifyUseInstalledDriveApp(null)
-                }
-            },
-            onNeedsBrowserFallback = { reason, _ ->
-                pendingDriveAuthEmail = null
-                notifyUseInstalledDriveApp(reason)
-            }
-        )
-    }
-
-    // Native Android Google Account Picker (lets user pick any Google account OR add a new one)
-    val googleAccountPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val chosenEmail = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
-            startDriveAuthorizationForEmail(chosenEmail)
-        }
-    }
-
-    val authorizeGoogleDriveInApp: (String?) -> Unit = { specificEmail ->
-        if (!specificEmail.isNullOrBlank()) {
-            startDriveAuthorizationForEmail(specificEmail)
-        } else {
-            runCatching {
-                googleAccountPickerLauncher.launch(
-                    GoogleDriveAuthManager.createChooseGoogleAccountIntent()
-                )
-            }.onFailure {
-                startDriveAuthorizationForEmail(null)
+                Toast.makeText(context, "Instale ou abra o Google Drive para copiar o link da sua pasta.", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -623,6 +565,28 @@ fun QuadriBoxApp(
                                     onToggleTheme = onToggleTheme,
                                     onRequestAndroidFolderAccess = { androidDestFolderPicker.launch(null) },
                                     onOpenComic = openComicOrCloud,
+                                    onDownloadFolderOffline = { folderName, comics ->
+                                        val cloudComics = comics
+                                            .filter { it.isCloudOnly }
+                                            .sortedWith { a, b ->
+                                                val cmp = ComicMetadataParser.extractSortableIssueNumber(a.title, a.volumeNumber)
+                                                    .compareTo(ComicMetadataParser.extractSortableIssueNumber(b.title, b.volumeNumber))
+                                                if (cmp != 0) cmp else ComicMetadataParser.naturalCompare(a.title, b.title)
+                                            }
+                                        if (cloudComics.isNotEmpty()) {
+                                            val tasks = cloudComics.map { comic ->
+                                                BackgroundImportTask.DownloadOrUnpackCloudComic(
+                                                    comicId = comic.id,
+                                                    comicTitle = comic.title,
+                                                    openWhenReady = false
+                                                )
+                                            }
+                                            BackgroundImportService.enqueueBatch(context, tasks)
+                                            libraryViewModel.showMessage(
+                                                "Baixando ${cloudComics.size} HQ(s) de \"$folderName\" em 2º plano…"
+                                            )
+                                        }
+                                    },
                                     onPickComicFiles = launchComicPicker,
                                     onGoToDriveTab = { navigateTopLevel(QuadriBoxRoutes.ROUTE_DRIVE) },
                                     onGoToDiscoverTab = { query ->
@@ -649,13 +613,11 @@ fun QuadriBoxApp(
                             composable(QuadriBoxRoutes.ROUTE_DRIVE) {
                                 DriveHubScreen(
                                     viewModel = driveViewModel,
-                                    onAuthorizeGoogleAccount = authorizeGoogleDriveInApp,
                                     onOpenInstalledDriveApp = openInstalledGoogleDriveApp,
                                     onPickFromDriveDocuments = launchComicPicker,
                                     onPickFolderTree = { folderTreePicker.launch(null) },
                                     onPickAndroidDestinationFolder = { androidDestFolderPicker.launch(null) },
-                                    onOpenComicOrCloud = openComicOrCloud,
-                                    onOpenOnlineStream = openOnlineStream
+                                    onOpenComicOrCloud = openComicOrCloud
                                 )
                             }
 
@@ -718,6 +680,24 @@ fun QuadriBoxApp(
                 }
             }
         }
+
+        // Top Download Complete Banner with explicit "Abrir" and "Não" choices (never interrupts reading)
+        GlobalDownloadCompletedBar(
+            prompt = completedDownloadPrompt,
+            onOpen = { targetComicId ->
+                completedDownloadPrompt = null
+                navController.navigate(QuadriBoxRoutes.readerRoute(targetComicId)) {
+                    when {
+                        currentRoute?.startsWith("reader/") == true ->
+                            popUpTo(QuadriBoxRoutes.ROUTE_READER) { inclusive = true }
+                        currentRoute == QuadriBoxRoutes.ROUTE_ONLINE_READER ->
+                            popUpTo(QuadriBoxRoutes.ROUTE_ONLINE_READER) { inclusive = true }
+                    }
+                }
+            },
+            onDismiss = { completedDownloadPrompt = null },
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
     }
 
     // Automatic Update Alert Dialog whenever silent 5s poll detects a newer GitHub version (never interrupts reader)
@@ -732,9 +712,15 @@ fun QuadriBoxApp(
             updateInfo = latestUpdate,
             onUpdateNow = { targetUrl ->
                 dismissedPromptVersionCode = latestUpdate.remoteVersionCode
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))
-                runCatching { context.startActivity(intent) }.onFailure {
-                    Toast.makeText(context, "Não foi possível abrir o download no navegador.", Toast.LENGTH_SHORT).show()
+                if (NetworkModule.isSafeHttpsUrl(targetUrl)) {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { context.startActivity(intent) }.onFailure {
+                        Toast.makeText(context, "Não foi possível abrir o download no navegador.", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    Toast.makeText(context, "Link de atualização inválido.", Toast.LENGTH_SHORT).show()
                 }
             },
             onDismissLater = {
@@ -762,9 +748,15 @@ fun QuadriBoxApp(
                 }
             },
             onOpenReleaseInBrowser = { releaseUrl ->
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl))
-                runCatching { context.startActivity(intent) }.onFailure {
-                    Toast.makeText(context, "Não foi possível abrir o GitHub no navegador.", Toast.LENGTH_SHORT).show()
+                if (NetworkModule.isSafeHttpsUrl(releaseUrl)) {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { context.startActivity(intent) }.onFailure {
+                        Toast.makeText(context, "Não foi possível abrir o GitHub no navegador.", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    Toast.makeText(context, "Link do GitHub inválido.", Toast.LENGTH_SHORT).show()
                 }
             },
             onDismiss = { showUpdateSheet = false }
@@ -799,17 +791,16 @@ fun QuadriBoxApp(
                     BackgroundImportTask.DownloadOrUnpackCloudComic(
                         comicId = cloudComic.id,
                         comicTitle = cloudComic.title,
-                        openWhenReady = true
+                        openWhenReady = false
                     )
                 )
+                Toast.makeText(
+                    context,
+                    "Baixando \"${cloudComic.title}\" em 2º plano…",
+                    Toast.LENGTH_SHORT
+                ).show()
             },
             onDismiss = { selectedCloudComic = null }
         )
     }
-}
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
 }

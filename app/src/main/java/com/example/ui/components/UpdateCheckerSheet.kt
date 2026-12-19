@@ -159,7 +159,7 @@ fun UpdateCheckerSheet(
             }
 
             Text(
-                text = "Suas HQs, capas, pastas e progresso sincronizam automaticamente pela nuvem sem precisar baixar um novo APK. Atualize o APK apenas quando houver novidades no app.",
+                text = "O QuadriBox verifica todas as versões publicadas no GitHub e puxa sempre a última versão disponível. Suas HQs, capas, pastas e progresso sincronizam automaticamente na nuvem.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -191,7 +191,7 @@ fun UpdateCheckerSheet(
                             )
                             Text(
                                 text = if (updateInfo.hasUpdate) {
-                                    "Nova versão disponível: v${updateInfo.remoteVersionName} (Build ${updateInfo.remoteVersionCode})"
+                                    "Última versão disponível: v${updateInfo.remoteVersionName} (Build ${updateInfo.remoteVersionCode})"
                                 } else {
                                     "Você já está na última versão (v${updateInfo.currentVersionName})"
                                 },
@@ -251,7 +251,7 @@ fun UpdateCheckerSheet(
                             Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                if (updateInfo.hasUpdate) "Baixar APK v${updateInfo.remoteVersionName} Direto" else "Abrir Release no GitHub"
+                                if (updateInfo.hasUpdate) "Baixar Última Versão (v${updateInfo.remoteVersionName})" else "Abrir Release no GitHub"
                             )
                         }
 

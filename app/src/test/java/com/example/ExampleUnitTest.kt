@@ -4,9 +4,15 @@ import com.example.data.archive.ComicMetadataParser
 import com.example.data.archive.NaturalOrderComparator
 import com.example.data.archive.SmartFolderMatcher
 import com.example.data.local.ComicEntity
+import com.example.data.remote.ApkAssetCandidate
 import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.NetworkModule
+import com.example.data.remote.ReleaseCandidate
 import com.example.ui.components.isLikelyBrokenDriveArchiveThumb
+import com.example.ui.viewmodel.ComicFolderGroup
+import com.example.ui.viewmodel.LibrarySort
+import com.example.ui.viewmodel.LibraryViewModel
+import com.example.util.CrashGuard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -253,5 +259,95 @@ class ExampleUnitTest {
         assertEquals(2, assignments[17L]?.volumeNumber)
         assertEquals("Batman", assignments[18L]?.folderName)
         assertEquals(1, assignments[18L]?.volumeNumber)
+    }
+
+    @Test
+    fun franchiseFolderBuilder_deduplicatesMixedCaseDynamicPrefixesWithoutKeyCollision() {
+        val c1 = ComicEntity(id = 1L, title = "Saga Cósmica: Parte 1", seriesName = "Saga Cósmica", format = "CBZ", filePath = "")
+        val c2 = ComicEntity(id = 2L, title = "SAGA CÓSMICA: Parte 2", seriesName = "SAGA CÓSMICA", format = "CBZ", filePath = "")
+        val subfolders = listOf(
+            ComicFolderGroup("Saga Cósmica: Parte 1", listOf(c1), c1, 1, 0, 1, 0, 0f),
+            ComicFolderGroup("SAGA CÓSMICA: Parte 2", listOf(c2), c2, 1, 0, 1, 0, 0f)
+        )
+
+        val franchises = LibraryViewModel.buildFranchiseFolders(subfolders, LibrarySort.TITLE)
+        assertEquals(1, franchises.size)
+        assertEquals(2, franchises.first().subfolders.size)
+        assertEquals(
+            franchises.map { it.franchiseName.lowercase() }.distinct().size,
+            franchises.size
+        )
+    }
+
+    @Test
+    fun crashGuard_formatsSummaryAndDeviceStackTraceCleanly() {
+        val root = IllegalArgumentException("Key \"franchise_saga\" was already used.")
+        val wrapped = RuntimeException("Compose layout failure", root)
+        val (summary, details) = CrashGuard.buildCrashSummaryAndDetails(
+            threadName = "main",
+            throwable = wrapped,
+            appVersionName = "1.5",
+            appVersionCode = 105,
+            deviceLabel = "TabletTest (Android 14 / SDK 34)"
+        )
+        assertTrue(summary.contains("IllegalArgumentException"))
+        assertTrue(summary.contains("Key \"franchise_saga\" was already used."))
+        assertTrue(details.contains("QuadriBox v1.5 (Build 105)"))
+        assertTrue(details.contains("TabletTest (Android 14 / SDK 34)"))
+    }
+
+    @Test
+    fun updateChecker_alwaysPicksHighestVersionAcrossMultipleReleasesAndApks() {
+        val candidates = listOf(
+            ReleaseCandidate(
+                versionCode = 104,
+                versionName = "1.4",
+                publishedAtIso = "2026-12-17T10:00:00Z",
+                htmlUrl = "https://github.com/davicampos1008/QuadriBox/releases/tag/v1.4",
+                directApkUrl = "https://github.com/davicampos1008/QuadriBox/releases/download/v1.4/QuadriBox-1.4.apk"
+            ),
+            ReleaseCandidate(
+                versionCode = 108,
+                versionName = "1.8",
+                publishedAtIso = "2026-12-19T08:00:00Z",
+                htmlUrl = "https://github.com/davicampos1008/QuadriBox/releases/tag/v1.8",
+                directApkUrl = "https://github.com/davicampos1008/QuadriBox/releases/download/v1.8/QuadriBox-1.8.apk"
+            ),
+            ReleaseCandidate(
+                versionCode = 106,
+                versionName = "1.6",
+                publishedAtIso = "2026-12-18T12:00:00Z",
+                htmlUrl = "https://github.com/davicampos1008/QuadriBox/releases/tag/latest-apk",
+                directApkUrl = "https://github.com/davicampos1008/QuadriBox/releases/download/latest-apk/QuadriBox-Android.apk"
+            )
+        )
+        val winner = AppUpdateChecker.pickLatestReleaseCandidate(candidates)!!
+        assertEquals(108, winner.versionCode)
+        assertEquals("1.8", winner.versionName)
+        assertTrue(AppUpdateChecker.isCandidateNewerThanInstalled(winner, 106, "1.6"))
+
+        // Semantic version fallback even when release notes lack numeric versionCode
+        val tagOnlyNewer = ReleaseCandidate(
+            versionCode = 0,
+            versionName = "2.0.0",
+            publishedAtIso = "2026-12-19T09:00:00Z",
+            htmlUrl = "https://github.com/davicampos1008/QuadriBox/releases/tag/v2.0.0"
+        )
+        val bestOverall = AppUpdateChecker.pickLatestReleaseCandidate(candidates + tagOnlyNewer)!!
+        assertEquals("2.0.0", bestOverall.versionName)
+        assertTrue(AppUpdateChecker.isCandidateNewerThanInstalled(bestOverall, 108, "1.8"))
+
+        // Multi-APK asset selection skips debug builds and chooses highest release APK
+        val bestApk = AppUpdateChecker.pickBestApkAssetUrl(
+            listOf(
+                ApkAssetCandidate("app-debug-2.0.apk", "https://github.com/davicampos1008/QuadriBox/releases/download/v1.8/app-debug-2.0.apk"),
+                ApkAssetCandidate("QuadriBox-v1.5.apk", "https://github.com/davicampos1008/QuadriBox/releases/download/v1.8/QuadriBox-v1.5.apk"),
+                ApkAssetCandidate("QuadriBox-v1.8-universal.apk", "https://github.com/davicampos1008/QuadriBox/releases/download/v1.8/QuadriBox-v1.8-universal.apk")
+            )
+        )
+        assertEquals(
+            "https://github.com/davicampos1008/QuadriBox/releases/download/v1.8/QuadriBox-v1.8-universal.apk",
+            bestApk
+        )
     }
 }

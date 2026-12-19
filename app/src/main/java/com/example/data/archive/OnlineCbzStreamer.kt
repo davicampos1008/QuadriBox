@@ -127,6 +127,33 @@ class OnlineCbzStreamer {
         bitmap
     }
 
+    /**
+     * Silently extracts a cover Bitmap directly from pages 1..[maxPagesToTry] of a remote CBZ/ZIP
+     * archive using HTTP Range requests (never downloading the entire archive).
+     */
+    suspend fun extractRemoteCoverBitmap(
+        archiveUrl: String,
+        authHeader: String? = null,
+        maxPagesToTry: Int = 5,
+        targetWidthPx: Int = 460
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        if (!NetworkModule.isSafeHttpsUrl(archiveUrl)) return@withContext null
+        val rangeZip = runCatching { indexRemoteZipViaRange(archiveUrl, authHeader) }.getOrNull()
+            ?: return@withContext null
+        val candidates = rangeZip.entries.take(maxPagesToTry.coerceIn(1, 5))
+        for (entry in candidates) {
+            val bytes = runCatching {
+                fetchZipEntryBytes(rangeZip.url, rangeZip.authHeader, entry)
+            }.getOrNull() ?: continue
+            val bitmap = decodeDownsampledBytes(bytes, targetWidthPx)
+            if (bitmap != null && bitmap.width >= 32 && bitmap.height >= 32) {
+                return@withContext bitmap
+            }
+            bitmap?.recycle()
+        }
+        null
+    }
+
     fun clearCache() {
         streamCache.evictAll()
     }
@@ -140,6 +167,8 @@ class OnlineCbzStreamer {
             .build()
 
         val totalLength: Long = NetworkModule.okHttpClient.newCall(probeReq).execute().use { resp ->
+            val contentType = resp.header("Content-Type").orEmpty().lowercase()
+            if (contentType.contains("text/html")) return null
             if (resp.code != 206) return null
             val contentRange = resp.header("Content-Range") ?: return null
             // Format: bytes 0-1/12345678

@@ -153,6 +153,34 @@ fun ComicArtworkCover(
     )
 }
 
+/**
+ * Decodes large pre-bundled hero drawables asynchronously via Coil at RGB_565 and bounded
+ * dimensions so low-RAM tablets never allocate 30+ MB uncompressed ARGB_8888 bitmaps on the UI thread.
+ */
+@Composable
+fun DownsampledDrawableBanner(
+    @androidx.annotation.DrawableRes drawableResId: Int,
+    contentDescription: String?,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val request = remember(context, drawableResId) {
+        ImageRequest.Builder(context)
+            .data(drawableResId)
+            .size(Size(1280, 720))
+            .precision(Precision.INEXACT)
+            .bitmapConfig(Bitmap.Config.RGB_565)
+            .crossfade(false)
+            .build()
+    }
+    AsyncImage(
+        model = request,
+        contentDescription = contentDescription,
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+    )
+}
+
 internal fun isLikelyBrokenDriveArchiveThumb(url: String, format: String): Boolean {
     val lowerUrl = url.lowercase()
     val lowerFmt = format.lowercase()

@@ -167,7 +167,7 @@ fun AndroidPermissionsSheet(
             PermissionStatusCard(
                 icon = Icons.Default.Public,
                 title = "Internet, Capas, Trilhas e Streaming",
-                subtitle = "Acesso à rede ativo para buscar campanhas, baixar capas, ler online e sincronizar Google Drive.",
+                subtitle = "Acesso à rede ativo para buscar campanhas, baixar capas, ler online e sincronizar na nuvem.",
                 isGranted = true,
                 actionLabel = null,
                 actionTestTag = "permissions_network_status",

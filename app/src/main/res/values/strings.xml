@@ -8,13 +8,13 @@
     <string name="library_subtitle">Nuvem + Offline • CBR, CBZ, PDF, MOBI, EPUB</string>
     <string name="library_search_hint">Buscar por título, série, pasta ou autor…</string>
     <string name="library_empty_title">Sua estante de HQs está pronta</string>
-    <string name="library_empty_subtitle">Conecte suas contas do Google Drive para catalogar pastas inteiras online (0 MB), descompacte pacotes ZIP/RAR ou importe CBR, CBZ, PDF, MOBI e EPUB.</string>
+    <string name="library_empty_subtitle">Abra o Google Drive e cole o link da pasta (0 MB), descompacte pacotes ZIP/RAR ou importe CBR, CBZ, PDF, MOBI e EPUB.</string>
     <string name="action_import_files">Importar CBR / CBZ / PDF / MOBI / ZIP</string>
     <string name="action_explore_comics">Explorar na Internet</string>
     <string name="action_open_drive">Puxar do Google Drive</string>
     <string name="action_continue_reading">Continuar leitura</string>
     <string name="drive_title">Google Drive</string>
-    <string name="drive_subtitle">Acesse múltiplas contas e catalogue pastas online sem ocupar memória</string>
+    <string name="drive_subtitle">Abra o Drive, copie o link da pasta e puxe todos os itens online sem ocupar memória</string>
     <string name="discover_title">Explorar e Capas</string>
     <string name="discover_subtitle">Pesquise capas, próximos volumes e HQs abertas</string>
     <string name="reader_back">Voltar para biblioteca</string>

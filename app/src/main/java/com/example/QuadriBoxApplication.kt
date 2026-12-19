@@ -13,6 +13,7 @@ import com.example.data.remote.FirestoreComicSyncRepository
 import com.example.data.repository.ComicRepository
 import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.TrailDiscoveryRepository
+import com.example.util.CrashGuard
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
 import java.io.File
@@ -56,21 +57,22 @@ class QuadriBoxApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        CrashGuard.install(this)
         instance = this
-        DownloadNotificationHelper.ensureChannel(this)
+        runCatching { DownloadNotificationHelper.ensureChannel(this) }
     }
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.25)
+                    .maxSizePercent(0.18)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(File(cacheDir, "coil_covers_cache"))
-                    .maxSizeBytes(80L * 1024L * 1024L)
+                    .maxSizeBytes(64L * 1024L * 1024L)
                     .build()
             }
             .allowRgb565(true)

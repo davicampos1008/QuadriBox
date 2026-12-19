@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -10,6 +11,7 @@ import com.example.data.archive.ComicArchiveException
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.archive.ComicUnpacker
 import com.example.data.archive.DetectedArchiveFormat
+import com.example.data.archive.OnlineCbzStreamer
 import com.example.data.archive.SmartFolderMatcher
 import com.example.data.local.ComicDao
 import com.example.data.local.ComicEntity
@@ -22,6 +24,7 @@ import com.example.data.remote.DriveFileDto
 import com.example.data.remote.FirestoreComicSyncRepository
 import com.example.data.remote.NetworkModule
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,6 +32,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
@@ -69,6 +73,7 @@ class ComicRepository(
     private val firestoreSyncRepository: FirestoreComicSyncRepository? = null
 ) {
     private val smartStorage = SmartStorageManager(context)
+    private val remoteStreamer = OnlineCbzStreamer()
     private val driveScanner = DriveCatalogScanner(
         comicDao = comicDao,
         onComicCataloged = { comic ->
@@ -360,7 +365,8 @@ class ComicRepository(
         scanAndSyncExistingComicsToCloud(forceFullUpload = true)
     }
 
-    private val attemptedAutoCoverSeriesKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val attemptedAutoCoverComicIds = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
+    private val seriesCatalogCoverCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val isEnrichingCovers = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private fun hasValidLocalCoverFile(coverPath: String?): Boolean {
@@ -374,14 +380,58 @@ class ComicRepository(
             format.lowercase() in setOf("cbz", "cbr", "zip", "rar", "mobi", "epub")
     }
 
+    private fun resolveRemoteArchiveUrlAndAuth(comic: ComicEntity): Pair<String, String?>? {
+        val url = comic.remoteUrl?.takeIf { NetworkModule.isSafeHttpsUrl(it) }
+            ?: comic.driveFileId?.let { id ->
+                if (comic.isDriveAuthRequired) {
+                    "https://www.googleapis.com/drive/v3/files/$id?alt=media"
+                } else {
+                    "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+                }
+            }
+            ?: return null
+
+        val authHeader = if (comic.isDriveAuthRequired) {
+            val token = getDriveTokenForAccount(comic.driveAccountEmail)
+            if (token.isBlank()) return null
+            "Bearer $token"
+        } else {
+            val token = getDriveTokenForAccount(comic.driveAccountEmail)
+            if (token.isNotBlank() && url.contains("googleapis.com")) "Bearer $token" else null
+        }
+        return url to authHeader
+    }
+
+    private fun saveBitmapAsLocalCover(bitmap: Bitmap): String? {
+        return try {
+            val coverFile = File(archiveEngine.coversDir, "cover_ext_${UUID.randomUUID()}.jpg")
+            FileOutputStream(coverFile).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out)
+            }
+            if (coverFile.exists() && coverFile.length() > 128L) {
+                coverFile.absolutePath
+            } else {
+                coverFile.delete()
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+    }
+
     /**
-     * Automatically ensures every smart folder gets Volume 1's (or Volume 0's) real cover in
-     * quiet background batches without blocking the UI thread or skipping unvisited series.
-     * Returns the number of local extractions + online series lookups processed in this pass.
+     * Silently detects comics missing a local cover and extracts Page 1 (falling back through
+     * Pages 2..5 if needed) in quiet, throttled background batches so UI scrolling & reading
+     * stay completely lag-free.
+     * - Offline comics extract directly from CBZ/CBR/PDF/MOBI/EPUB (pages 1..5).
+     * - Online CBZ/ZIP comics extract pages 1..5 via HTTP Range without downloading the archive,
+     *   falling back to valid thumbnails / catalog lookup / Volume 1 folder cover propagation.
      */
     suspend fun enrichMissingCoversAutomatically(
         discoveryRepository: DiscoveryRepository,
-        maxSeriesPerPass: Int = 12
+        maxSeriesPerPass: Int = 6
     ): Int = withContext(Dispatchers.IO) {
         if (!isEnrichingCovers.compareAndSet(false, true)) return@withContext 0
         try {
@@ -392,25 +442,33 @@ class ComicRepository(
                 allComics.map { it.id to it.title }
             )
 
-            // Step 1: Extract real covers directly from offline local archives (zero network)
-            val workingComics = ArrayList<ComicEntity>(allComics.size)
+            // Step 1: Extract pages 1..5 silently from offline archives (bounded per pass so app stays snappy)
+            val workingMap = allComics.associateBy { it.id }.toMutableMap()
             val localExtractedUpdates = mutableListOf<ComicEntity>()
+            val offlineBatchLimit = 6
+            var offlineProcessed = 0
             for (comic in allComics) {
-                if (!hasValidLocalCoverFile(comic.coverPath) && !comic.isCloudOnly && comic.filePath.isNotBlank()) {
+                if (offlineProcessed >= offlineBatchLimit) break
+                if (!hasValidLocalCoverFile(comic.coverPath) &&
+                    !comic.isCloudOnly &&
+                    comic.filePath.isNotBlank() &&
+                    comic.id !in attemptedAutoCoverComicIds
+                ) {
                     val localFile = File(comic.filePath)
                     if (localFile.exists()) {
+                        attemptedAutoCoverComicIds.add(comic.id)
+                        offlineProcessed++
                         val extracted = runCatching { archiveEngine.extractCoverImage(localFile) }.getOrNull()
                         val newPath = extracted?.first
                         if (!newPath.isNullOrBlank()) {
                             val pages = extracted.second.takeIf { it > 0 } ?: comic.totalPages
                             val updated = comic.copy(coverPath = newPath, totalPages = pages)
                             localExtractedUpdates.add(updated)
-                            workingComics.add(updated)
-                            continue
+                            workingMap[comic.id] = updated
                         }
+                        yield()
                     }
                 }
-                workingComics.add(comic)
             }
             if (localExtractedUpdates.isNotEmpty()) {
                 comicDao.updateComics(localExtractedUpdates)
@@ -424,7 +482,8 @@ class ComicRepository(
                 assignments[comic.id]?.volumeNumber?.takeIf { it >= 0 }
                     ?: ComicMetadataParser.extractSortableIssueNumber(comic.title, comic.volumeNumber)
 
-            // Step 2: Group ALL comics by their clean varying-number folder and sort strictly ascending (0, 1, 2, ..., N)
+            // Step 2: Group ALL comics by clean folder sorted 0/1..N so Volume 1 gets priority
+            val workingComics = workingMap.values.toList()
             val folders = workingComics
                 .groupBy { resolveFolderName(it).lowercase() }
                 .values
@@ -439,111 +498,164 @@ class ComicRepository(
                     displayName to ordered
                 }
 
-            val siblingBatchUpdates = mutableListOf<ComicEntity>()
-            val foldersNeedingFirstVolumeCover = mutableListOf<Pair<String, List<ComicEntity>>>()
-
+            // Build prioritized queue of coverless cloud comics (Volume 1 of each folder first, then remaining volumes)
+            val prioritizedCloudCandidates = mutableListOf<Pair<String, ComicEntity>>()
             for ((displayName, orderedGroup) in folders) {
-                val firstVolume = orderedGroup.first()
-                if (hasValidLocalCoverFile(firstVolume.coverPath)) {
-                    // First volume already has a real local cover: share it with any coverless siblings in the folder!
-                    for (sibling in orderedGroup.drop(1)) {
-                        if (!hasValidLocalCoverFile(sibling.coverPath)) {
-                            siblingBatchUpdates.add(
-                                sibling.copy(
-                                    coverPath = firstVolume.coverPath,
-                                    thumbnailUrl = sibling.thumbnailUrl?.takeIf {
-                                        it.startsWith("https://", ignoreCase = true) &&
-                                            !isBrokenDriveArchiveThumbnail(it, sibling.format)
-                                    } ?: firstVolume.thumbnailUrl
-                                )
-                            )
-                        }
-                    }
-                } else {
-                    val folderKey = displayName.lowercase()
-                    if (folderKey !in attemptedAutoCoverSeriesKeys &&
-                        displayName.isNotBlank() &&
-                        !displayName.equals("Avulsos", ignoreCase = true)
+                val firstMissing = orderedGroup.firstOrNull {
+                    it.isCloudOnly && !hasValidLocalCoverFile(it.coverPath) && it.id !in attemptedAutoCoverComicIds
+                }
+                if (firstMissing != null) {
+                    prioritizedCloudCandidates.add(displayName to firstMissing)
+                }
+            }
+            val alreadyQueuedIds = prioritizedCloudCandidates.map { it.second.id }.toMutableSet()
+            for ((displayName, orderedGroup) in folders) {
+                for (comic in orderedGroup) {
+                    if (comic.isCloudOnly &&
+                        !hasValidLocalCoverFile(comic.coverPath) &&
+                        comic.id !in attemptedAutoCoverComicIds &&
+                        alreadyQueuedIds.add(comic.id)
                     ) {
-                        foldersNeedingFirstVolumeCover.add(displayName to orderedGroup)
+                        prioritizedCloudCandidates.add(displayName to comic)
                     }
                 }
             }
 
-            // Step 3: Fetch Volume 1's cover online ONLY for folders visited in THIS pass (never skip unvisited folders!)
-            var seriesProcessedThisPass = 0
-            for ((displayName, orderedGroup) in foldersNeedingFirstVolumeCover) {
-                if (seriesProcessedThisPass >= maxSeriesPerPass) break
-                val folderKey = displayName.lowercase()
-                if (!attemptedAutoCoverSeriesKeys.add(folderKey)) continue
-                seriesProcessedThisPass++
+            // Step 3: Quietly resolve up to maxSeriesPerPass cloud comics from Pages 1..5 / Thumbnail / Catalog
+            var cloudProcessed = 0
+            for ((displayName, comic) in prioritizedCloudCandidates) {
+                if (cloudProcessed >= maxSeriesPerPass) break
+                if (!attemptedAutoCoverComicIds.add(comic.id)) continue
+                cloudProcessed++
 
-                val firstVolume = orderedGroup.first()
                 var appliedLocalPath: String? = null
-                var appliedRemoteUrl: String? = null
+                var appliedRemoteUrl: String? = comic.thumbnailUrl
 
-                // 3a. Try caching first volume's own valid remote thumbnailUrl first (if not a broken Drive archive thumb)
-                val existingThumb = firstVolume.thumbnailUrl?.trim().orEmpty()
-                if (existingThumb.startsWith("https://", ignoreCase = true) &&
-                    !isBrokenDriveArchiveThumbnail(existingThumb, firstVolume.format)
-                ) {
-                    val cached = downloadAndApplyCover(firstVolume.id, existingThumb)
-                    if (cached.isSuccess) {
-                        appliedLocalPath = cached.getOrNull()
-                        appliedRemoteUrl = existingThumb
+                // 3a. Extract directly from Pages 1..5 of remote CBZ/ZIP via HTTP Range (no full download!)
+                val fmtUpper = comic.format.uppercase()
+                if ((fmtUpper == "CBZ" || fmtUpper == "ZIP") && !comic.isCompressedBundle) {
+                    val urlAndAuth = resolveRemoteArchiveUrlAndAuth(comic)
+                    if (urlAndAuth != null) {
+                        val bmp = runCatching {
+                            remoteStreamer.extractRemoteCoverBitmap(
+                                archiveUrl = urlAndAuth.first,
+                                authHeader = urlAndAuth.second,
+                                maxPagesToTry = 5
+                            )
+                        }.getOrNull()
+                        if (bmp != null) {
+                            val savedPath = saveBitmapAsLocalCover(bmp)
+                            if (!savedPath.isNullOrBlank()) {
+                                comicDao.updateCoverAndThumbnail(
+                                    comicId = comic.id,
+                                    coverPath = savedPath,
+                                    thumbnailUrl = comic.thumbnailUrl.orEmpty()
+                                )
+                                workingMap[comic.id] = comic.copy(coverPath = savedPath)
+                                appliedLocalPath = savedPath
+                            }
+                        }
                     }
                 }
 
-                // 3b. Query online comic catalogs specifically targeting Volume #1 of this clean folder name
+                // 3b. Try existing valid thumbnailUrl (or Drive PDF thumbnail)
                 if (appliedLocalPath.isNullOrBlank()) {
-                    val candidates = runCatching {
-                        discoveryRepository.findCoversForComic(
-                            title = "$displayName #1",
-                            seriesName = displayName
-                        )
-                    }.getOrDefault(emptyList())
+                    val existingThumb = comic.thumbnailUrl?.trim().takeIf { !it.isNullOrBlank() }
+                        ?: if (fmtUpper == "PDF" && !comic.driveFileId.isNullOrBlank()) {
+                            "https://drive.google.com/thumbnail?id=${comic.driveFileId}&sz=w600"
+                        } else {
+                            ""
+                        }
+                    if (existingThumb.startsWith("https://", ignoreCase = true) &&
+                        !isBrokenDriveArchiveThumbnail(existingThumb, comic.format)
+                    ) {
+                        val cached = downloadAndApplyCover(comic.id, existingThumb)
+                        if (cached.isSuccess) {
+                            appliedLocalPath = cached.getOrNull()
+                            appliedRemoteUrl = existingThumb
+                            workingMap[comic.id] = comic.copy(
+                                coverPath = appliedLocalPath,
+                                thumbnailUrl = appliedRemoteUrl
+                            )
+                        }
+                    }
+                }
 
-                    for (candidate in candidates.take(4)) {
-                        val res = downloadAndApplyCover(firstVolume.id, candidate.imageUrl)
+                // 3c. Catalog fallback for clean series title (cached per series to avoid repeated lookups)
+                if (appliedLocalPath.isNullOrBlank() &&
+                    displayName.isNotBlank() &&
+                    !displayName.equals("Avulsos", ignoreCase = true)
+                ) {
+                    val seriesKey = displayName.lowercase()
+                    val cachedUrl = seriesCatalogCoverCache[seriesKey]
+                    val candidateUrls = if (!cachedUrl.isNullOrBlank()) {
+                        listOf(cachedUrl)
+                    } else {
+                        runCatching {
+                            discoveryRepository.findCoversForComic(
+                                title = "$displayName #1",
+                                seriesName = displayName
+                            )
+                        }.getOrDefault(emptyList()).take(3).map { it.imageUrl }
+                    }
+                    for (url in candidateUrls) {
+                        val res = downloadAndApplyCover(comic.id, url)
                         if (res.isSuccess) {
+                            seriesCatalogCoverCache.putIfAbsent(seriesKey, url)
                             appliedLocalPath = res.getOrNull()
-                            appliedRemoteUrl = candidate.imageUrl
+                            appliedRemoteUrl = url
+                            workingMap[comic.id] = comic.copy(
+                                coverPath = appliedLocalPath,
+                                thumbnailUrl = appliedRemoteUrl
+                            )
                             break
                         }
                     }
                 }
 
-                // 3c. Fallback: if online returned nothing, reuse the lowest-volume local cover already inside this folder
-                if (appliedLocalPath.isNullOrBlank()) {
-                    val donor = orderedGroup.drop(1).firstOrNull { hasValidLocalCoverFile(it.coverPath) }
-                    if (donor != null && !donor.coverPath.isNullOrBlank()) {
-                        appliedLocalPath = donor.coverPath
-                        appliedRemoteUrl = donor.thumbnailUrl
+                delay(60L)
+            }
+
+            // Step 4: Share Volume 1's (or earliest covered issue's) cover as fallback for siblings
+            // whose own pages 1..5 are unavailable (e.g. cloud CBR/RAR bundles or already attempted)
+            val updatedComics = workingMap.values.toList()
+            val refreshedFolders = updatedComics
+                .groupBy { resolveFolderName(it).lowercase() }
+                .values
+                .map { group ->
+                    group.sortedWith { a, b ->
+                        val cmp = resolveIssueNum(a).compareTo(resolveIssueNum(b))
+                        if (cmp != 0) cmp else ComicMetadataParser.naturalCompare(a.title, b.title)
+                    }
+                }
+
+            val siblingBatchUpdates = mutableListOf<ComicEntity>()
+            for (orderedGroup in refreshedFolders) {
+                val donor = orderedGroup.firstOrNull { hasValidLocalCoverFile(it.coverPath) } ?: continue
+                for (member in orderedGroup) {
+                    if (member.id == donor.id || hasValidLocalCoverFile(member.coverPath)) continue
+                    val cannotExtractOwnPages = member.id in attemptedAutoCoverComicIds ||
+                        member.isCompressedBundle ||
+                        member.format.equals("CBR", ignoreCase = true) ||
+                        member.format.equals("RAR", ignoreCase = true)
+                    if (cannotExtractOwnPages) {
                         siblingBatchUpdates.add(
-                            firstVolume.copy(coverPath = appliedLocalPath, thumbnailUrl = appliedRemoteUrl)
+                            member.copy(
+                                coverPath = donor.coverPath,
+                                thumbnailUrl = member.thumbnailUrl?.takeIf {
+                                    it.startsWith("https://", ignoreCase = true) &&
+                                        !isBrokenDriveArchiveThumbnail(it, member.format)
+                                } ?: donor.thumbnailUrl
+                            )
                         )
                     }
                 }
-
-                // 3d. Propagate Volume 1's cover to all coverless siblings in the same folder in one batch
-                if (!appliedLocalPath.isNullOrBlank() && orderedGroup.size > 1) {
-                    for (sibling in orderedGroup.drop(1)) {
-                        if (!hasValidLocalCoverFile(sibling.coverPath)) {
-                            siblingBatchUpdates.add(
-                                sibling.copy(
-                                    coverPath = appliedLocalPath,
-                                    thumbnailUrl = appliedRemoteUrl ?: sibling.thumbnailUrl
-                                )
-                            )
-                        }
-                    }
-                }
             }
-
             if (siblingBatchUpdates.isNotEmpty()) {
                 comicDao.updateComics(siblingBatchUpdates)
             }
-            seriesProcessedThisPass + localExtractedUpdates.size
+
+            offlineProcessed + cloudProcessed
         } finally {
             isEnrichingCovers.set(false)
         }
@@ -1413,7 +1525,7 @@ class ComicRepository(
                 if (discoveredFiles.isEmpty()) {
                     throw ComicArchiveException(
                         "Nenhum arquivo .CBR, .CBZ ou .PDF acessível foi encontrado nesta pasta. " +
-                            "Verifique se o link está liberado como \"Qualquer pessoa com o link\" ou conecte sua conta via token OAuth2 abaixo."
+                            "No app do Drive, verifique se o compartilhamento está em \"Qualquer pessoa com o link\" antes de copiar."
                     )
                 }
 

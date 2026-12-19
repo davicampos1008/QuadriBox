@@ -8,9 +8,11 @@ import com.example.data.remote.DriveFileDto
 import com.example.data.remote.NetworkModule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import retrofit2.HttpException
 import java.net.URLEncoder
 import java.util.ArrayDeque
 
@@ -67,18 +69,18 @@ class DriveCatalogScanner(
                 val resp = NetworkModule.googleDriveApi.listComicFiles(
                     authorization = authHeader,
                     query = query,
-                    orderBy = "folder,name",
-                    pageSize = 200,
+                    orderBy = null,
+                    pageSize = 1000,
                     pageToken = pageToken
                 )
                 allEntries.addAll(resp.files)
                 pageToken = resp.nextPageToken
                 pages++
-            } while (!pageToken.isNullOrBlank() && pages < 5)
+            } while (!pageToken.isNullOrBlank() && pages < 20)
 
             val folders = allEntries.filter { it.isFolderOrFolderShortcut }.sortedBy { it.name.lowercase() }
             val supportedFiles = allEntries
-                .filter { !it.isFolderOrFolderShortcut && ComicMetadataParser.extractFormatFromNameOrMime(it.name, it.resolvedMimeType) != null }
+                .filter { !it.isFolderOrFolderShortcut && resolveDriveApiComicFormat(it.name, it.resolvedMimeType) != null }
                 .sortedBy { it.name.lowercase() }
 
             DriveBrowseResult(folders = folders, files = supportedFiles)
@@ -96,7 +98,11 @@ class DriveCatalogScanner(
         folderName: String,
         accountEmail: String?,
         onProgress: (statusText: String, progress: Float) -> Unit,
-        resourceKey: String? = null
+        resourceKey: String? = null,
+        seedFolderRefs: List<DriveFolderRef> = emptyList(),
+        seedFileRefs: List<DriveFileRef> = emptyList(),
+        seedDirectUrls: List<String> = emptyList(),
+        refreshTokenProvider: (suspend () -> String)? = null
     ): Result<BatchImportResult> = withContext(Dispatchers.IO) {
         val cleanToken = accessToken.trim().removePrefix("Bearer ").trim()
         if (cleanToken.isBlank()) {
@@ -104,17 +110,54 @@ class DriveCatalogScanner(
                 ComicArchiveException("Conecte sua conta Google Drive na aba Drive para acessar pastas privadas.")
             )
         }
-        val authHeader = "Bearer $cleanToken"
+        var currentAuthHeader = "Bearer $cleanToken"
         val isVirtualRoot = folderId == "root" || folderId == "shared"
         if (!isVirtualRoot && !SAFE_DRIVE_ID_REGEX.matches(folderId)) {
             return@withContext Result.failure(ComicArchiveException("ID de pasta do Google Drive inválido."))
+        }
+
+        suspend fun <T> executeDriveApiWithRetry(block: suspend (auth: String) -> T): T {
+            var lastErr: Throwable? = null
+            var triedTokenRefresh = false
+            for (attempt in 0..3) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    return block(currentAuthHeader)
+                } catch (e: HttpException) {
+                    lastErr = e
+                    val code = e.code()
+                    if (code == 401 && !triedTokenRefresh && refreshTokenProvider != null) {
+                        triedTokenRefresh = true
+                        val refreshed = runCatching { refreshTokenProvider() }.getOrNull()?.trim().orEmpty()
+                        if (refreshed.isNotBlank()) {
+                            currentAuthHeader = "Bearer $refreshed"
+                            continue
+                        }
+                    }
+                    if (code == 429 || code in 500..599) {
+                        delay(600L * (1L shl attempt))
+                        continue
+                    }
+                    throw e
+                } catch (e: java.io.IOException) {
+                    lastErr = e
+                    if (attempt < 3) {
+                        delay(600L * (1L shl attempt))
+                        continue
+                    }
+                    throw e
+                }
+            }
+            throw lastErr ?: ComicArchiveException("Falha temporária ao consultar o Google Drive.")
         }
 
         runCatching {
             val rootRkHeader = resourceKey?.takeIf { it.isNotBlank() }?.let { "$folderId/$it" }
             val resolvedRootName = if (!isVirtualRoot && (folderName.isBlank() || folderName == "Pasta do Drive")) {
                 runCatching {
-                    NetworkModule.googleDriveApi.getFileMetadata(authHeader, folderId, resourceKeys = rootRkHeader).name
+                    executeDriveApiWithRetry { auth ->
+                        NetworkModule.googleDriveApi.getFileMetadata(auth, folderId, resourceKeys = rootRkHeader).name
+                    }
                 }.getOrDefault(folderName.ifBlank { "Google Drive" })
             } else {
                 folderName.ifBlank { "Google Drive" }
@@ -140,11 +183,61 @@ class DriveCatalogScanner(
             queue.add(FolderNode(folderId, resolvedRootName, initialPath, 0, resourceKey))
             visited.add(folderId)
 
+            seedFolderRefs.forEach { ref ->
+                if (SAFE_DRIVE_ID_REGEX.matches(ref.id) && visited.add(ref.id)) {
+                    val meta = runCatching {
+                        val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
+                        executeDriveApiWithRetry { auth ->
+                            NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh)
+                        }
+                    }.getOrNull()
+                    if (meta != null && !meta.isFolderOrFolderShortcut) {
+                        val f = resolveDriveApiComicFormat(meta.name, meta.resolvedMimeType) ?: "CBZ"
+                        discovered.putIfAbsent(
+                            meta.resolvedTargetId,
+                            FoundEntry(meta, meta.resolvedTargetId, resolvedRootName, initialPath, f)
+                        )
+                    } else {
+                        val subName = meta?.name?.takeIf { it.isNotBlank() } ?: resolvedRootName
+                        val subPath = if (initialPath.isBlank()) subName else "$initialPath / $subName"
+                        queue.add(FolderNode(meta?.resolvedTargetId ?: ref.id, subName, subPath, 0, ref.resourceKey))
+                    }
+                }
+            }
+            seedFileRefs.forEach { ref ->
+                if (SAFE_DRIVE_ID_REGEX.matches(ref.id) && ref.id !in discovered) {
+                    val meta = runCatching {
+                        val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
+                        executeDriveApiWithRetry { auth ->
+                            NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh)
+                        }
+                    }.getOrNull()
+                    val fName = meta?.name ?: "Quadrinho_${ref.id}.cbz"
+                    val fFmt = resolveDriveApiComicFormat(fName, meta?.resolvedMimeType) ?: "CBZ"
+                    discovered.putIfAbsent(
+                        ref.id,
+                        FoundEntry(
+                            dto = meta ?: DriveFileDto(id = ref.id, name = fName),
+                            effectiveId = ref.id,
+                            seriesFolder = resolvedRootName,
+                            fullFolderPath = initialPath,
+                            format = fFmt
+                        )
+                    )
+                }
+            }
+            seedDirectUrls.forEach { url ->
+                if (NetworkModule.isSafeHttpsUrl(url)) {
+                    extraDirectUrls.putIfAbsent(url, resolvedRootName to initialPath)
+                }
+            }
+
             var foldersScanned = 0
             var linkDocsScanned = 0
-            val maxDepth = 12
-            val maxItems = 5000
-            val maxLinkDocs = 25
+            var anyApiPageSucceeded = false
+            val maxDepth = 20
+            val maxItems = 15000
+            val maxLinkDocs = 150
 
             while (queue.isNotEmpty() && discovered.size < maxItems) {
                 currentCoroutineContext().ensureActive()
@@ -163,16 +256,28 @@ class DriveCatalogScanner(
                 val rkHeader = node.resourceKey?.takeIf { it.isNotBlank() }?.let { "${node.id}/$it" }
 
                 var pageToken: String? = null
+                var folderApiFailed = false
                 do {
                     currentCoroutineContext().ensureActive()
-                    val resp = NetworkModule.googleDriveApi.listComicFiles(
-                        authorization = authHeader,
-                        query = query,
-                        orderBy = "folder,name",
-                        pageSize = 200,
-                        pageToken = pageToken,
-                        resourceKeys = rkHeader
-                    )
+                    val pageResult = runCatching {
+                        executeDriveApiWithRetry { auth ->
+                            NetworkModule.googleDriveApi.listComicFiles(
+                                authorization = auth,
+                                query = query,
+                                orderBy = null,
+                                pageSize = 1000,
+                                pageToken = pageToken,
+                                resourceKeys = rkHeader
+                            )
+                        }
+                    }
+                    val resp = pageResult.getOrNull()
+                    if (resp == null) {
+                        folderApiFailed = true
+                        break
+                    }
+                    anyApiPageSucceeded = true
+
                     for (entry in resp.files) {
                         val effectiveId = entry.resolvedTargetId
                         val effectiveMime = entry.resolvedMimeType
@@ -186,8 +291,7 @@ class DriveCatalogScanner(
                             continue
                         }
 
-                        val fmt = ComicMetadataParser.extractFormatFromNameOrMime(entry.name, effectiveMime)
-                            ?: if (effectiveMime.equals("application/x-zip", ignoreCase = true)) "ZIP" else null
+                        val fmt = resolveDriveApiComicFormat(entry.name, effectiveMime)
                         if (fmt != null && discovered.size < maxItems) {
                             discovered.putIfAbsent(
                                 effectiveId,
@@ -220,7 +324,8 @@ class DriveCatalogScanner(
                                     isLinkSheet -> DriveParsedItemKind.LINK_SHEET
                                     else -> DriveParsedItemKind.LINK_TEXT_FILE
                                 },
-                                authHeader = authHeader
+                                resourceKey = childRk,
+                                authHeader = currentAuthHeader
                             )
                             if (text.isNotBlank()) {
                                 val links = DriveLinkAndHtmlParser.extractLinksFromText(text)
@@ -228,7 +333,9 @@ class DriveCatalogScanner(
                                     if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(ref.id) && visited.add(ref.id)) {
                                         val subName = runCatching {
                                             val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
-                                            NetworkModule.googleDriveApi.getFileMetadata(authHeader, ref.id, resourceKeys = rkh).name
+                                            executeDriveApiWithRetry { auth ->
+                                                NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh).name
+                                            }
                                         }.getOrDefault(node.name)
                                         val nextPath = if (subName.equals(node.name, ignoreCase = true)) node.path else "${node.path} / $subName"
                                         queue.add(FolderNode(ref.id, subName, nextPath, node.depth + 1, ref.resourceKey))
@@ -238,13 +345,15 @@ class DriveCatalogScanner(
                                     if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(ref.id) && visited.add(ref.id)) {
                                         val meta = runCatching {
                                             val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
-                                            NetworkModule.googleDriveApi.getFileMetadata(authHeader, ref.id, resourceKeys = rkh)
+                                            executeDriveApiWithRetry { auth ->
+                                                NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh)
+                                            }
                                         }.getOrNull()
                                         if (meta != null && meta.isFolderOrFolderShortcut) {
-                                            val nextPath = "${node.path} / ${meta.name}"
+                                            val nextPath = if (node.path.isBlank()) meta.name else "${node.path} / ${meta.name}"
                                             queue.add(FolderNode(meta.resolvedTargetId, meta.name, nextPath, node.depth + 1, ref.resourceKey))
                                         } else if (meta != null) {
-                                            val f = ComicMetadataParser.extractFormatFromNameOrMime(meta.name, meta.resolvedMimeType) ?: "CBZ"
+                                            val f = resolveDriveApiComicFormat(meta.name, meta.resolvedMimeType) ?: "CBZ"
                                             discovered.putIfAbsent(
                                                 meta.resolvedTargetId,
                                                 FoundEntry(meta, meta.resolvedTargetId, node.name, node.path, f)
@@ -256,10 +365,12 @@ class DriveCatalogScanner(
                                     if (discovered.size < maxItems && ref.id !in discovered) {
                                         val meta = runCatching {
                                             val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
-                                            NetworkModule.googleDriveApi.getFileMetadata(authHeader, ref.id, resourceKeys = rkh)
+                                            executeDriveApiWithRetry { auth ->
+                                                NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh)
+                                            }
                                         }.getOrNull()
                                         val fName = meta?.name ?: "Quadrinho_${ref.id}.cbz"
-                                        val fFmt = ComicMetadataParser.extractFormatFromNameOrMime(fName, meta?.resolvedMimeType) ?: "CBZ"
+                                        val fFmt = resolveDriveApiComicFormat(fName, meta?.resolvedMimeType) ?: "CBZ"
                                         discovered.putIfAbsent(
                                             ref.id,
                                             FoundEntry(
@@ -282,9 +393,50 @@ class DriveCatalogScanner(
                     }
                     pageToken = resp.nextPageToken
                 } while (!pageToken.isNullOrBlank() && discovered.size < maxItems)
+
+                // If a specific shared subfolder failed via Drive API (e.g. 403 on a public friend link),
+                // gracefully fall back to public HTML parsing ONLY for that subfolder instead of aborting the whole scan!
+                if (folderApiFailed && node.id != "shared" && node.id != "root") {
+                    val publicPage = fetchAndParsePublicDriveFolder(node.id, node.resourceKey)
+                    for (pubItem in publicPage.items) {
+                        when (pubItem.kind) {
+                            DriveParsedItemKind.FOLDER -> {
+                                if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(pubItem.id) && visited.add(pubItem.id)) {
+                                    val subName = pubItem.name.ifBlank { node.name }
+                                    val nextPath = if (node.path.isBlank()) subName else "${node.path} / $subName"
+                                    queue.add(FolderNode(pubItem.id, subName, nextPath, node.depth + 1, pubItem.resourceKey ?: node.resourceKey))
+                                }
+                            }
+                            DriveParsedItemKind.FILE -> {
+                                if (discovered.size < maxItems && SAFE_DRIVE_ID_REGEX.matches(pubItem.id)) {
+                                    val fmt = pubItem.format ?: resolveDriveApiComicFormat(pubItem.name, pubItem.mimeType) ?: "CBZ"
+                                    discovered.putIfAbsent(
+                                        pubItem.id,
+                                        FoundEntry(
+                                            dto = DriveFileDto(
+                                                id = pubItem.id,
+                                                name = pubItem.name.ifBlank { "Quadrinho_${pubItem.id}.$fmt" },
+                                                mimeType = pubItem.mimeType,
+                                                size = pubItem.sizeBytes.takeIf { it > 0L }?.toString()
+                                            ),
+                                            effectiveId = pubItem.id,
+                                            seriesFolder = node.name,
+                                            fullFolderPath = node.path,
+                                            format = fmt
+                                        )
+                                    )
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
             }
 
             if (discovered.isEmpty() && extraDirectUrls.isEmpty()) {
+                if (!anyApiPageSucceeded) {
+                    throw ComicArchiveException("Não foi possível listar esta pasta pela API do Google Drive.")
+                }
                 throw ComicArchiveException(
                     "Nenhum arquivo CBR, CBZ, PDF, MOBI, EPUB, ZIP ou RAR foi encontrado em \"$resolvedRootName\" ou nas subpastas."
                 )
@@ -370,7 +522,7 @@ class DriveCatalogScanner(
                     driveFileId = item.effectiveId,
                     addedAt = System.currentTimeMillis(),
                     isDownloaded = false,
-                    remoteUrl = "https://www.googleapis.com/drive/v3/files/${item.effectiveId}?alt=media",
+                    remoteUrl = "https://www.googleapis.com/drive/v3/files/${item.effectiveId}?alt=media&supportsAllDrives=true",
                     folderPath = realFolderPath,
                     thumbnailUrl = item.dto.thumbnailLink?.takeIf { it.isNotBlank() }
                         ?: if (item.format.equals("PDF", ignoreCase = true)) {
@@ -479,9 +631,9 @@ class DriveCatalogScanner(
             }
 
             var foldersScanned = 0
-            val maxDepth = 10
-            val maxFilesCap = 2500
-            val maxLinkDocsCap = 30
+            val maxDepth = 20
+            val maxFilesCap = 10000
+            val maxLinkDocsCap = 150
 
             while (queue.isNotEmpty() && discoveredFiles.size < maxFilesCap) {
                 currentCoroutineContext().ensureActive()
@@ -962,8 +1114,37 @@ class DriveCatalogScanner(
         return true
     }
 
+    private fun resolveDriveApiComicFormat(fileName: String, mimeType: String?): String? {
+        val explicit = ComicMetadataParser.extractFormatFromNameOrMime(fileName, mimeType)
+        if (explicit != null) return explicit
+
+        val lowerMime = mimeType.orEmpty().lowercase().trim()
+        if (lowerMime == "application/x-zip" || lowerMime == "application/x-compressed") return "ZIP"
+        if (lowerMime.startsWith("image/") || lowerMime.startsWith("video/") || lowerMime.startsWith("audio/")) return null
+        if (lowerMime.startsWith("application/vnd.google-apps.")) return null
+
+        // Recognize binary comic files uploaded to Drive without file extension (e.g. "01", "Vol 02")
+        if (lowerMime == "application/octet-stream" || lowerMime == "binary/octet-stream" || lowerMime.isBlank()) {
+            val lowerName = fileName.lowercase().trim()
+            val ext = lowerName.substringAfterLast('.', "").takeIf { lowerName.contains('.') && it.length in 2..6 }
+            if (ext == null || ext !in NON_COMIC_EXTENSIONS) {
+                return "CBZ"
+            }
+        }
+        return null
+    }
+
     companion object {
         val SAFE_DRIVE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{10,80}$")
+        private val NON_COMIC_EXTENSIONS = setOf(
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "ico", "heic", "tiff",
+            "mp4", "mkv", "avi", "mov", "wmv", "webm", "flv", "m4v",
+            "mp3", "wav", "flac", "aac", "ogg", "m4a",
+            "exe", "msi", "apk", "aab", "dmg", "iso", "bat", "sh", "dll", "so",
+            "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
+            "txt", "url", "webloc", "html", "htm", "md", "csv",
+            "ini", "nfo", "sfv", "par2", "torrent", "json", "xml", "yaml", "yml", "db", "sqlite"
+        )
         const val DESKTOP_CHROME_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         const val MOBILE_CHROME_UA =

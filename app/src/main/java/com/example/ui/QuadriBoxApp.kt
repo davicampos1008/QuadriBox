@@ -204,6 +204,9 @@ fun QuadriBoxApp(
             runCatching { firestoreSyncRepository.upsertUserProfile(currentUser) }
         }
         launch(Dispatchers.IO) {
+            runCatching { comicRepository.ensureFreshDriveToken(currentUser.email, forceRefresh = false) }
+        }
+        launch(Dispatchers.IO) {
             try {
                 firestoreSyncRepository.observeUserHiddenPasswordHash(currentUser.uid)
                     .catch { error ->
@@ -847,7 +850,7 @@ fun QuadriBoxApp(
                 val url = cloudComic.remoteUrl?.takeIf { it.isNotBlank() }
                     ?: cloudComic.driveFileId?.let { id ->
                         if (cloudComic.isDriveAuthRequired) {
-                            "https://www.googleapis.com/drive/v3/files/$id?alt=media"
+                            "https://www.googleapis.com/drive/v3/files/$id?alt=media&supportsAllDrives=true"
                         } else {
                             "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
                         }
@@ -861,7 +864,8 @@ fun QuadriBoxApp(
                             format = cloudComic.format,
                             useDriveAuth = cloudComic.isDriveAuthRequired,
                             driveAccountEmail = cloudComic.driveAccountEmail,
-                            seriesTitle = cloudComic.seriesName.ifBlank { null }
+                            seriesTitle = cloudComic.seriesName.ifBlank { null },
+                            comicId = cloudComic.id
                         ),
                         false
                     )

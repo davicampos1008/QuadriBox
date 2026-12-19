@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -167,22 +168,29 @@ fun FolderTreeCard(
                     .aspectRatio(0.78f)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             ) {
-                ComicCoverPreviewImage(
-                    comic = node.coverComic,
-                    contentDescription = "Pasta ${node.name}"
-                )
+                if (hasSubfolders) {
+                    ParentFolderTypographicCover(
+                        folderName = node.name,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    ComicCoverPreviewImage(
+                        comic = node.coverComic,
+                        contentDescription = "Pasta ${node.name}"
+                    )
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(66.dp)
-                        .align(Alignment.BottomCenter)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, Color(0xD90D1017))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(66.dp)
+                            .align(Alignment.BottomCenter)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, Color(0xD90D1017))
+                                )
                             )
-                        )
-                )
+                    )
+                }
 
                 val statusLabel = when {
                     hasSubfolders -> node.issueRangeLabel
@@ -192,7 +200,11 @@ fun FolderTreeCard(
                 }
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = Color(0xBF12151E),
+                    color = if (hasSubfolders) {
+                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f)
+                    } else {
+                        Color(0xBF12151E)
+                    },
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(8.dp)
@@ -200,7 +212,7 @@ fun FolderTreeCard(
                     Text(
                         text = statusLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
+                        color = if (hasSubfolders) MaterialTheme.colorScheme.onSurfaceVariant else Color.White,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -417,29 +429,37 @@ fun FranchiseFolderCard(
                 }
             }
 
-            // Single crisp downsampled primary cover (3x faster scrolling than decoding 3 covers per card)
+            // Parent folders with subfolders display large typography only (no cover image);
+            // leaf folders containing files directly show cover artwork.
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(0.78f)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             ) {
-                ComicCoverPreviewImage(
-                    comic = primaryCover,
-                    contentDescription = "Pasta ${franchise.franchiseName}"
-                )
+                if (isMultiSeries) {
+                    ParentFolderTypographicCover(
+                        folderName = franchise.franchiseName,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    ComicCoverPreviewImage(
+                        comic = primaryCover,
+                        contentDescription = "Pasta ${franchise.franchiseName}"
+                    )
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(66.dp)
-                        .align(Alignment.BottomCenter)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, Color(0xD90D1017))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(66.dp)
+                            .align(Alignment.BottomCenter)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, Color(0xD90D1017))
+                                )
                             )
-                        )
-                )
+                    )
+                }
 
                 val statusLabel = when {
                     isMultiSeries -> "${franchise.subfolders.size} títulos organizados"
@@ -449,7 +469,11 @@ fun FranchiseFolderCard(
                 }
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = Color(0xBF12151E),
+                    color = if (isMultiSeries) {
+                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f)
+                    } else {
+                        Color(0xBF12151E)
+                    },
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(8.dp)
@@ -457,7 +481,7 @@ fun FranchiseFolderCard(
                     Text(
                         text = statusLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
+                        color = if (isMultiSeries) MaterialTheme.colorScheme.onSurfaceVariant else Color.White,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -568,6 +592,50 @@ fun FranchiseFolderCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ParentFolderTypographicCover(
+    folderName: String,
+    modifier: Modifier = Modifier
+) {
+    val bgBrush = Brush.verticalGradient(
+        colors = listOf(
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f),
+            MaterialTheme.colorScheme.surfaceContainerHighest,
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        )
+    )
+    Box(
+        modifier = modifier
+            .background(bgBrush)
+            .padding(horizontal = 14.dp, vertical = 28.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = Icons.Default.FolderCopy,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+            modifier = Modifier
+                .size(96.dp)
+                .align(Alignment.Center)
+        )
+        Text(
+            text = folderName,
+            style = if (folderName.length <= 10) {
+                MaterialTheme.typography.headlineMedium
+            } else if (folderName.length <= 22) {
+                MaterialTheme.typography.headlineSmall
+            } else {
+                MaterialTheme.typography.titleLarge
+            },
+            fontWeight = FontWeight.ExtraBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Center,
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

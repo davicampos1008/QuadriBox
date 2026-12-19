@@ -218,7 +218,7 @@ class FirestoreComicSyncRepository(
             .document(userId)
             .collection("comics")
             .orderBy("updatedAt", Query.Direction.DESCENDING)
-            .limit(2000)
+            .limit(10000)
 
         val registration = query.addSnapshotListener { snapshot, error ->
             if (error != null) {
@@ -244,7 +244,7 @@ class FirestoreComicSyncRepository(
             val snap = firestore.collection("users")
                 .document(userId)
                 .collection("comics")
-                .limit(2000)
+                .limit(10000)
                 .get()
                 .await()
             Result.success(snap.documents.map { it.id }.toSet())
@@ -270,7 +270,7 @@ class FirestoreComicSyncRepository(
         val safeRemoteUrl = (comic.remoteUrl?.trim()?.takeIf { it.isNotBlank() }
             ?: comic.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { id ->
                 if (comic.isDriveAuthRequired) {
-                    "https://www.googleapis.com/drive/v3/files/$id?alt=media"
+                    "https://www.googleapis.com/drive/v3/files/$id?alt=media&supportsAllDrives=true"
                 } else {
                     "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
                 }
@@ -389,19 +389,60 @@ class FirestoreComicSyncRepository(
                 .document(docId)
 
             val mutableFields = buildMutableFields(comic)
-            val updatePayload = mutableFields.filterValues { it != null }
             val createPayload = (mutableFields + mapOf(
                 "userId" to uid,
                 "createdAt" to FieldValue.serverTimestamp()
             )).filterValues { it != null }
+
+            fun buildSafeUpdatePayload(existingSnap: DocumentSnapshot?): Map<String, Any> {
+                val merged = mutableFields.toMutableMap()
+                if (existingSnap != null && existingSnap.exists()) {
+                    // Never let a Drive rescan or download on another device accidentally unhide a locked comic;
+                    // only explicit `syncComicsHiddenStateToCloud(..., isHidden = false)` unhides items.
+                    val existingHidden = existingSnap.getBoolean("hidden") == true
+                    merged["hidden"] = existingHidden || comic.isHidden
+
+                    // Preserve newer reading progress & metadata already saved from another device
+                    val existingLastRead = existingSnap.getLong("lastReadAtMs") ?: 0L
+                    val localLastRead = (comic.lastReadAt ?: 0L).coerceAtLeast(0L)
+                    val existingTotalPages = (existingSnap.getLong("totalPages") ?: 0L).toInt().coerceIn(0, 50000)
+                    val localTotalPages = comic.totalPages.coerceIn(0, 50000)
+                    merged["totalPages"] = maxOf(existingTotalPages, localTotalPages)
+
+                    if (existingLastRead > localLastRead) {
+                        merged["currentPage"] = (existingSnap.getLong("currentPage") ?: 0L).toInt().coerceIn(0, 50000)
+                        merged["completed"] = existingSnap.getBoolean("completed") == true
+                        merged["lastReadAtMs"] = existingLastRead
+                        merged["favorite"] = (existingSnap.getBoolean("favorite") == true) || comic.isFavorite
+                        val existingMode = existingSnap.getString("readingMode")?.trim()?.uppercase()
+                        if (existingMode in supportedReadingModes && existingMode != null) {
+                            merged["readingMode"] = existingMode
+                        }
+                    } else {
+                        merged["completed"] = comic.isCompleted || (existingSnap.getBoolean("completed") == true && localLastRead == 0L)
+                        merged["favorite"] = comic.isFavorite || (existingSnap.getBoolean("favorite") == true)
+                    }
+
+                    val existingBookmarks = existingSnap.getString("bookmarks").orEmpty()
+                    if (existingBookmarks.isNotBlank()) {
+                        val combinedBookmarks = (comic.bookmarkedPages + existingBookmarks.split(",").mapNotNull { it.trim().toIntOrNull() })
+                            .sorted()
+                            .joinToString(",")
+                            .take(2000)
+                        merged["bookmarks"] = combinedBookmarks
+                    }
+                }
+                return merged.filterValues { it != null }.mapValues { it.value as Any }
+            }
 
             if (preferDirectCreate) {
                 try {
                     docRef.set(createPayload).await()
                 } catch (e: FirebaseFirestoreException) {
                     if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                        // Document likely already exists and rules enforce immutable createdAt; update instead
-                        docRef.update(updatePayload).await()
+                        // Document already exists (rules enforce immutable createdAt): read first to preserve hidden=true & progress
+                        val snap = runCatching { docRef.get().await() }.getOrNull()
+                        docRef.update(buildSafeUpdatePayload(snap)).await()
                     } else {
                         throw e
                     }
@@ -409,7 +450,7 @@ class FirestoreComicSyncRepository(
             } else {
                 val snap = docRef.get().await()
                 if (snap.exists()) {
-                    docRef.update(updatePayload).await()
+                    docRef.update(buildSafeUpdatePayload(snap)).await()
                 } else {
                     docRef.set(createPayload).await()
                 }
@@ -443,7 +484,7 @@ class FirestoreComicSyncRepository(
             val safeReadingMode = comic.readingMode.trim().uppercase().let {
                 if (it in supportedReadingModes) it else ReadingMode.LTR.name
             }
-            val payload = mapOf<String, Any>(
+            val payload = mutableMapOf<String, Any>(
                 "currentPage" to comic.currentPage.coerceIn(0, 50000),
                 "totalPages" to comic.totalPages.coerceIn(0, 50000),
                 "completed" to comic.isCompleted,
@@ -453,6 +494,9 @@ class FirestoreComicSyncRepository(
                 "lastReadAtMs" to (comic.lastReadAt ?: System.currentTimeMillis()).coerceAtLeast(0L),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            if (comic.isHidden) {
+                payload["hidden"] = true
+            }
             docRef.update(payload).await()
             Result.success(Unit)
         } catch (e: CancellationException) {

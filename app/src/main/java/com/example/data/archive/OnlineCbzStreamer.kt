@@ -113,14 +113,24 @@ class OnlineCbzStreamer {
 
     fun normalizeDirectDownloadUrl(rawUrl: String, authHeader: String?): String {
         val trimmed = rawUrl.trim()
+        val rk = Regex("""[?&]resourcekey=([a-zA-Z0-9_-]{4,64})""", RegexOption.IGNORE_CASE)
+            .find(trimmed)?.groupValues?.get(1)
+        val rkParam = rk?.let { "&resourcekey=$it" }.orEmpty()
+
         if (authHeader.isNullOrBlank()) {
-            val apiDriveMatch = Regex("""googleapis\.com/drive/v3/files/([a-zA-Z0-9_-]{15,})""").find(trimmed)
+            val apiDriveMatch = Regex("""googleapis\.com/drive/v3/files/([a-zA-Z0-9_-]{12,80})""").find(trimmed)
             if (apiDriveMatch != null) {
-                return "https://drive.usercontent.google.com/download?id=${apiDriveMatch.groupValues[1]}&export=download&confirm=t"
+                return "https://drive.usercontent.google.com/download?id=${apiDriveMatch.groupValues[1]}&export=download&confirm=t$rkParam"
             }
-            val viewDriveMatch = Regex("""drive\.google\.com/(?:file/d/|open\?id=|uc\?(?:[^#]*&)id=)([a-zA-Z0-9_-]{15,})""").find(trimmed)
+            val viewDriveMatch = Regex("""drive\.google\.com/(?:file/d/|open\?id=|uc\?(?:[^#]*&)id=)([a-zA-Z0-9_-]{12,80})""").find(trimmed)
             if (viewDriveMatch != null) {
-                return "https://drive.usercontent.google.com/download?id=${viewDriveMatch.groupValues[1]}&export=download&confirm=t"
+                return "https://drive.usercontent.google.com/download?id=${viewDriveMatch.groupValues[1]}&export=download&confirm=t$rkParam"
+            }
+        } else {
+            val apiDriveMatch = Regex("""googleapis\.com/drive/v3/files/([a-zA-Z0-9_-]{12,80})""").find(trimmed)
+            if (apiDriveMatch != null && !trimmed.contains("supportsAllDrives=", ignoreCase = true)) {
+                val sep = if (trimmed.contains('?')) '&' else '?'
+                return "${trimmed}${sep}supportsAllDrives=true"
             }
         }
         return trimmed

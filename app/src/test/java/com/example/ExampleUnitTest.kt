@@ -670,4 +670,69 @@ class ExampleUnitTest {
         val resolved = LibraryViewModel.resolveFolderNodeByPath(roots, listOf("marvel", "INDIVIDUAL", "homem-aranha"))
         assertEquals(spideyFolder.fullPathKey, resolved?.fullPathKey)
     }
+
+    @Test
+    fun driveDownloadHelpers_extractFileIdsAndVirusScanConfirmUrlCorrectly() {
+        assertEquals(
+            "1AbCdEfGhIjKlMnOpQrStUv",
+            DriveLinkAndHtmlParser.extractAnyDriveFileId(
+                "https://www.googleapis.com/drive/v3/files/1AbCdEfGhIjKlMnOpQrStUv?alt=media&supportsAllDrives=true"
+            )
+        )
+        assertEquals(
+            "1ZyXwVuTsRqPoNmLkJiHgFe",
+            DriveLinkAndHtmlParser.extractAnyDriveFileId(
+                "https://drive.usercontent.google.com/download?id=1ZyXwVuTsRqPoNmLkJiHgFe&export=download&confirm=t"
+            )
+        )
+        assertEquals(
+            "1FileIdAbCdEfGhIjKlMnOp",
+            DriveLinkAndHtmlParser.extractAnyDriveFileId(
+                "https://drive.google.com/file/d/1FileIdAbCdEfGhIjKlMnOp/view?usp=sharing"
+            )
+        )
+
+        val virusWarningHtml = """
+            <html><body>
+              <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+                <input type="hidden" name="id" value="1LargeCbrId1234567890" />
+                <input type="hidden" name="export" value="download" />
+                <input type="hidden" name="confirm" value="t" />
+                <input type="hidden" name="uuid" value="abcd-1234-efgh" />
+                <input type="submit" value="Download anyway" />
+              </form>
+            </body></html>
+        """.trimIndent()
+        val confirmUrl = DriveLinkAndHtmlParser.extractDriveVirusScanConfirmUrl(
+            html = virusWarningHtml,
+            fallbackFileId = "1LargeCbrId1234567890"
+        )
+        assertTrue(confirmUrl != null && confirmUrl.startsWith("https://drive.usercontent.google.com/download?"))
+        assertTrue(confirmUrl!!.contains("id=1LargeCbrId1234567890"))
+        assertTrue(confirmUrl.contains("confirm=t"))
+        assertTrue(confirmUrl.contains("uuid=abcd-1234-efgh"))
+
+        val loginHtml = "<html><head><title>Sign in - Google Accounts</title></head><body><form action=\"https://accounts.google.com/ServiceLogin\"></form></body></html>"
+        assertNull(
+            DriveLinkAndHtmlParser.extractDriveVirusScanConfirmUrl(
+                html = loginHtml,
+                fallbackFileId = "1LargeCbrId1234567890"
+            )
+        )
+
+        val streamer = com.example.data.archive.OnlineCbzStreamer()
+        val normalizedApi = streamer.normalizeDirectDownloadUrl(
+            rawUrl = "https://www.googleapis.com/drive/v3/files/1AbCdEfGhIjKlMnOpQrStUv?alt=media",
+            authHeader = "Bearer fake_token"
+        )
+        assertTrue(normalizedApi.contains("supportsAllDrives=true"))
+
+        val normalizedShare = streamer.normalizeDirectDownloadUrl(
+            rawUrl = "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUv/view?resourcekey=0-Rk99&usp=sharing",
+            authHeader = null
+        )
+        assertTrue(normalizedShare.contains("drive.usercontent.google.com/download"))
+        assertTrue(normalizedShare.contains("resourcekey=0-Rk99"))
+    }
 }
+

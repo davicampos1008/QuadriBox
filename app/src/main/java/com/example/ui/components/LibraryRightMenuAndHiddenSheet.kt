@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Visibility
@@ -56,6 +58,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -727,6 +730,11 @@ fun HiddenFolderSheetDialog(
     val selectedComics = remember(hiddenComics, selectedIds) {
         hiddenComics.filter { it.id in selectedIds }
     }
+    val lastReadHiddenComic = remember(hiddenComics) {
+        hiddenComics
+            .filter { (it.lastReadAt ?: 0L) > 0L || it.currentPage > 0 }
+            .maxByOrNull { it.lastReadAt ?: 0L }
+    }
     val allSelected = hiddenComics.isNotEmpty() && selectedIds.size == hiddenComics.size
 
     Dialog(
@@ -909,8 +917,17 @@ fun HiddenFolderSheetDialog(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
+                            if (lastReadHiddenComic != null) {
+                                item(key = "hidden_last_read_header", span = { GridItemSpan(maxLineSpan) }) {
+                                    HiddenLastReadCard(
+                                        comic = lastReadHiddenComic,
+                                        onContinue = { onOpenComic(lastReadHiddenComic) }
+                                    )
+                                }
+                            }
                             gridItems(hiddenComics, key = { it.id }) { comic ->
                                 val isSelected = comic.id in selectedIds
+                                val progressLabel = formatHiddenComicProgressLabel(comic)
                                 Surface(
                                     shape = MaterialTheme.shapes.medium,
                                     color = if (isSelected) {
@@ -970,7 +987,7 @@ fun HiddenFolderSheetDialog(
                                                     .padding(8.dp)
                                             ) {
                                                 Text(
-                                                    text = comic.format.uppercase(),
+                                                    text = if (comic.isCloudOnly) "${comic.format.uppercase()} • Nuvem" else comic.format.uppercase(),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.Bold,
                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -979,7 +996,7 @@ fun HiddenFolderSheetDialog(
                                         }
                                         Column(
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
                                         ) {
                                             Text(
                                                 text = comic.title,
@@ -988,6 +1005,28 @@ fun HiddenFolderSheetDialog(
                                                 maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis
                                             )
+                                            Text(
+                                                text = progressLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (comic.progressFraction > 0f || comic.isCompleted) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                fontWeight = if (comic.progressFraction > 0f || comic.isCompleted) FontWeight.SemiBold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (comic.progressFraction > 0f) {
+                                                LinearProgressIndicator(
+                                                    progress = { comic.progressFraction },
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(4.dp)
+                                                        .clip(RoundedCornerShape(3.dp)),
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
                                             if (comic.folderPath.isNotBlank()) {
                                                 Text(
                                                     text = comic.folderPath,
@@ -1039,8 +1078,17 @@ fun HiddenFolderSheetDialog(
                             contentPadding = PaddingValues(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            if (lastReadHiddenComic != null) {
+                                item(key = "hidden_last_read_header_list") {
+                                    HiddenLastReadCard(
+                                        comic = lastReadHiddenComic,
+                                        onContinue = { onOpenComic(lastReadHiddenComic) }
+                                    )
+                                }
+                            }
                             items(hiddenComics, key = { it.id }) { comic ->
                                 val isSelected = comic.id in selectedIds
+                                val progressLabel = formatHiddenComicProgressLabel(comic)
                                 Surface(
                                     shape = MaterialTheme.shapes.medium,
                                     color = if (isSelected) {
@@ -1098,7 +1146,10 @@ fun HiddenFolderSheetDialog(
                                             )
                                         }
 
-                                        Column(modifier = Modifier.weight(1f)) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
                                             Text(
                                                 text = comic.title,
                                                 style = MaterialTheme.typography.titleSmall,
@@ -1125,6 +1176,28 @@ fun HiddenFolderSheetDialog(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
+                                            Text(
+                                                text = progressLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (comic.progressFraction > 0f || comic.isCompleted) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                fontWeight = if (comic.progressFraction > 0f || comic.isCompleted) FontWeight.SemiBold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (comic.progressFraction > 0f) {
+                                                LinearProgressIndicator(
+                                                    progress = { comic.progressFraction },
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(4.dp)
+                                                        .clip(RoundedCornerShape(3.dp)),
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
                                         }
 
                                         IconButton(
@@ -1229,5 +1302,115 @@ fun HiddenFolderSheetDialog(
             onVerifyPassword = { false },
             onDismiss = { showChangePasswordDialog = false }
         )
+    }
+}
+
+private fun formatHiddenComicProgressLabel(comic: ComicEntity): String {
+    return when {
+        comic.isCompleted && comic.totalPages > 0 -> "Concluído • ${comic.totalPages} págs"
+        comic.isCompleted -> "Concluído"
+        comic.totalPages > 0 && comic.currentPage > 0 -> {
+            val pct = (comic.progressFraction * 100f).toInt().coerceIn(0, 100)
+            "Pág. ${comic.currentPage + 1}/${comic.totalPages} • $pct%"
+        }
+        comic.currentPage > 0 -> "Pág. ${comic.currentPage + 1}"
+        comic.totalPages > 0 -> "${comic.totalPages} págs • Não lido"
+        else -> if (comic.isCloudOnly) "Na nuvem • Toque para ler/baixar" else "Não lido"
+    }
+}
+
+@Composable
+private fun HiddenLastReadCard(
+    comic: ComicEntity,
+    onContinue: () -> Unit
+) {
+    val progressLabel = formatHiddenComicProgressLabel(comic)
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.32f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                shape = MaterialTheme.shapes.large
+            )
+            .clip(MaterialTheme.shapes.large)
+            .clickable(onClick = onContinue)
+            .testTag("hidden_last_read_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(56.dp)
+                    .height(80.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            ) {
+                ComicArtworkCover(
+                    comic = comic,
+                    contentDescription = comic.title,
+                    compact = true,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "ÚLTIMA LEITURA NA PASTA SECRETA",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = comic.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = progressLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (comic.progressFraction > 0f) {
+                    LinearProgressIndicator(
+                        progress = { comic.progressFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+            Button(
+                onClick = onContinue,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("hidden_last_read_continue_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Ler")
+            }
+        }
     }
 }

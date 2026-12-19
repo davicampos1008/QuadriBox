@@ -23,6 +23,7 @@ import com.example.data.notifications.DownloadNotificationHelper
 import com.example.data.remote.CloudComic
 import com.example.data.remote.DriveFileDto
 import com.example.data.remote.FirestoreComicSyncRepository
+import com.example.data.remote.GoogleDriveAuthManager
 import com.example.data.remote.NetworkModule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -128,6 +129,7 @@ class ComicRepository(
         val toInsert = mutableListOf<ComicEntity>()
         val toUpdate = mutableListOf<ComicEntity>()
         val legacyLocalHiddenToPush = mutableListOf<ComicEntity>()
+        val localNewerProgressToPush = mutableListOf<ComicEntity>()
         for (cloud in cloudComics) {
             val extractedDriveId = cloud.remoteUrl?.let { extractDriveFileId(it) }
             if (extractedDriveId != null && extractedDriveId in dismissedDriveIds) {
@@ -238,6 +240,11 @@ class ComicRepository(
                     driveFileId = matchedLocal.driveFileId ?: extractedDriveId,
                     isHidden = mergedHidden
                 )
+                val localHasNewerProgress = (localLastRead > cloud.lastReadAtMs && (matchedLocal.currentPage > 0 || matchedLocal.isCompleted)) ||
+                    (localLastRead == 0L && cloud.lastReadAtMs == 0L && matchedLocal.currentPage > cloud.currentPage)
+                if (localHasNewerProgress) {
+                    localNewerProgressToPush.add(updated)
+                }
                 if (updated != matchedLocal) {
                     toUpdate.add(updated)
                 }
@@ -252,6 +259,13 @@ class ComicRepository(
         if (legacyLocalHiddenToPush.isNotEmpty()) {
             runCatching {
                 firestoreSyncRepository?.syncComicsHiddenStateToCloud(legacyLocalHiddenToPush, isHidden = true)
+            }
+        }
+        if (localNewerProgressToPush.isNotEmpty()) {
+            localNewerProgressToPush.forEach { progressComic ->
+                runCatching {
+                    firestoreSyncRepository?.syncReadingStateToCloud(progressComic)
+                }
             }
         }
         toInsert.size + toUpdate.size
@@ -830,6 +844,30 @@ class ComicRepository(
         return _driveAccessToken.value.trim()
     }
 
+    /**
+     * Returns an active Google Drive OAuth2 access token, transparently obtaining or refreshing it
+     * silently via Google Play Services AuthorizationClient when missing or expired (e.g. on a second
+     * device logged into the same account or after the 1-hour OAuth token lifetime expires).
+     */
+    suspend fun ensureFreshDriveToken(
+        accountEmail: String? = null,
+        forceRefresh: Boolean = false
+    ): String = withContext(Dispatchers.IO) {
+        if (!forceRefresh) {
+            val cached = getDriveTokenForAccount(accountEmail)
+            if (cached.isNotBlank()) return@withContext cached
+        }
+        val silentToken = GoogleDriveAuthManager.tryGetDriveTokenSilently(context)?.trim().orEmpty()
+        if (silentToken.isNotBlank()) {
+            val resolvedEmail = accountEmail?.takeIf { it.isNotBlank() }
+                ?: _activeDriveAccountEmail.value?.takeIf { it.isNotBlank() }
+                ?: resolveDriveAccountEmail(silentToken).getOrNull()
+            setDriveAccountToken(resolvedEmail, silentToken)
+            return@withContext silentToken
+        }
+        if (forceRefresh) "" else getDriveTokenForAccount(accountEmail)
+    }
+
     suspend fun resolveDriveAccountEmail(accessToken: String): Result<String> = withContext(Dispatchers.IO) {
         val clean = accessToken.trim().removePrefix("Bearer ").trim()
         if (clean.isBlank()) {
@@ -857,8 +895,14 @@ class ComicRepository(
         searchTerm: String = "",
         accountEmail: String? = null
     ): Result<DriveBrowseResult> {
-        val token = getDriveTokenForAccount(accountEmail)
-        return driveScanner.browseDriveFolder(token, parentFolderId, searchTerm)
+        val token = ensureFreshDriveToken(accountEmail, forceRefresh = false)
+        val first = driveScanner.browseDriveFolder(token, parentFolderId, searchTerm)
+        if (first.isSuccess) return first
+        val refreshed = ensureFreshDriveToken(accountEmail, forceRefresh = true)
+        if (refreshed.isNotBlank() && refreshed != token) {
+            return driveScanner.browseDriveFolder(refreshed, parentFolderId, searchTerm)
+        }
+        return first
     }
 
     suspend fun catalogDriveApiFolderRecursiveOnline(
@@ -867,13 +911,14 @@ class ComicRepository(
         accountEmail: String?,
         onProgress: (statusText: String, progress: Float) -> Unit = { _, _ -> }
     ): Result<BatchImportResult> {
-        val token = getDriveTokenForAccount(accountEmail)
+        val token = ensureFreshDriveToken(accountEmail, forceRefresh = false)
         return driveScanner.catalogDriveApiFolderRecursiveOnline(
             accessToken = token,
             folderId = folderId,
             folderName = folderName,
             accountEmail = accountEmail ?: _activeDriveAccountEmail.value,
-            onProgress = onProgress
+            onProgress = onProgress,
+            refreshTokenProvider = { ensureFreshDriveToken(accountEmail, forceRefresh = true) }
         )
     }
 
@@ -918,22 +963,21 @@ class ComicRepository(
         if (bundle.driveFolders.isNotEmpty()) {
             val primaryFolder = bundle.driveFolders.first()
             val extraFolders = bundle.driveFolders.drop(1)
-            val token = _driveAccessToken.value.trim()
+            val token = ensureFreshDriveToken(accountEmail = null, forceRefresh = false)
             val email = _activeDriveAccountEmail.value
 
-            val batchRes = if (
-                token.isNotBlank() &&
-                extraFolders.isEmpty() &&
-                bundle.driveFiles.isEmpty() &&
-                bundle.directComicUrls.isEmpty()
-            ) {
+            val batchRes = if (token.isNotBlank()) {
                 val apiAttempt = driveScanner.catalogDriveApiFolderRecursiveOnline(
                     accessToken = token,
                     folderId = primaryFolder.id,
                     folderName = "Pasta do Drive",
                     accountEmail = email,
                     onProgress = onProgress,
-                    resourceKey = primaryFolder.resourceKey
+                    resourceKey = primaryFolder.resourceKey,
+                    seedFolderRefs = extraFolders + bundle.driveOpenIds,
+                    seedFileRefs = bundle.driveFiles,
+                    seedDirectUrls = bundle.directComicUrls,
+                    refreshTokenProvider = { ensureFreshDriveToken(email, forceRefresh = true) }
                 )
                 if (apiAttempt.isSuccess) {
                     apiAttempt
@@ -941,7 +985,10 @@ class ComicRepository(
                     driveScanner.catalogPublicDriveFolderLinkRecursiveOnline(
                         rootFolderId = primaryFolder.id,
                         onProgress = onProgress,
-                        rootResourceKey = primaryFolder.resourceKey
+                        rootResourceKey = primaryFolder.resourceKey,
+                        seedFolderRefs = extraFolders + bundle.driveOpenIds,
+                        seedFileRefs = bundle.driveFiles,
+                        seedDirectUrls = bundle.directComicUrls
                     )
                 }
             } else {
@@ -1385,30 +1432,15 @@ class ComicRepository(
             )
         }
 
-        val url = comic.remoteUrl?.takeIf { NetworkModule.isSafeHttpsUrl(it) }
+        val rawUrl = comic.remoteUrl?.takeIf { NetworkModule.isSafeHttpsUrl(it) }
             ?: comic.driveFileId?.let { id ->
                 if (comic.isDriveAuthRequired) {
-                    "https://www.googleapis.com/drive/v3/files/$id?alt=media"
+                    "https://www.googleapis.com/drive/v3/files/$id?alt=media&supportsAllDrives=true"
                 } else {
                     "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
                 }
             }
             ?: return@withContext Result.failure(ComicArchiveException("Link de origem indisponível para esta HQ."))
-
-        val authHeader = if (comic.isDriveAuthRequired) {
-            val token = getDriveTokenForAccount(comic.driveAccountEmail)
-            if (token.isBlank()) {
-                return@withContext Result.failure(
-                    ComicArchiveException(
-                        "Reconecte a conta ${comic.driveAccountEmail ?: "do Google Drive"} na aba Drive para baixar esta HQ."
-                    )
-                )
-            }
-            "Bearer $token"
-        } else {
-            val token = getDriveTokenForAccount(comic.driveAccountEmail)
-            if (token.isNotBlank() && url.contains("googleapis.com")) "Bearer $token" else null
-        }
 
         val transferKey = "cloud_dl_${comic.id}"
         onProgress("Baixando \"${comic.title}\"…", 0f)
@@ -1416,55 +1448,24 @@ class ComicRepository(
 
         val tempFile = File(archiveEngine.comicsDir, "cloud_${UUID.randomUUID()}.tmp")
         try {
-            val reqBuilder = Request.Builder()
-                .url(url)
-                .header("User-Agent", "QuadriBox/1.2 (Android Comic Reader)")
-                .header("Accept", "*/*")
-            if (!authHeader.isNullOrBlank()) {
-                reqBuilder.header("Authorization", authHeader)
-            }
-
-            var resolvedName = "${comic.title}.${comic.format.lowercase()}"
-            NetworkModule.okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-                if (!response.isSuccessful) {
-                    val hint = when {
-                        response.code == 401 || response.code == 403 ->
-                            "Permissão expirada ou acesso negado (HTTP ${response.code}). Reconecte sua conta na aba Drive."
-                        else ->
-                            "Erro ao baixar da nuvem (HTTP ${response.code})."
+            downloadUrlToFileWithDriveFallback(
+                rawUrl = rawUrl,
+                destFile = tempFile,
+                driveFileId = comic.driveFileId,
+                driveAccountEmail = comic.driveAccountEmail,
+                preferDriveAuth = comic.isDriveAuthRequired,
+                explicitAuthHeader = null,
+                onDownloadProgress = { downloaded, totalBytes ->
+                    val pct = if (totalBytes > 0L) (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else -1f
+                    val label = if (totalBytes > 0L) {
+                        "${ComicMetadataParser.formatFileSize(downloaded)} / ${ComicMetadataParser.formatFileSize(totalBytes)}"
+                    } else {
+                        "Baixado ${ComicMetadataParser.formatFileSize(downloaded)}…"
                     }
-                    throw ComicArchiveException(hint)
+                    onProgress(label, pct)
+                    updateTransfer(transferKey, comic.title, pct, label)
                 }
-                extractFilenameFromHeader(response.header("Content-Disposition"))?.let { resolvedName = it }
-                val contentType = response.header("Content-Type").orEmpty().lowercase()
-                if (contentType.contains("text/html")) {
-                    throw ComicArchiveException(
-                        "O Google Drive exigiu login para este arquivo. Conecte sua conta na aba Drive e tente novamente."
-                    )
-                }
-                val body = response.body ?: throw ComicArchiveException("Arquivo vazio na resposta do servidor.")
-                val totalBytes = body.contentLength()
-                var downloaded = 0L
-                body.byteStream().use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        val buf = ByteArray(32 * 1024)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read == -1) break
-                            output.write(buf, 0, read)
-                            downloaded += read
-                            val pct = if (totalBytes > 0L) (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else -1f
-                            val label = if (totalBytes > 0L) {
-                                "${ComicMetadataParser.formatFileSize(downloaded)} / ${ComicMetadataParser.formatFileSize(totalBytes)}"
-                            } else {
-                                "Baixado ${ComicMetadataParser.formatFileSize(downloaded)}…"
-                            }
-                            onProgress(label, pct)
-                            updateTransfer(transferKey, comic.title, pct, label)
-                        }
-                    }
-                }
-            }
+            )
 
             // Detect magic bytes & check if this is a compressed folder bundle (.ZIP / .RAR with nested HQs)
             val detected = archiveEngine.detectArchiveFormat(tempFile)
@@ -1498,7 +1499,8 @@ class ComicRepository(
                             sourceLabel = "${comic.sourceLabel} (Descompactado)",
                             driveFileId = null,
                             overrideSeries = candidate.subfolderSeries ?: comic.seriesName,
-                            applyExternalDestinationSync = false
+                            applyExternalDestinationSync = false,
+                            isHidden = comic.isHidden
                         )
                     }.onSuccess { savedIds.add(it.comic.id) }
                 }
@@ -1567,6 +1569,163 @@ class ComicRepository(
     }
 
     /**
+     * Resilient cross-device downloader for Google Drive and HTTPS comic links:
+     * 1. Automatically appends `supportsAllDrives=true` on Drive API v3 calls (fixes shared/friend folders).
+     * 2. Silently acquires or refreshes the Google Drive OAuth2 access token via Play Services if missing or expired (401/403).
+     * 3. Seamlessly falls back between authenticated Drive API v3 and public `drive.usercontent.google.com/download`.
+     * 4. Automatically parses Google Drive's large-file virus-scan HTML confirmation form (`confirm=` / `uuid=`).
+     */
+    private suspend fun downloadUrlToFileWithDriveFallback(
+        rawUrl: String,
+        destFile: File,
+        driveFileId: String?,
+        driveAccountEmail: String?,
+        preferDriveAuth: Boolean,
+        explicitAuthHeader: String?,
+        onDownloadProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ) {
+        val resolvedDriveId = driveFileId?.takeIf { it.isNotBlank() }
+            ?: DriveLinkAndHtmlParser.extractAnyDriveFileId(rawUrl)
+        val resourceKey = DriveLinkAndHtmlParser.extractResourceKey(rawUrl)
+        val rkParam = resourceKey?.let { "&resourcekey=${java.net.URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
+        val rkHeader = if (!resolvedDriveId.isNullOrBlank() && !resourceKey.isNullOrBlank()) {
+            "$resolvedDriveId/$resourceKey"
+        } else null
+
+        fun executeSingleAttempt(
+            attemptUrl: String,
+            authHeader: String?,
+            extraResourceKeyHeader: String?
+        ): Pair<Boolean, Int> {
+            val reqBuilder = Request.Builder()
+                .url(attemptUrl)
+                .header("User-Agent", DriveCatalogScanner.DESKTOP_CHROME_UA)
+                .header("Accept", "*/*")
+            if (!authHeader.isNullOrBlank()) {
+                reqBuilder.header("Authorization", authHeader)
+            }
+            if (!extraResourceKeyHeader.isNullOrBlank()) {
+                reqBuilder.header("X-Goog-Drive-Resource-Keys", extraResourceKeyHeader)
+            }
+            NetworkModule.okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return false to response.code
+                }
+                val contentType = response.header("Content-Type").orEmpty().lowercase()
+                val body = response.body ?: return false to 204
+
+                if (contentType.contains("text/html")) {
+                    // Check if Google Drive returned a virus-scan confirmation page for a large file (>100 MB)
+                    val htmlSnippet = runCatching {
+                        val stream = body.byteStream()
+                        val cap = 256 * 1024
+                        val buf = ByteArray(cap)
+                        var readTotal = 0
+                        while (readTotal < cap) {
+                            val r = stream.read(buf, readTotal, cap - readTotal)
+                            if (r <= 0) break
+                            readTotal += r
+                        }
+                        String(buf, 0, readTotal, Charsets.UTF_8)
+                    }.getOrDefault("")
+
+                    val confirmUrl = if (!resolvedDriveId.isNullOrBlank()) {
+                        DriveLinkAndHtmlParser.extractDriveVirusScanConfirmUrl(htmlSnippet, resolvedDriveId)
+                    } else null
+
+                    if (!confirmUrl.isNullOrBlank() && NetworkModule.isSafeHttpsUrl(confirmUrl) && confirmUrl != attemptUrl) {
+                        return executeSingleAttempt(confirmUrl, authHeader = null, extraResourceKeyHeader = null)
+                    }
+                    // HTML login/access-denied page
+                    return false to 403
+                }
+
+                val totalBytes = body.contentLength()
+                var downloaded = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            onDownloadProgress(downloaded, totalBytes)
+                        }
+                    }
+                }
+                return (downloaded > 0L) to 200
+            }
+        }
+
+        // Non-Drive direct HTTPS URL
+        if (resolvedDriveId.isNullOrBlank()) {
+            val (ok, code) = executeSingleAttempt(rawUrl, explicitAuthHeader, null)
+            if (ok) return
+            throw ComicArchiveException(
+                when (code) {
+                    401, 403 -> "Acesso bloqueado pelo servidor (HTTP $code)."
+                    else -> "Erro ao baixar da nuvem (HTTP $code)."
+                }
+            )
+        }
+
+        val apiMediaUrl = "https://www.googleapis.com/drive/v3/files/$resolvedDriveId?alt=media&supportsAllDrives=true"
+        val publicDownloadUrl = "https://drive.usercontent.google.com/download?id=$resolvedDriveId&export=download&confirm=t$rkParam"
+
+        var lastHttpCode = 403
+        val shouldTryAuthFirst = preferDriveAuth ||
+            rawUrl.contains("googleapis.com", ignoreCase = true) ||
+            !explicitAuthHeader.isNullOrBlank()
+
+        suspend fun tryAuthenticatedDriveApi(): Boolean {
+            val initialToken = explicitAuthHeader?.removePrefix("Bearer ")?.trim()?.takeIf { it.isNotBlank() }
+                ?: ensureFreshDriveToken(driveAccountEmail, forceRefresh = false)
+            if (initialToken.isNotBlank()) {
+                val (ok, code) = executeSingleAttempt(apiMediaUrl, "Bearer $initialToken", rkHeader)
+                if (ok) return true
+                lastHttpCode = code
+                if (code == 401 || code == 403) {
+                    val refreshedToken = ensureFreshDriveToken(driveAccountEmail, forceRefresh = true)
+                    if (refreshedToken.isNotBlank() && refreshedToken != initialToken) {
+                        val (okRetry, codeRetry) = executeSingleAttempt(apiMediaUrl, "Bearer $refreshedToken", rkHeader)
+                        if (okRetry) return true
+                        lastHttpCode = codeRetry
+                    }
+                }
+            }
+            return false
+        }
+
+        fun tryPublicDriveDownload(): Boolean {
+            val (ok, code) = executeSingleAttempt(publicDownloadUrl, authHeader = null, extraResourceKeyHeader = null)
+            if (ok) return true
+            lastHttpCode = code
+            return false
+        }
+
+        if (shouldTryAuthFirst) {
+            if (tryAuthenticatedDriveApi()) return
+            if (tryPublicDriveDownload()) return
+        } else {
+            if (tryPublicDriveDownload()) return
+            if (tryAuthenticatedDriveApi()) return
+        }
+
+        val accountHint = driveAccountEmail?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+        throw ComicArchiveException(
+            when (lastHttpCode) {
+                401, 403 ->
+                    "Sem permissão no Google Drive (HTTP $lastHttpCode). Abra a aba Drive e conecte sua conta$accountHint neste aparelho para liberar o download."
+                404 ->
+                    "Arquivo não encontrado no Google Drive (HTTP 404). Verifique se foi movido ou excluído no Drive."
+                else ->
+                    "Erro ao baixar do Google Drive (HTTP $lastHttpCode). Tente novamente em instantes."
+            }
+        )
+    }
+
+    /**
      * Universal Online Reader cache loader: downloads any CBZ, CBR, PDF, MOBI, EPUB, ZIP, or RAR
      * into a temporary cache folder (`online_stream_cache`) without adding it to offline storage,
      * allowing instant online reading even when the server doesn't support HTTP Range requests or is CBR/PDF.
@@ -1574,7 +1733,10 @@ class ComicRepository(
     suspend fun downloadToOnlineStreamCache(
         rawUrl: String,
         authHeader: String?,
-        fallbackTitle: String
+        fallbackTitle: String,
+        driveFileId: String? = null,
+        driveAccountEmail: String? = null,
+        preferDriveAuth: Boolean = !authHeader.isNullOrBlank()
     ): Pair<File, IndexedComicArchive> = withContext(Dispatchers.IO) {
         val effectiveUrl = remoteStreamer.normalizeDirectDownloadUrl(rawUrl, authHeader)
         if (!NetworkModule.isSafeHttpsUrl(effectiveUrl)) {
@@ -1586,41 +1748,14 @@ class ComicRepository(
         val tempFile = File(cacheDir, "stream_${UUID.randomUUID()}.tmp")
 
         try {
-            val reqBuilder = Request.Builder()
-                .url(effectiveUrl)
-                .header("User-Agent", "QuadriBox/1.6 (Android Comic Reader)")
-                .header("Accept", "*/*")
-            if (!authHeader.isNullOrBlank()) {
-                reqBuilder.header("Authorization", authHeader)
-            }
-
-            NetworkModule.okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-                if (!response.isSuccessful) {
-                    val hint = when {
-                        (response.code == 401 || response.code == 403) && !authHeader.isNullOrBlank() ->
-                            "Permissão expirada no Drive (HTTP ${response.code}). Reconecte sua conta na aba Drive."
-                        response.code == 401 || response.code == 403 ->
-                            "Acesso bloqueado pelo servidor (HTTP ${response.code}). Se for Drive privado, conecte sua conta na aba Drive."
-                        else ->
-                            "Não foi possível abrir online (HTTP ${response.code})."
-                    }
-                    throw ComicArchiveException(hint)
-                }
-
-                val contentType = response.header("Content-Type").orEmpty().lowercase()
-                if (contentType.contains("text/html")) {
-                    throw ComicArchiveException(
-                        "Este link retornou uma página da web em vez do arquivo. Se for Drive, conecte sua conta ou abra o site na aba Explorar."
-                    )
-                }
-
-                val body = response.body ?: throw ComicArchiveException("Arquivo vazio recebido do servidor.")
-                body.byteStream().use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        input.copyTo(output, bufferSize = 32 * 1024)
-                    }
-                }
-            }
+            downloadUrlToFileWithDriveFallback(
+                rawUrl = effectiveUrl,
+                destFile = tempFile,
+                driveFileId = driveFileId,
+                driveAccountEmail = driveAccountEmail,
+                preferDriveAuth = preferDriveAuth,
+                explicitAuthHeader = authHeader
+            )
 
             val detected = archiveEngine.detectArchiveFormat(tempFile)
             if (ComicUnpacker.isCompressedComicBundle(tempFile, detected)) {
@@ -2933,7 +3068,8 @@ class ComicRepository(
         overrideAuthor: String = "",
         overrideSynopsis: String = "",
         applyExternalDestinationSync: Boolean = true,
-        dedicatedParentFolder: String? = null
+        dedicatedParentFolder: String? = null,
+        isHidden: Boolean = false
     ): SavedComicResult {
         // Strict binary magic-byte validation (blocks HTML, APK, DEX, EXE, scripts)
         val detected = archiveEngine.detectArchiveFormat(tempFile)
@@ -3082,8 +3218,11 @@ class ComicRepository(
             driveFileId = resolvedDriveId,
             addedAt = System.currentTimeMillis(),
             folderPath = entityFolderPath,
-            remoteUrl = resolvedDriveId?.let { "https://www.googleapis.com/drive/v3/files/$it?alt=media" },
-            thumbnailUrl = resolvedDriveId?.let { "https://drive.google.com/thumbnail?id=$it&sz=w400" }
+            remoteUrl = resolvedDriveId?.let { "https://www.googleapis.com/drive/v3/files/$it?alt=media&supportsAllDrives=true" },
+            thumbnailUrl = resolvedDriveId?.let { "https://drive.google.com/thumbnail?id=$it&sz=w400" },
+            driveAccountEmail = if (resolvedDriveId != null) _activeDriveAccountEmail.value else null,
+            isDriveAuthRequired = resolvedDriveId != null,
+            isHidden = isHidden
         )
         val insertedId = comicDao.insertComic(entity)
         val savedEntity = entity.copy(id = insertedId)

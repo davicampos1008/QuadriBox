@@ -44,7 +44,8 @@ data class OnlineStreamRequest(
     val downloadableComic: OnlineDownloadableComic? = null,
     val directPageUrls: List<String>? = null,
     val mangaDexChapterId: String? = null,
-    val seriesTitle: String? = null
+    val seriesTitle: String? = null,
+    val comicId: Long? = null
 )
 
 sealed interface ReaderLoadState {
@@ -123,7 +124,9 @@ class ReaderViewModel(
                     nextTrailStep = nextStep
                 )
                 comicRepository.updateReadingProgress(comic.id, clampedPage, indexed.pageEntries.size)
-                readerPreferences.setLastReadComicId(comic.id)
+                if (!comic.isHidden) {
+                    readerPreferences.setLastReadComicId(comic.id)
+                }
                 if (indexed.pageEntries.isNotEmpty() && clampedPage >= indexed.pageEntries.size - 1) {
                     trailRepository.markLinkedComicAsRead(comic.id)
                 }
@@ -151,10 +154,18 @@ class ReaderViewModel(
             activeResolvedPageUrls = null
             comicRepository.archiveEngine.clearOnlineStreamCache()
             try {
-                val authHeader = if (request.useDriveAuth) {
-                    val token = comicRepository.getDriveTokenForAccount(request.driveAccountEmail)
-                    if (token.isNotBlank()) "Bearer $token" else null
-                } else null
+                val linkedComic = request.comicId?.let { comicRepository.getComic(it) }
+                val effectiveAccountEmail = request.driveAccountEmail ?: linkedComic?.driveAccountEmail
+                val wantsDriveAuth = request.useDriveAuth ||
+                    linkedComic?.isDriveAuthRequired == true ||
+                    request.archiveUrl.contains("googleapis.com", ignoreCase = true)
+
+                val freshToken = if (wantsDriveAuth || linkedComic?.driveFileId != null) {
+                    comicRepository.ensureFreshDriveToken(effectiveAccountEmail, forceRefresh = false)
+                } else {
+                    ""
+                }
+                val authHeader = if (freshToken.isNotBlank()) "Bearer $freshToken" else null
 
                 val resolvedPageUrls = when {
                     !request.directPageUrls.isNullOrEmpty() -> request.directPageUrls
@@ -183,33 +194,49 @@ class ReaderViewModel(
                     val (cachedFile, indexedArchive) = comicRepository.downloadToOnlineStreamCache(
                         rawUrl = request.archiveUrl,
                         authHeader = authHeader,
-                        fallbackTitle = request.title
+                        fallbackTitle = request.title,
+                        driveFileId = linkedComic?.driveFileId,
+                        driveAccountEmail = effectiveAccountEmail,
+                        preferDriveAuth = wantsDriveAuth
                     )
                     activeComicFile = cachedFile
                     activeArchive = indexedArchive
                     indexedArchive.pageEntries.size
                 }
 
-                val defaultMode = readerPreferences.settingsFlow.first().defaultReadingMode
+                val defaultMode = linkedComic?.let { ReadingMode.fromString(it.readingMode) }
+                    ?: readerPreferences.settingsFlow.first().defaultReadingMode
                 val streamKey = resolveStreamProgressKey(request)
                 val savedOnlinePage = readerPreferences.getOnlineStreamPage(streamKey)
+                val startPage = maxOf(savedOnlinePage, linkedComic?.currentPage ?: 0)
                     .coerceIn(0, (totalPages - 1).coerceAtLeast(0))
 
                 _state.value = ReaderLoadState.Ready(
-                    title = request.title,
+                    title = linkedComic?.title ?: request.title,
                     formatLabel = "${request.format} • ONLINE",
                     totalPages = totalPages,
-                    currentPage = savedOnlinePage,
+                    currentPage = startPage,
                     readingMode = defaultMode,
-                    bookmarkedPages = emptySet(),
+                    bookmarkedPages = linkedComic?.bookmarkedPages ?: emptySet(),
                     isOnlineStream = true,
                     canSaveOffline = request.downloadableComic != null ||
                         !resolvedPageUrls.isNullOrEmpty() ||
-                        request.archiveUrl.isNotBlank(),
-                    comic = null,
-                    nextTrailStep = null
+                        request.archiveUrl.isNotBlank() ||
+                        linkedComic != null,
+                    comic = linkedComic?.copy(totalPages = totalPages),
+                    nextTrailStep = linkedComic?.let { trailRepository.findNextStepForComic(it.id) }
                 )
-                prefetchAround(savedOnlinePage)
+
+                if (linkedComic != null) {
+                    comicRepository.updateReadingProgress(linkedComic.id, startPage, totalPages)
+                    if (!linkedComic.isHidden) {
+                        readerPreferences.setLastReadComicId(linkedComic.id)
+                    }
+                    if (totalPages > 0 && startPage >= totalPages - 1) {
+                        trailRepository.markLinkedComicAsRead(linkedComic.id)
+                    }
+                }
+                prefetchAround(startPage)
 
                 if (autoStartBackgroundDownload) {
                     saveCurrentStreamOfflineInBackground()
@@ -238,6 +265,30 @@ class ReaderViewModel(
         }
 
         viewModelScope.launch {
+            val existingComicId = req.comicId ?: ready.comic?.id
+            if (existingComicId != null) {
+                val matRes = comicRepository.materializeCloudComicOnDemand(existingComicId)
+                matRes.onSuccess { mat ->
+                    val refreshedComic = comicRepository.getComic(mat.primaryComicId)
+                    _state.update {
+                        (it as? ReaderLoadState.Ready)?.copy(
+                            isBackgroundDownloading = false,
+                            canSaveOffline = false,
+                            backgroundSavedMessage = mat.summary,
+                            comic = refreshedComic ?: it.comic
+                        ) ?: it
+                    }
+                }.onFailure { err ->
+                    _state.update {
+                        (it as? ReaderLoadState.Ready)?.copy(
+                            isBackgroundDownloading = false,
+                            backgroundSavedMessage = err.message ?: "Falha ao salvar offline."
+                        ) ?: it
+                    }
+                }
+                return@launch
+            }
+
             val chapterPages = activeResolvedPageUrls
             val res = when {
                 !chapterPages.isNullOrEmpty() -> {
@@ -313,7 +364,9 @@ class ReaderViewModel(
             withContext(NonCancellable) {
                 ready.comic?.let { savedComic ->
                     comicRepository.updateReadingProgress(savedComic.id, ready.currentPage, ready.totalPages)
-                    readerPreferences.setLastReadComicId(savedComic.id)
+                    if (!savedComic.isHidden) {
+                        readerPreferences.setLastReadComicId(savedComic.id)
+                    }
                     if (ready.totalPages > 0 && ready.currentPage >= ready.totalPages - 1) {
                         trailRepository.markLinkedComicAsRead(savedComic.id)
                     }

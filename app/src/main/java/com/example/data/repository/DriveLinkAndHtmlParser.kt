@@ -130,6 +130,78 @@ object DriveLinkAndHtmlParser {
         return resourceKeyParamRegex.find(cleaned)?.groupValues?.get(1)
     }
 
+    /**
+     * Extracts a Google Drive file ID from any Drive URL variant:
+     * API v3 (`googleapis.com/drive/v3/files/<id>`), `drive.usercontent.google.com/download?id=<id>`,
+     * `drive.google.com/file/d/<id>`, `drive.google.com/uc?id=<id>`, or `drive.google.com/open?id=<id>`.
+     */
+    fun extractAnyDriveFileId(url: String): String? {
+        val cleaned = normalizeEscapedUrlText(url).trim()
+        val apiMatch = Regex("""googleapis\.com/drive/v3/files/([a-zA-Z0-9_-]{12,80})""", RegexOption.IGNORE_CASE).find(cleaned)
+        if (apiMatch != null) return apiMatch.groupValues[1]
+        return extractDriveFileRef(cleaned)?.id ?: extractDriveOpenRef(cleaned)?.id
+    }
+
+    /**
+     * Parses Google Drive's large-file virus-scan HTML confirmation page (`<form id="download-form" action="...">`
+     * with hidden `id`/`export`/`confirm`/`uuid`/`at`/`resourcekey` inputs, or inline `confirm=` link)
+     * and builds the direct confirmed HTTPS download URL. Returns null if the HTML is a login/error page.
+     */
+    fun extractDriveVirusScanConfirmUrl(html: String, fallbackFileId: String): String? {
+        if (html.isBlank()) return null
+        val formMatch = Regex(
+            """<form\b[^>]*id=["']download-form["'][^>]*action=["']([^"']+)["'][^>]*>(.*?)</form>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        ).find(html) ?: Regex(
+            """<form\b[^>]*action=["']([^"']*drive\.usercontent\.google\.com/download[^"']*)["'][^>]*>(.*?)</form>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        ).find(html)
+
+        if (formMatch != null) {
+            val actionUrl = normalizeEscapedUrlText(formMatch.groupValues[1]).trim()
+            val formBody = formMatch.groupValues[2]
+            val params = linkedMapOf<String, String>()
+            val inputRegex = Regex("""<input\b[^>]*>""", RegexOption.IGNORE_CASE)
+            val nameAttrRegex = Regex("""\bname=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            val valueAttrRegex = Regex("""\bvalue=["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+            inputRegex.findAll(formBody).forEach { tag ->
+                val name = nameAttrRegex.find(tag.value)?.groupValues?.get(1)?.trim()
+                val value = valueAttrRegex.find(tag.value)?.groupValues?.get(1)?.let { normalizeEscapedUrlText(it) }
+                if (!name.isNullOrBlank() && value != null) {
+                    params[name] = value
+                }
+            }
+            if (params.isNotEmpty() && actionUrl.startsWith("https://", ignoreCase = true)) {
+                val baseAction = actionUrl.substringBefore('?')
+                val query = params.entries.joinToString("&") { (k, v) ->
+                    "${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}"
+                }
+                return "$baseAction?$query"
+            }
+        }
+
+        val uuid = Regex("""name=["']uuid["'][^>]*value=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1)
+        val confirm = Regex("""name=["']confirm["'][^>]*value=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1)
+            ?: Regex("""[?&]confirm=([a-zA-Z0-9_-]+)""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+
+        if (!uuid.isNullOrBlank() || !confirm.isNullOrBlank()) {
+            val effectiveConfirm = confirm?.takeIf { it.isNotBlank() } ?: "t"
+            return buildString {
+                append("https://drive.usercontent.google.com/download?id=")
+                append(fallbackFileId)
+                append("&export=download&confirm=")
+                append(java.net.URLEncoder.encode(effectiveConfirm, "UTF-8"))
+                if (!uuid.isNullOrBlank()) {
+                    append("&uuid=")
+                    append(java.net.URLEncoder.encode(uuid, "UTF-8"))
+                }
+            }
+        }
+        return null
+    }
+
     fun extractAllUrls(rawText: String): List<String> {
         val normalized = normalizeEscapedUrlText(rawText)
         return urlScanRegex.findAll(normalized)

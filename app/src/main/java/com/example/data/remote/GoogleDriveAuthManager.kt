@@ -9,7 +9,9 @@ import android.os.Build
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.security.MessageDigest
+import kotlin.coroutines.resume
 
 /**
  * Handles in-app Google Drive OAuth2 authorization (via Google Play Services Identity AuthorizationClient)
@@ -19,6 +21,36 @@ import java.security.MessageDigest
 object GoogleDriveAuthManager {
 
     private const val SCOPE_DRIVE_READONLY = "https://www.googleapis.com/auth/drive.readonly"
+
+    /**
+     * Attempts to obtain a fresh, non-expired Google Drive OAuth2 access token completely silently
+     * (no UI prompt) if the user has already granted Drive permission on this Google account/device.
+     * Returns null when interactive user consent is still required or Play Services is unavailable.
+     */
+    suspend fun tryGetDriveTokenSilently(context: Context): String? {
+        return runCatching {
+            val request = AuthorizationRequest.builder()
+                .setRequestedScopes(listOf(Scope(SCOPE_DRIVE_READONLY)))
+                .build()
+            suspendCancellableCoroutine { cont ->
+                Identity.getAuthorizationClient(context.applicationContext)
+                    .authorize(request)
+                    .addOnSuccessListener { result ->
+                        if (cont.isActive) {
+                            val token = if (!result.hasResolution()) {
+                                result.accessToken?.takeIf { it.isNotBlank() }
+                            } else {
+                                null
+                            }
+                            cont.resume(token)
+                        }
+                    }
+                    .addOnFailureListener {
+                        if (cont.isActive) cont.resume(null)
+                    }
+            }
+        }.getOrNull()
+    }
 
     fun requestDriveAuthorization(
         activity: Activity,

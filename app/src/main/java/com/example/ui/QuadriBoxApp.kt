@@ -86,6 +86,7 @@ import com.example.ui.viewmodel.TrailsViewModel
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.debounce
@@ -178,36 +179,17 @@ fun QuadriBoxApp(
     var pendingDriveAuthEmail by remember { mutableStateOf<String?>(null) }
     var selectedCloudComic by remember { mutableStateOf<ComicEntity?>(null) }
 
-    // Real-time Firebase Firestore cross-device sync (runs strictly while authenticated via key(uid))
+    // Real-time, silent Firebase Firestore bidirectional sync (runs strictly while authenticated via key(uid))
+    // 1. Pulls any comics present in Firebase that are missing locally on every launch & in real time (silently, zero UI lag).
+    // 2. After receiving the current cloud IDs from the first snapshot, uploads ONLY newly detected local comics not yet in Firebase.
     LaunchedEffect(currentUser.uid) {
-        libraryViewModel.setSyncingExistingComics(true)
-        libraryViewModel.setCloudSyncStatus("Lendo HQs existentes e sincronizando no Firebase…")
-        firestoreSyncRepository.upsertUserProfile(currentUser)
-        // Scan only new/unsynced pre-existing comics on disk + Room and upload them to Firebase
-        launch {
-            try {
-                val uploadedCount = comicRepository.scanAndSyncExistingComicsToCloud(
-                    forceFullUpload = false
-                ) { done, total ->
-                    if (total > 0) {
-                        libraryViewModel.setCloudSyncStatus("Enviando HQs existentes para o Firebase ($done/$total)…")
-                    }
-                }
-                if (uploadedCount > 0) {
-                    libraryViewModel.showMessage("$uploadedCount HQ(s) sincronizadas no Firebase!")
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Handled gracefully by snapshot status below
-            } finally {
-                libraryViewModel.setSyncingExistingComics(false)
-            }
+        launch(Dispatchers.IO) {
+            runCatching { firestoreSyncRepository.upsertUserProfile(currentUser) }
         }
-        // Stream all cloud comics + reading progress from Firestore in real time (debounced to coalesce bursts)
+        var didInitialMissingUpload = false
         try {
             firestoreSyncRepository.observeUserComics(currentUser.uid)
-                .debounce(400L)
+                .debounce(350L)
                 .catch { error ->
                     if (error is CancellationException) throw error
                     val message = when (error) {
@@ -217,12 +199,24 @@ fun QuadriBoxApp(
                     libraryViewModel.setCloudSyncStatus(message)
                 }
                 .collect { cloudComics ->
-                    val mergedCount = comicRepository.mergeCloudComicsIntoLocal(cloudComics)
+                    // Pull any comics from Firebase missing locally (batched on Dispatchers.IO, completely silent)
+                    comicRepository.mergeCloudComicsIntoLocal(cloudComics)
                     libraryViewModel.setCloudSyncStatus(
                         "Firebase sincronizado • ${cloudComics.size} HQ(s) na conta"
                     )
-                    if (mergedCount > 0) {
-                        libraryViewModel.showMessage("$mergedCount HQ(s) e leituras atualizadas da sua conta Google!")
+
+                    // Once per session, silently upload ONLY local comics genuinely missing from Firebase
+                    if (!didInitialMissingUpload) {
+                        didInitialMissingUpload = true
+                        val existingCloudIds = cloudComics.map { it.id }.toSet()
+                        launch(Dispatchers.IO) {
+                            runCatching {
+                                comicRepository.scanAndSyncExistingComicsToCloud(
+                                    forceFullUpload = false,
+                                    knownCloudDocIds = existingCloudIds
+                                )
+                            }
+                        }
                     }
                 }
         } catch (e: CancellationException) {

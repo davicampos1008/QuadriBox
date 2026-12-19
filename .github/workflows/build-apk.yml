@@ -178,7 +178,8 @@ jobs:
             "sha1": "${{ steps.keystore.outputs.sha1 }}",
             "sha256": "${{ steps.keystore.outputs.sha256 }}",
             "repo": "${GITHUB_REPOSITORY}",
-            "apkFileName": "QuadriBox-Android.apk"
+            "apkFileName": "QuadriBox-Android.apk",
+            "apkUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/latest-apk/QuadriBox-Android.apk"
           }
           EOF
           NOTES=$(cat <<'EOF'
@@ -195,9 +196,10 @@ jobs:
           )
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" QuadriBox-Android.apk version.json --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+            gh release edit "$TAG" --latest --title "$TITLE" --notes "$NOTES"
           else
             gh release create "$TAG" QuadriBox-Android.apk version.json \
+              --latest \
               --title "$TITLE" \
               --notes "$NOTES"
           fi

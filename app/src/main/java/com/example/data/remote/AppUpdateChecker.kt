@@ -20,6 +20,7 @@ data class AppUpdateInfo(
     val remoteVersionName: String,
     val hasUpdate: Boolean,
     val releaseHtmlUrl: String,
+    val directApkUrl: String? = null,
     val remoteSha256: String?,
     val localSha256: String?,
     val signatureMatches: Boolean?,
@@ -27,9 +28,10 @@ data class AppUpdateInfo(
 )
 
 /**
- * Checks the configured GitHub repository's `latest-apk` release metadata (`version.json` / Release API)
- * to notify the user when a newer QuadriBox version is available on GitHub.
- * Opens the official GitHub Release page in the system browser (no in-app APK download/execution).
+ * Checks the configured GitHub repository's release metadata (`version.json`, `tags/latest-apk`,
+ * or `releases/latest`) so any phone or tablet can check and download updates in the browser
+ * without needing a GitHub account when the repository is Public.
+ * Opens the GitHub Release / APK URL in the system browser (no in-app APK download/execution).
  */
 object AppUpdateChecker {
 
@@ -66,7 +68,14 @@ object AppUpdateChecker {
     fun buildDirectReleaseUrl(repoSlugRaw: String): String? {
         val clean = sanitizeRepoSlug(repoSlugRaw)
         if (clean.isBlank()) return null
-        val url = "https://github.com/$clean/releases/tag/latest-apk"
+        val url = "https://github.com/$clean/releases/latest"
+        return url.takeIf { NetworkModule.isSafeHttpsUrl(it) }
+    }
+
+    fun buildDirectApkUrl(repoSlugRaw: String): String? {
+        val clean = sanitizeRepoSlug(repoSlugRaw)
+        if (clean.isBlank()) return null
+        val url = "https://github.com/$clean/releases/download/latest-apk/QuadriBox-Android.apk"
         return url.takeIf { NetworkModule.isSafeHttpsUrl(it) }
     }
 
@@ -82,21 +91,24 @@ object AppUpdateChecker {
         }
 
         val fallbackHtmlUrl = "https://github.com/$repoSlug/releases/tag/latest-apk"
+        val defaultDirectApkUrl = "https://github.com/$repoSlug/releases/download/latest-apk/QuadriBox-Android.apk"
         val directVersionUrl = "https://github.com/$repoSlug/releases/download/latest-apk/version.json"
-        val apiUrl = "https://api.github.com/repos/$repoSlug/releases/tags/latest-apk"
-        if (!NetworkModule.isSafeHttpsUrl(directVersionUrl) || !NetworkModule.isSafeHttpsUrl(apiUrl)) {
+        val apiTagUrl = "https://api.github.com/repos/$repoSlug/releases/tags/latest-apk"
+        val apiLatestUrl = "https://api.github.com/repos/$repoSlug/releases/latest"
+        if (!NetworkModule.isSafeHttpsUrl(directVersionUrl) || !NetworkModule.isSafeHttpsUrl(apiTagUrl)) {
             return@withContext Result.failure(IllegalArgumentException("URL de repositório inválida."))
         }
 
         runCatching {
             var htmlUrl = fallbackHtmlUrl
+            var directApkUrl: String? = null
             var title = ""
             var notes = ""
             var remoteCode: Int? = null
             var remoteName: String? = null
             var remoteSha256: String? = null
 
-            // Strategy 1: Fast CDN fetch directly from github.com release asset (avoids api.github.com timeouts & rate limits)
+            // Strategy 1: Fast CDN fetch directly from github.com release asset (zero API rate limit, no GitHub login needed on public repos)
             var directHttpStatus: Int? = null
             var lastNetworkError: Throwable? = null
             try {
@@ -114,6 +126,8 @@ object AppUpdateChecker {
                             remoteCode = vJson.optInt("versionCode", -1).takeIf { it > 0 }
                             remoteName = vJson.optString("versionName").takeIf { it.isNotBlank() }
                             remoteSha256 = vJson.optString("sha256").takeIf { it.length >= 20 }
+                            val parsedApkUrl = vJson.optString("apkUrl").takeIf { NetworkModule.isSafeHttpsUrl(it) }
+                            directApkUrl = parsedApkUrl ?: defaultDirectApkUrl
                         }
                     }
                 }
@@ -121,29 +135,15 @@ object AppUpdateChecker {
                 lastNetworkError = t
             }
 
-            // Strategy 2: Fallback to GitHub Releases REST API if direct asset wasn't fetched
+            // Strategy 2 & 3: Fallback to GitHub Releases REST API (`tags/latest-apk`, then `releases/latest`)
             if (remoteCode == null) {
                 try {
-                    val request = Request.Builder()
-                        .url(apiUrl)
-                        .header("Accept", "application/vnd.github+json")
-                        .header("User-Agent", "QuadriBox-Android/${BuildConfig.VERSION_NAME}")
-                        .build()
-
-                    val releaseJson = updateHttpClient.newCall(request).execute().use { resp ->
-                        if (resp.code == 404 || resp.code == 401 || resp.code == 403) {
-                            throw IllegalStateException(
-                                "O repositório $repoSlug parece ser Privado (ou ainda não tem a release 'latest-apk'). " +
-                                    "Toque em \"Abrir Releases no GitHub\" abaixo para acessar usando sua conta logada no celular."
-                            )
-                        }
-                        if (!resp.isSuccessful) {
-                            throw IllegalStateException(
-                                "O GitHub retornou HTTP ${resp.code}. Toque em \"Abrir Releases no GitHub\" abaixo para verificar direto."
-                            )
-                        }
-                        JSONObject(resp.body?.string().orEmpty())
-                    }
+                    val releaseJson = fetchReleaseJson(apiTagUrl)
+                        ?: fetchReleaseJson(apiLatestUrl)
+                        ?: throw IllegalStateException(
+                            "O repositório $repoSlug ainda está Privado no GitHub (ou sem release pública). " +
+                                "Para atualizar em qualquer celular/tablet sem precisar de conta GitHub, mude o repositório para Público em Settings → Danger Zone → Change visibility → Public."
+                        )
 
                     htmlUrl = releaseJson.optString("html_url")
                         .takeIf { NetworkModule.isSafeHttpsUrl(it) }
@@ -155,25 +155,26 @@ object AppUpdateChecker {
                     if (assets != null) {
                         for (i in 0 until assets.length()) {
                             val asset = assets.optJSONObject(i) ?: continue
-                            if (asset.optString("name").equals("version.json", ignoreCase = true)) {
-                                val downloadUrl = asset.optString("browser_download_url")
-                                if (NetworkModule.isSafeHttpsUrl(downloadUrl)) {
-                                    runCatching {
-                                        val vReq = Request.Builder()
-                                            .url(downloadUrl)
-                                            .header("User-Agent", "QuadriBox-Android/${BuildConfig.VERSION_NAME}")
-                                            .build()
-                                        updateHttpClient.newCall(vReq).execute().use { vResp ->
-                                            if (vResp.isSuccessful) {
-                                                val vJson = JSONObject(vResp.body?.string().orEmpty())
-                                                remoteCode = vJson.optInt("versionCode", -1).takeIf { it > 0 }
-                                                remoteName = vJson.optString("versionName").takeIf { it.isNotBlank() }
-                                                remoteSha256 = vJson.optString("sha256").takeIf { it.length >= 20 }
-                                            }
+                            val assetName = asset.optString("name")
+                            val downloadUrl = asset.optString("browser_download_url")
+                            if (assetName.endsWith(".apk", ignoreCase = true) && NetworkModule.isSafeHttpsUrl(downloadUrl)) {
+                                directApkUrl = downloadUrl
+                            }
+                            if (assetName.equals("version.json", ignoreCase = true) && NetworkModule.isSafeHttpsUrl(downloadUrl)) {
+                                runCatching {
+                                    val vReq = Request.Builder()
+                                        .url(downloadUrl)
+                                        .header("User-Agent", "QuadriBox-Android/${BuildConfig.VERSION_NAME}")
+                                        .build()
+                                    updateHttpClient.newCall(vReq).execute().use { vResp ->
+                                        if (vResp.isSuccessful) {
+                                            val vJson = JSONObject(vResp.body?.string().orEmpty())
+                                            remoteCode = vJson.optInt("versionCode", -1).takeIf { it > 0 }
+                                            remoteName = vJson.optString("versionName").takeIf { it.isNotBlank() }
+                                            remoteSha256 = vJson.optString("sha256").takeIf { it.length >= 20 }
                                         }
                                     }
                                 }
-                                break
                             }
                         }
                     }
@@ -197,21 +198,21 @@ object AppUpdateChecker {
                     throw e
                 } catch (e: SocketTimeoutException) {
                     throw IllegalStateException(
-                        "O servidor do GitHub demorou para responder nesta rede Wi-Fi/dados. " +
-                            "Use o botão \"Abrir Releases no GitHub\" abaixo para abrir direto no navegador ou app do GitHub."
+                        "O servidor do GitHub demorou para responder nesta rede. " +
+                            "Toque em \"Abrir Releases no GitHub\" abaixo para acessar direto no navegador."
                     )
                 } catch (e: UnknownHostException) {
                     throw IllegalStateException(
-                        "Sem conexão com o GitHub no momento. Verifique sua internet ou abra Releases direto no botão abaixo."
+                        "Sem conexão com o GitHub no momento. Verifique sua internet ou tente novamente."
                     )
                 } catch (e: IOException) {
                     val hint = if (directHttpStatus == 404) {
-                        "O repositório $repoSlug parece ser Privado. "
+                        "O repositório $repoSlug ainda está Privado no GitHub. Deixe-o Público para atualizar em qualquer aparelho sem login. "
                     } else {
-                        "Não foi possível conectar à API do GitHub nesta rede (${e.localizedMessage ?: "tempo esgotado"}). "
+                        "Não foi possível conectar ao GitHub nesta rede (${e.localizedMessage ?: "tempo esgotado"}). "
                     }
                     throw IllegalStateException(
-                        "${hint}Toque em \"Abrir Releases no GitHub\" abaixo para abrir direto na sua conta."
+                        "${hint}Você também pode tocar em \"Abrir Releases no GitHub\" abaixo."
                     )
                 }
             }
@@ -239,11 +240,29 @@ object AppUpdateChecker {
                 remoteVersionName = remoteName ?: "Nova",
                 hasUpdate = finalRemoteCode > BuildConfig.VERSION_CODE,
                 releaseHtmlUrl = htmlUrl,
+                directApkUrl = directApkUrl ?: defaultDirectApkUrl.takeIf { NetworkModule.isSafeHttpsUrl(it) },
                 remoteSha256 = normalizedRemoteSha,
                 localSha256 = localSha256,
                 signatureMatches = sigMatches,
                 releaseNotes = notes
             )
+        }
+    }
+
+    private fun fetchReleaseJson(apiUrl: String): JSONObject? {
+        val request = Request.Builder()
+            .url(apiUrl)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "QuadriBox-Android/${BuildConfig.VERSION_NAME}")
+            .build()
+        return updateHttpClient.newCall(request).execute().use { resp ->
+            when {
+                resp.code == 404 || resp.code == 401 || resp.code == 403 -> null
+                !resp.isSuccessful -> throw IllegalStateException(
+                    "O GitHub retornou HTTP ${resp.code}. Toque em \"Abrir Releases no GitHub\" abaixo para verificar direto."
+                )
+                else -> JSONObject(resp.body?.string().orEmpty())
+            }
         }
     }
 }

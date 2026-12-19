@@ -138,7 +138,7 @@ class FirestoreComicSyncRepository(
             .document(userId)
             .collection("comics")
             .orderBy("updatedAt", Query.Direction.DESCENDING)
-            .limit(500)
+            .limit(2000)
 
         val registration = query.addSnapshotListener { snapshot, error ->
             if (error != null) {
@@ -157,29 +157,148 @@ class FirestoreComicSyncRepository(
     /**
      * Fetches existing cloud document IDs once so startup sync only uploads comics that are
      * genuinely missing from Firestore instead of rewriting the entire library on every launch.
+     * Returns Result.failure on network/permission errors so callers never accidentally re-upload everything.
      */
-    suspend fun fetchExistingCloudDocIds(userId: String): Set<String> {
+    suspend fun fetchExistingCloudDocIds(userId: String): Result<Set<String>> {
         return try {
             val snap = firestore.collection("users")
                 .document(userId)
                 .collection("comics")
-                .limit(500)
+                .limit(2000)
                 .get()
                 .await()
-            snap.documents.map { it.id }.toSet()
+            Result.success(snap.documents.map { it.id }.toSet())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Failed fetching existing cloud doc IDs: ${e.message}")
-            emptySet()
+            Result.failure(e)
         }
+    }
+
+    private fun buildMutableFields(comic: ComicEntity): Map<String, Any?> {
+        val cleanFolder = ComicMetadataParser.extractCleanFolderName(comic.title, comic.seriesName)
+            .take(200)
+            .ifBlank { "Avulsos" }
+        val safeTitle = comic.title.trim().take(300).ifBlank { "Quadrinho Sem Título" }
+        val safeSeries = comic.seriesName.trim().take(200).ifBlank { cleanFolder }
+        val safeFolderPath = ComicMetadataParser
+            .buildHierarchicalFolderPath(safeTitle, safeSeries)
+            .take(300)
+        val safeAuthor = comic.author.trim().take(200)
+        val safeFormat = comic.format.trim().uppercase().let { if (it in supportedFormats) it else "CBZ" }
+        val safeVolume = comic.volumeNumber?.coerceIn(0, 99999)
+        val safeRemoteUrl = (comic.remoteUrl?.trim()?.takeIf { it.isNotBlank() }
+            ?: comic.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { id ->
+                if (comic.isDriveAuthRequired) {
+                    "https://www.googleapis.com/drive/v3/files/$id?alt=media"
+                } else {
+                    "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+                }
+            })?.take(2000)
+        val safeThumbUrl = (comic.thumbnailUrl?.trim()?.takeIf { it.isNotBlank() }
+            ?: comic.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { id ->
+                "https://drive.google.com/thumbnail?id=$id&sz=w400"
+            })?.take(2000)
+        val safeSource = comic.sourceLabel.trim().take(120).ifBlank { "Dispositivo" }
+        val safeDriveEmail = comic.driveAccountEmail?.trim()?.takeIf { it.isNotBlank() }?.take(200)
+        val safeReadingMode = comic.readingMode.trim().uppercase().let {
+            if (it in supportedReadingModes) it else ReadingMode.LTR.name
+        }
+        val safeTotalPages = comic.totalPages.coerceIn(0, 50000)
+        val safeCurrentPage = comic.currentPage.coerceIn(0, 50000)
+        val safeFileSize = comic.fileSizeBytes.coerceAtLeast(0L)
+        val safeBookmarks = comic.bookmarkedPagesCsv.trim().take(2000)
+        val safeLastRead = (comic.lastReadAt ?: 0L).coerceAtLeast(0L)
+
+        return mapOf(
+            "title" to safeTitle,
+            "seriesName" to safeSeries,
+            "folderName" to cleanFolder,
+            "folderPath" to safeFolderPath,
+            "author" to safeAuthor,
+            "format" to safeFormat,
+            "volumeNumber" to safeVolume,
+            "remoteUrl" to safeRemoteUrl,
+            "thumbnailUrl" to safeThumbUrl,
+            "sourceLabel" to safeSource,
+            "driveAccountEmail" to safeDriveEmail,
+            "driveAuthRequired" to comic.isDriveAuthRequired,
+            "compressedBundle" to comic.isCompressedBundle,
+            "fileSizeBytes" to safeFileSize,
+            "totalPages" to safeTotalPages,
+            "currentPage" to safeCurrentPage,
+            "completed" to comic.isCompleted,
+            "favorite" to comic.isFavorite,
+            "bookmarks" to safeBookmarks,
+            "readingMode" to safeReadingMode,
+            "lastReadAtMs" to safeLastRead,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
+
+    /**
+     * Uploads a list of newly detected local comics that do not yet exist in Firestore using
+     * chunked WriteBatches (200 docs/batch) for fast, silent background sync with minimal overhead.
+     * Falls back per-document only if a chunk hits a concurrent-create race condition.
+     */
+    suspend fun uploadMissingComicsBatch(
+        comics: List<ComicEntity>,
+        onProgress: (synced: Int, total: Int) -> Unit = { _, _ -> }
+    ): Int {
+        val uid = currentUserId() ?: return 0
+        if (comics.isEmpty()) return 0
+
+        val collectionRef = firestore.collection("users")
+            .document(uid)
+            .collection("comics")
+
+        var synced = 0
+        val total = comics.size
+        val chunks = comics.chunked(200)
+        for (chunk in chunks) {
+            val batchResult = try {
+                val batch = firestore.batch()
+                for (comic in chunk) {
+                    val docId = computeCloudDocId(comic)
+                    val createPayload = (buildMutableFields(comic) + mapOf(
+                        "userId" to uid,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )).filterValues { it != null }
+                    batch.set(collectionRef.document(docId), createPayload)
+                }
+                batch.commit().await()
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Batch create fallback for ${chunk.size} comics: ${e.message}")
+                false
+            }
+
+            if (batchResult) {
+                synced += chunk.size
+                onProgress(synced, total)
+            } else {
+                for (comic in chunk) {
+                    if (syncComicToCloud(comic, preferDirectCreate = false).isSuccess) {
+                        synced++
+                    }
+                }
+                onProgress(synced, total)
+            }
+        }
+        return synced
     }
 
     /**
      * Creates or updates a comic document in `/users/{uid}/comics/{comicId}`,
      * preserving `createdAt` and `userId` on updates per security rules.
      */
-    suspend fun syncComicToCloud(comic: ComicEntity): Result<Unit> {
+    suspend fun syncComicToCloud(
+        comic: ComicEntity,
+        preferDirectCreate: Boolean = false
+    ): Result<Unit> {
         val uid = currentUserId() ?: return Result.success(Unit)
         val docId = computeCloudDocId(comic)
         val path = "users/$uid/comics/$docId"
@@ -189,75 +308,31 @@ class FirestoreComicSyncRepository(
                 .collection("comics")
                 .document(docId)
 
-            val cleanFolder = ComicMetadataParser.extractCleanFolderName(comic.title, comic.seriesName)
-                .take(200)
-                .ifBlank { "Avulsos" }
-            val safeTitle = comic.title.trim().take(300).ifBlank { "Quadrinho Sem Título" }
-            val safeSeries = comic.seriesName.trim().take(200).ifBlank { cleanFolder }
-            val safeFolderPath = ComicMetadataParser
-                .buildHierarchicalFolderPath(safeTitle, safeSeries)
-                .take(300)
-            val safeAuthor = comic.author.trim().take(200)
-            val safeFormat = comic.format.trim().uppercase().let { if (it in supportedFormats) it else "CBZ" }
-            val safeVolume = comic.volumeNumber?.coerceIn(0, 99999)
-            val safeRemoteUrl = (comic.remoteUrl?.trim()?.takeIf { it.isNotBlank() }
-                ?: comic.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { id ->
-                    if (comic.isDriveAuthRequired) {
-                        "https://www.googleapis.com/drive/v3/files/$id?alt=media"
+            val mutableFields = buildMutableFields(comic)
+            val updatePayload = mutableFields.filterValues { it != null }
+            val createPayload = (mutableFields + mapOf(
+                "userId" to uid,
+                "createdAt" to FieldValue.serverTimestamp()
+            )).filterValues { it != null }
+
+            if (preferDirectCreate) {
+                try {
+                    docRef.set(createPayload).await()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        // Document likely already exists and rules enforce immutable createdAt; update instead
+                        docRef.update(updatePayload).await()
                     } else {
-                        "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+                        throw e
                     }
-                })?.take(2000)
-            val safeThumbUrl = (comic.thumbnailUrl?.trim()?.takeIf { it.isNotBlank() }
-                ?: comic.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { id ->
-                    "https://drive.google.com/thumbnail?id=$id&sz=w400"
-                })?.take(2000)
-            val safeSource = comic.sourceLabel.trim().take(120).ifBlank { "Dispositivo" }
-            val safeDriveEmail = comic.driveAccountEmail?.trim()?.takeIf { it.isNotBlank() }?.take(200)
-            val safeReadingMode = comic.readingMode.trim().uppercase().let {
-                if (it in supportedReadingModes) it else ReadingMode.LTR.name
-            }
-            val safeTotalPages = comic.totalPages.coerceIn(0, 50000)
-            val safeCurrentPage = comic.currentPage.coerceIn(0, 50000)
-            val safeFileSize = comic.fileSizeBytes.coerceAtLeast(0L)
-            val safeBookmarks = comic.bookmarkedPagesCsv.trim().take(2000)
-            val safeLastRead = (comic.lastReadAt ?: 0L).coerceAtLeast(0L)
-
-            val mutableFields = mutableMapOf<String, Any?>(
-                "title" to safeTitle,
-                "seriesName" to safeSeries,
-                "folderName" to cleanFolder,
-                "folderPath" to safeFolderPath,
-                "author" to safeAuthor,
-                "format" to safeFormat,
-                "volumeNumber" to safeVolume,
-                "remoteUrl" to safeRemoteUrl,
-                "thumbnailUrl" to safeThumbUrl,
-                "sourceLabel" to safeSource,
-                "driveAccountEmail" to safeDriveEmail,
-                "driveAuthRequired" to comic.isDriveAuthRequired,
-                "compressedBundle" to comic.isCompressedBundle,
-                "fileSizeBytes" to safeFileSize,
-                "totalPages" to safeTotalPages,
-                "currentPage" to safeCurrentPage,
-                "completed" to comic.isCompleted,
-                "favorite" to comic.isFavorite,
-                "bookmarks" to safeBookmarks,
-                "readingMode" to safeReadingMode,
-                "lastReadAtMs" to safeLastRead,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-
-            val snap = docRef.get().await()
-            if (snap.exists()) {
-                val updatePayload = mutableFields.filterValues { it != null }
-                docRef.update(updatePayload).await()
+                }
             } else {
-                val createPayload = (mutableFields + mapOf(
-                    "userId" to uid,
-                    "createdAt" to FieldValue.serverTimestamp()
-                )).filterValues { it != null }
-                docRef.set(createPayload).await()
+                val snap = docRef.get().await()
+                if (snap.exists()) {
+                    docRef.update(updatePayload).await()
+                } else {
+                    docRef.set(createPayload).await()
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {

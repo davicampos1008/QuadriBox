@@ -234,8 +234,13 @@ fun UpdateCheckerSheet(
                             }
                         }
 
+                        val primaryUrl = if (updateInfo.hasUpdate && !updateInfo.directApkUrl.isNullOrBlank()) {
+                            updateInfo.directApkUrl
+                        } else {
+                            updateInfo.releaseHtmlUrl
+                        }
                         Button(
-                            onClick = { onOpenReleaseInBrowser(updateInfo.releaseHtmlUrl) },
+                            onClick = { onOpenReleaseInBrowser(primaryUrl) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp)
@@ -244,8 +249,20 @@ fun UpdateCheckerSheet(
                             Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                if (updateInfo.hasUpdate) "Baixar v${updateInfo.remoteVersionName} no GitHub" else "Abrir Release no GitHub"
+                                if (updateInfo.hasUpdate) "Baixar APK v${updateInfo.remoteVersionName} Direto" else "Abrir Release no GitHub"
                             )
+                        }
+
+                        if (updateInfo.hasUpdate && !updateInfo.directApkUrl.isNullOrBlank()) {
+                            OutlinedButton(
+                                onClick = { onOpenReleaseInBrowser(updateInfo.releaseHtmlUrl) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("update_view_release_notes_button")
+                            ) {
+                                Text("Ver página da Release no GitHub")
+                            }
                         }
                     }
                 }

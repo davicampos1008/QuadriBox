@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
@@ -137,6 +138,7 @@ fun LibraryScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var sortMenuExpanded by remember { mutableStateOf(false) }
+    var moreMenuExpanded by remember { mutableStateOf(false) }
     var showStorageSheet by remember { mutableStateOf(false) }
     var showPermissionsSheet by remember { mutableStateOf(false) }
     var showAccountSheet by remember { mutableStateOf(false) }
@@ -197,7 +199,11 @@ fun LibraryScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = stringResource(R.string.app_name),
-                            style = MaterialTheme.typography.headlineLarge,
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
@@ -209,6 +215,8 @@ fun LibraryScreen(
                                     "${uiState.offlineCount} HQ(s) offline • ${ComicMetadataParser.formatFileSize(uiState.totalStorageBytes)}"
                             },
                             style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -235,45 +243,6 @@ fun LibraryScreen(
                                     tint = MaterialTheme.colorScheme.secondary
                                 )
                             }
-                        }
-
-                        IconButton(
-                            onClick = onOpenUpdateChecker,
-                            modifier = Modifier.testTag("library_update_checker_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.SystemUpdate,
-                                contentDescription = "Verificar atualizações no GitHub",
-                                tint = if (updateInfo?.hasUpdate == true) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
-                        }
-
-                        IconButton(
-                            onClick = { showPermissionsSheet = true },
-                            modifier = Modifier.testTag("library_permissions_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.VerifiedUser,
-                                contentDescription = "Permissões e acesso do Android",
-                                tint = MaterialTheme.colorScheme.tertiary
-                            )
-                        }
-
-                        IconButton(
-                            onClick = {
-                                viewModel.refreshCbrCacheSize()
-                                showStorageSheet = true
-                            },
-                            modifier = Modifier.testTag("library_storage_cleanup_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CleaningServices,
-                                contentDescription = "Liberar memória apagando HQs lidas"
-                            )
                         }
 
                         Box {
@@ -312,14 +281,103 @@ fun LibraryScreen(
                             }
                         }
 
-                        IconButton(
-                            onClick = onToggleTheme,
-                            modifier = Modifier.testTag("library_theme_toggle")
-                        ) {
-                            Icon(
-                                imageVector = if (darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                                contentDescription = if (darkTheme) "Mudar para tema claro" else "Mudar para tema escuro"
-                            )
+                        Box {
+                            IconButton(
+                                onClick = { moreMenuExpanded = true },
+                                modifier = Modifier.testTag("library_more_options_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MoreVert,
+                                    contentDescription = "Mais opções da estante",
+                                    tint = if (updateInfo?.hasUpdate == true) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    }
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = moreMenuExpanded,
+                                onDismissRequest = { moreMenuExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (updateInfo?.hasUpdate == true) {
+                                                "Nova versão v${updateInfo.remoteVersionName}"
+                                            } else {
+                                                "Atualizações do GitHub"
+                                            },
+                                            fontWeight = if (updateInfo?.hasUpdate == true) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (updateInfo?.hasUpdate == true) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            }
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.SystemUpdate,
+                                            contentDescription = null,
+                                            tint = if (updateInfo?.hasUpdate == true) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    },
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onOpenUpdateChecker()
+                                    },
+                                    modifier = Modifier.testTag("library_update_checker_button")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Liberar memória / cache") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.CleaningServices,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        viewModel.refreshCbrCacheSize()
+                                        showStorageSheet = true
+                                    },
+                                    modifier = Modifier.testTag("library_storage_cleanup_button")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Permissões do Android") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.VerifiedUser,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.tertiary
+                                        )
+                                    },
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        showPermissionsSheet = true
+                                    },
+                                    modifier = Modifier.testTag("library_permissions_button")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (darkTheme) "Tema Claro" else "Tema Escuro") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        onToggleTheme()
+                                    },
+                                    modifier = Modifier.testTag("library_theme_toggle")
+                                )
+                            }
                         }
                     }
                 }

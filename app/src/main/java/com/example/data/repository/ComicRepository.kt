@@ -72,7 +72,7 @@ class ComicRepository(
     private val driveScanner = DriveCatalogScanner(
         comicDao = comicDao,
         onComicCataloged = { comic ->
-            firestoreSyncRepository?.syncComicToCloud(comic)
+            runCatching { firestoreSyncRepository?.syncComicToCloud(comic, preferDirectCreate = true) }
         }
     )
 
@@ -197,6 +197,7 @@ class ComicRepository(
      */
     suspend fun scanAndSyncExistingComicsToCloud(
         forceFullUpload: Boolean = false,
+        knownCloudDocIds: Set<String>? = null,
         onProgress: (synced: Int, total: Int) -> Unit = { _, _ -> }
     ): Int = withContext(Dispatchers.IO) {
         val syncRepo = firestoreSyncRepository ?: return@withContext 0
@@ -258,7 +259,7 @@ class ComicRepository(
             comicDao.insertComics(newlyIndexed)
         }
 
-        // 2. Read all existing comics in Room, batch-normalize folder hierarchy & upload missing ones to Firebase
+        // 2. Compare local comics against already-known cloud doc IDs and upload ONLY missing ones
         val allLocal = if (newlyIndexed.isNotEmpty()) comicDao.getAllComicsOnce() else existingList
         if (allLocal.isEmpty()) {
             onProgress(0, 0)
@@ -267,8 +268,15 @@ class ComicRepository(
 
         val existingCloudIds = if (forceFullUpload) {
             emptySet()
+        } else if (knownCloudDocIds != null) {
+            knownCloudDocIds
         } else {
-            syncRepo.fetchExistingCloudDocIds(uid)
+            val fetched = syncRepo.fetchExistingCloudDocIds(uid)
+            if (fetched.isFailure) {
+                // Never re-upload the whole library when Firestore is offline or unreachable
+                return@withContext 0
+            }
+            fetched.getOrThrow()
         }
 
         val dirtyLocalUpdates = mutableListOf<ComicEntity>()
@@ -285,7 +293,7 @@ class ComicRepository(
 
             var refreshedCoverPath = comic.coverPath
             var refreshedPages = comic.totalPages
-            if (!comic.isCloudOnly && comic.filePath.isNotBlank()) {
+            if (forceFullUpload && !comic.isCloudOnly && comic.filePath.isNotBlank()) {
                 val localFile = File(comic.filePath)
                 val coverMissing = refreshedCoverPath.isNullOrBlank() || !File(refreshedCoverPath).exists()
                 if (localFile.exists() && (coverMissing || refreshedPages <= 0)) {
@@ -324,10 +332,14 @@ class ComicRepository(
             return@withContext 0
         }
 
+        if (!forceFullUpload) {
+            return@withContext syncRepo.uploadMissingComicsBatch(comicsToUpload, onProgress)
+        }
+
         var syncedCount = 0
         var lastProgressEmitMs = 0L
         comicsToUpload.forEachIndexed { index, comic ->
-            if (syncRepo.syncComicToCloud(comic).isSuccess) {
+            if (syncRepo.syncComicToCloud(comic, preferDirectCreate = false).isSuccess) {
                 syncedCount++
             }
             val now = System.currentTimeMillis()
@@ -633,7 +645,7 @@ class ComicRepository(
                         isCompressedBundle = fmt == "ZIP" || fmt == "RAR"
                     )
                     val insertedId = comicDao.insertComic(entity)
-                    firestoreSyncRepository?.syncComicToCloud(entity.copy(id = insertedId))
+                    runCatching { firestoreSyncRepository?.syncComicToCloud(entity.copy(id = insertedId), preferDirectCreate = true) }
                     return@withContext Result.success("\"${entity.title}\" ($fmt) adicionado online e salvo na sua conta! Toque nele na estante para abrir.")
                 }
             }
@@ -669,7 +681,7 @@ class ComicRepository(
                 isCompressedBundle = fmt == "ZIP" || fmt == "RAR"
             )
             val insertedId = comicDao.insertComic(entity)
-            firestoreSyncRepository?.syncComicToCloud(entity.copy(id = insertedId))
+            runCatching { firestoreSyncRepository?.syncComicToCloud(entity.copy(id = insertedId), preferDirectCreate = true) }
             return@withContext Result.success("\"${entity.title}\" ($fmt) adicionado online e salvo na sua conta! Toque para abrir.")
         }
 
@@ -699,7 +711,7 @@ class ComicRepository(
                 isCompressedBundle = fmt == "ZIP" || fmt == "RAR"
             )
             val insertedId = comicDao.insertComic(entity)
-            firestoreSyncRepository?.syncComicToCloud(entity.copy(id = insertedId))
+            runCatching { firestoreSyncRepository?.syncComicToCloud(entity.copy(id = insertedId), preferDirectCreate = true) }
             return@withContext Result.success("\"${entity.title}\" ($fmt) catalogado online e sincronizado na conta!")
         }
 
@@ -2245,7 +2257,7 @@ class ComicRepository(
         )
         val insertedId = comicDao.insertComic(entity)
         val savedEntity = entity.copy(id = insertedId)
-        firestoreSyncRepository?.syncComicToCloud(savedEntity)
+        runCatching { firestoreSyncRepository?.syncComicToCloud(savedEntity, preferDirectCreate = true) }
         val folderSummary = summaryParts.joinToString(" • ")
         if (applyExternalDestinationSync) {
             DownloadNotificationHelper.notifyComicDownloaded(

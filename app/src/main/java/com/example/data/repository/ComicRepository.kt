@@ -136,19 +136,22 @@ class ComicRepository(
                 ?: cloud.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { byRemoteUrl[it] }
                 ?: extractedDriveId?.let { byDriveId[it] }
 
-            val cleanFolder = ComicMetadataParser.extractCleanFolderName(
-                rawTitle = cloud.title,
-                fallbackSeries = cloud.folderName.ifBlank { cloud.seriesName }
+            val cloudFolderName = ComicMetadataParser.extractContainingFolderName(
+                folderPath = cloud.folderPath.ifBlank { cloud.folderName },
+                fallbackSeries = cloud.seriesName.ifBlank {
+                    ComicMetadataParser.extractCleanFolderName(cloud.title, cloud.folderName)
+                }
             )
-            val hierarchicalFolder = ComicMetadataParser.buildHierarchicalFolderPath(
-                rawTitle = cloud.title,
-                fallbackSeries = cleanFolder
+            val preservedFolderPath = cloud.folderPath.trim().ifBlank { cloudFolderName }
+            val resolvedCloudTitle = ComicMetadataParser.formatDisplayTitleForFolder(
+                folderName = cloudFolderName,
+                rawTitle = cloud.title.ifBlank { "Quadrinho Sem Título" }
             )
 
             if (matchedLocal == null) {
                 val entity = ComicEntity(
-                    title = cloud.title.ifBlank { "Quadrinho Sem Título" },
-                    seriesName = cleanFolder,
+                    title = resolvedCloudTitle,
+                    seriesName = cloudFolderName,
                     volumeNumber = cloud.volumeNumber,
                     author = cloud.author,
                     format = cloud.format.ifBlank { "CBZ" },
@@ -167,7 +170,7 @@ class ComicRepository(
                     lastReadAt = cloud.lastReadAtMs.takeIf { it > 0L },
                     isDownloaded = false,
                     remoteUrl = cloud.remoteUrl,
-                    folderPath = hierarchicalFolder,
+                    folderPath = preservedFolderPath,
                     thumbnailUrl = cloud.thumbnailUrl,
                     driveAccountEmail = cloud.driveAccountEmail,
                     isDriveAuthRequired = cloud.driveAuthRequired,
@@ -189,11 +192,20 @@ class ComicRepository(
                     .joinToString(",")
                 val mergedThumb = matchedLocal.thumbnailUrl?.takeIf { it.isNotBlank() } ?: cloud.thumbnailUrl
                 val mergedRemote = matchedLocal.remoteUrl?.takeIf { it.isNotBlank() } ?: cloud.remoteUrl
-                val mergedSeries = cleanFolder
+                val mergedFolderPath = matchedLocal.folderPath.trim().ifBlank { preservedFolderPath }
+                val mergedFolderName = ComicMetadataParser.extractContainingFolderName(
+                    folderPath = mergedFolderPath,
+                    fallbackSeries = matchedLocal.seriesName.ifBlank { cloudFolderName }
+                )
+                val mergedTitle = ComicMetadataParser.formatDisplayTitleForFolder(
+                    folderName = mergedFolderName,
+                    rawTitle = matchedLocal.title
+                )
 
                 val updated = matchedLocal.copy(
-                    seriesName = mergedSeries,
-                    folderPath = hierarchicalFolder,
+                    title = mergedTitle,
+                    seriesName = mergedFolderName,
+                    folderPath = mergedFolderPath,
                     volumeNumber = matchedLocal.volumeNumber ?: cloud.volumeNumber,
                     author = matchedLocal.author.ifBlank { cloud.author },
                     currentPage = mergedCurrentPage,
@@ -269,21 +281,22 @@ class ComicRepository(
                     .orEmpty()
                 val isVisitedSiteFile = grandParentDirName.equals(SITE_DOWNLOADS_ROOT_FOLDER, ignoreCase = true) ||
                     parentDirName.equals(SITE_DOWNLOADS_ROOT_FOLDER, ignoreCase = true)
-                val cleanSeries = if (isVisitedSiteFile) {
-                    parentDirName.ifBlank { SITE_DOWNLOADS_ROOT_FOLDER }
-                } else {
-                    ComicMetadataParser.extractCleanFolderName(parsed.title, parentDirName.ifBlank { parsed.seriesName })
+                val cleanFolder = when {
+                    isVisitedSiteFile -> parentDirName.ifBlank { SITE_DOWNLOADS_ROOT_FOLDER }
+                    parentDirName.isNotBlank() -> parentDirName
+                    else -> ComicMetadataParser.extractCleanFolderName(parsed.title, parsed.seriesName)
                 }
-                val hierarchicalPath = if (isVisitedSiteFile) {
-                    "$SITE_DOWNLOADS_ROOT_FOLDER / $cleanSeries"
+                val savedFolderPath = if (isVisitedSiteFile) {
+                    "$SITE_DOWNLOADS_ROOT_FOLDER / $cleanFolder"
                 } else {
-                    ComicMetadataParser.buildHierarchicalFolderPath(parsed.title, cleanSeries)
+                    cleanFolder
                 }
+                val displayTitle = ComicMetadataParser.formatDisplayTitleForFolder(cleanFolder, parsed.title)
                 val (coverPath, totalPages) = archiveEngine.extractCoverImage(file)
                 newlyIndexed.add(
                     ComicEntity(
-                        title = parsed.title,
-                        seriesName = cleanSeries,
+                        title = displayTitle,
+                        seriesName = cleanFolder,
                         volumeNumber = parsed.volumeNumber,
                         format = formatLabel,
                         filePath = file.absolutePath,
@@ -291,10 +304,10 @@ class ComicRepository(
                         fileSizeBytes = file.length(),
                         totalPages = totalPages,
                         currentPage = 0,
-                        sourceLabel = if (isVisitedSiteFile) "Site: $cleanSeries" else "Dispositivo",
+                        sourceLabel = if (isVisitedSiteFile) "Site: $cleanFolder" else "Dispositivo",
                         addedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
                         isDownloaded = true,
-                        folderPath = hierarchicalPath
+                        folderPath = savedFolderPath
                     )
                 )
                 existingPaths.add(file.absolutePath)
@@ -326,20 +339,18 @@ class ComicRepository(
 
         val dirtyLocalUpdates = mutableListOf<ComicEntity>()
         val comicsToUpload = mutableListOf<ComicEntity>()
-        val collectionAssignments = ComicMetadataParser.resolveCollectionFolderAssignments(
-            allLocal.map { it.id to it.title }
-        )
 
         for (comic in allLocal) {
             val parsed = ComicMetadataParser.parseFilename(comic.title)
-            val assigned = collectionAssignments[comic.id]
-            val cleanSeries = assigned?.folderName?.takeIf { it.isNotBlank() }
-                ?: ComicMetadataParser.extractCleanFolderName(
-                    rawTitle = comic.title,
-                    fallbackSeries = comic.seriesName.ifBlank { comic.folderPath }
-                )
-            val hierarchicalPath = ComicMetadataParser.buildHierarchicalFolderPath(comic.title, cleanSeries)
-            val resolvedVolume = assigned?.volumeNumber ?: comic.volumeNumber ?: parsed.volumeNumber
+            val containingFolder = ComicMetadataParser.extractContainingFolderName(
+                folderPath = comic.folderPath,
+                fallbackSeries = comic.seriesName.ifBlank {
+                    ComicMetadataParser.extractCleanFolderName(comic.title, comic.seriesName)
+                }
+            )
+            val preservedFolderPath = comic.folderPath.trim().ifBlank { containingFolder }
+            val resolvedTitle = ComicMetadataParser.formatDisplayTitleForFolder(containingFolder, comic.title)
+            val resolvedVolume = comic.volumeNumber ?: parsed.volumeNumber
 
             var refreshedCoverPath = comic.coverPath
             var refreshedPages = comic.totalPages
@@ -356,8 +367,9 @@ class ComicRepository(
             }
 
             val updatedComic = comic.copy(
-                seriesName = cleanSeries,
-                folderPath = hierarchicalPath,
+                title = resolvedTitle,
+                seriesName = containingFolder,
+                folderPath = preservedFolderPath,
                 volumeNumber = resolvedVolume,
                 coverPath = refreshedCoverPath,
                 totalPages = refreshedPages
@@ -1048,12 +1060,13 @@ class ComicRepository(
         onProgress("Varrendo pasta e subpastas…", "Procurando CBR, CBZ, PDF, MOBI, EPUB, ZIP e RAR…", -1f)
         runCatching {
             val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val rootFolderName = resolveTreeRootFolderName(treeUri, rootDocId)
             val comicDocs = mutableListOf<Triple<Uri, String, String?>>()
             var foldersScanned = 1
             collectComicDocsFromTree(
                 treeUri = treeUri,
                 parentDocId = rootDocId,
-                currentFolderName = null,
+                currentFolderName = rootFolderName,
                 results = comicDocs,
                 maxDepth = 10,
                 onFolderEntered = {
@@ -1505,12 +1518,13 @@ class ComicRepository(
         updateTransfer(transferKey, "Pasta selecionada", -1f, "Varrendo pasta e subpastas por CBR, CBZ e PDF…")
         runCatching {
             val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val rootFolderName = resolveTreeRootFolderName(treeUri, rootDocId)
             val comicDocs = mutableListOf<Triple<Uri, String, String?>>()
             var foldersScanned = 1
             collectComicDocsFromTree(
                 treeUri = treeUri,
                 parentDocId = rootDocId,
-                currentFolderName = null,
+                currentFolderName = rootFolderName,
                 results = comicDocs,
                 maxDepth = 8,
                 onFolderEntered = { foldersScanned++ }
@@ -2446,10 +2460,10 @@ class ComicRepository(
         author: String,
         readingMode: ReadingMode
     ) {
-        val cleanTitle = title.trim().ifBlank { comic.title }
-        val cleanSeries = ComicMetadataParser.extractCleanFolderName(
-            rawTitle = seriesName.trim().ifBlank { cleanTitle },
-            fallbackSeries = comic.seriesName
+        val cleanSeries = seriesName.trim().ifBlank { comic.seriesName.ifBlank { "Avulsos" } }
+        val cleanTitle = ComicMetadataParser.formatDisplayTitleForFolder(
+            folderName = cleanSeries,
+            rawTitle = title.trim().ifBlank { comic.title }
         )
         val updated = comic.copy(
             title = cleanTitle,
@@ -2663,8 +2677,10 @@ class ComicRepository(
         }
 
         val parsed = ComicMetadataParser.parseFilename(originalFileName)
-        val finalTitle = overrideTitle?.takeIf { it.isNotBlank() } ?: parsed.title
-        val finalSeries = overrideSeries?.takeIf { it.isNotBlank() } ?: parsed.seriesName
+        val explicitFolder = overrideSeries?.trim()?.takeIf { it.isNotBlank() }
+        val finalSeries = explicitFolder ?: parsed.seriesName
+        val rawTitle = overrideTitle?.takeIf { it.isNotBlank() } ?: parsed.title
+        val finalTitle = ComicMetadataParser.formatDisplayTitleForFolder(finalSeries, rawTitle)
 
         // 1. Place inside fuzzy-matched (or newly created) series folder on Android
         val (seriesDir, localFolderOutcome) = smartStorage.resolveAppSeriesFolder(
@@ -2756,10 +2772,11 @@ class ComicRepository(
             }
         }
 
-        val normalizedSeries = if (!dedicatedParentFolder.isNullOrBlank()) {
-            SmartFolderMatcher.sanitizeFolderName(finalSeries).ifBlank { SITE_DOWNLOADS_ROOT_FOLDER }
-        } else {
-            ComicMetadataParser.extractCleanFolderName(finalTitle, finalSeries)
+        val normalizedSeries = when {
+            !dedicatedParentFolder.isNullOrBlank() ->
+                SmartFolderMatcher.sanitizeFolderName(finalSeries).ifBlank { SITE_DOWNLOADS_ROOT_FOLDER }
+            !explicitFolder.isNullOrBlank() -> explicitFolder
+            else -> ComicMetadataParser.extractCleanFolderName(finalTitle, finalSeries)
         }
         val entityFolderPath = if (!dedicatedParentFolder.isNullOrBlank()) {
             "${SmartFolderMatcher.sanitizeFolderName(dedicatedParentFolder)} / $normalizedSeries"
@@ -2800,6 +2817,23 @@ class ComicRepository(
             comic = savedEntity,
             folderSummary = folderSummary
         )
+    }
+
+    private fun resolveTreeRootFolderName(treeUri: Uri, rootDocId: String): String? {
+        val docUri = runCatching { DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId) }.getOrNull()
+        val queried = docUri?.let { uri ->
+            runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+            }.getOrNull()
+        }
+        return queried?.trim()?.takeIf { it.isNotBlank() }
+            ?: rootDocId.substringAfterLast('/').substringAfterLast(':').trim().takeIf { it.isNotBlank() }
     }
 
     private fun collectComicDocsFromTree(

@@ -177,14 +177,13 @@ class FirestoreComicSyncRepository(
     }
 
     private fun buildMutableFields(comic: ComicEntity): Map<String, Any?> {
-        val cleanFolder = ComicMetadataParser.extractCleanFolderName(comic.title, comic.seriesName)
-            .take(200)
-            .ifBlank { "Avulsos" }
+        val containingFolder = ComicMetadataParser.extractContainingFolderName(
+            folderPath = comic.folderPath,
+            fallbackSeries = comic.seriesName
+        ).take(200).ifBlank { "Avulsos" }
         val safeTitle = comic.title.trim().take(300).ifBlank { "Quadrinho Sem Título" }
-        val safeSeries = comic.seriesName.trim().take(200).ifBlank { cleanFolder }
-        val safeFolderPath = ComicMetadataParser
-            .buildHierarchicalFolderPath(safeTitle, safeSeries)
-            .take(300)
+        val safeSeries = comic.seriesName.trim().take(200).ifBlank { containingFolder }
+        val safeFolderPath = comic.folderPath.trim().take(300).ifBlank { safeSeries }
         val safeAuthor = comic.author.trim().take(200)
         val safeFormat = comic.format.trim().uppercase().let { if (it in supportedFormats) it else "CBZ" }
         val safeVolume = comic.volumeNumber?.coerceIn(0, 99999)
@@ -214,7 +213,7 @@ class FirestoreComicSyncRepository(
         return mapOf(
             "title" to safeTitle,
             "seriesName" to safeSeries,
-            "folderName" to cleanFolder,
+            "folderName" to containingFolder,
             "folderPath" to safeFolderPath,
             "author" to safeAuthor,
             "format" to safeFormat,

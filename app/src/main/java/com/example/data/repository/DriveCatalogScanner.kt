@@ -203,36 +203,56 @@ class DriveCatalogScanner(
                     return@forEachIndexed
                 }
 
+                val parsed = ComicMetadataParser.parseFilename(item.dto.name)
+                val realFolderName = item.seriesFolder
+                    .trim()
+                    .takeIf {
+                        it.isNotBlank() &&
+                            !it.equals("Meu Drive", ignoreCase = true) &&
+                            !it.equals("Pasta do Drive", ignoreCase = true) &&
+                            !it.equals("Compartilhados comigo", ignoreCase = true)
+                    } ?: ComicMetadataParser.extractCleanFolderName(parsed.title, parsed.seriesName)
+                val realFolderPath = item.fullFolderPath
+                    .trim()
+                    .takeIf {
+                        it.isNotBlank() &&
+                            !it.equals("Meu Drive", ignoreCase = true) &&
+                            !it.equals("Pasta do Drive", ignoreCase = true) &&
+                            !it.equals("Compartilhados comigo", ignoreCase = true)
+                    } ?: realFolderName
+                val displayTitle = ComicMetadataParser.formatDisplayTitleForFolder(realFolderName, parsed.title)
+
                 val existing = comicDao.getComicByDriveFileId(item.dto.id)
                 if (existing != null) {
-                    // Refresh folder path / account / thumbnail if missing without overwriting local file
-                    if (existing.folderPath.isBlank() || existing.driveAccountEmail.isNullOrBlank()) {
-                        comicDao.updateComic(
-                            existing.copy(
-                                folderPath = existing.folderPath.ifBlank { item.fullFolderPath },
-                                driveAccountEmail = existing.driveAccountEmail ?: accountEmail,
-                                thumbnailUrl = existing.thumbnailUrl ?: item.dto.thumbnailLink
-                            )
-                        )
+                    val refreshedTitle = if (
+                        ComicMetadataParser.isVolumeOrNumberOnlyTitle(existing.title) ||
+                        existing.title.equals(parsed.title, ignoreCase = true)
+                    ) {
+                        displayTitle
+                    } else {
+                        existing.title
+                    }
+                    val refreshed = existing.copy(
+                        title = refreshedTitle,
+                        seriesName = realFolderName,
+                        folderPath = realFolderPath,
+                        volumeNumber = existing.volumeNumber ?: parsed.volumeNumber,
+                        driveAccountEmail = existing.driveAccountEmail ?: accountEmail,
+                        thumbnailUrl = existing.thumbnailUrl ?: item.dto.thumbnailLink
+                    )
+                    if (refreshed != existing) {
+                        comicDao.updateComic(refreshed)
+                        runCatching { onComicCataloged(refreshed) }
                     }
                     skippedCount++
                     return@forEachIndexed
                 }
 
-                val parsed = ComicMetadataParser.parseFilename(item.dto.name)
-                val cleanTitleSeries = ComicMetadataParser.extractCleanFolderName(parsed.title, parsed.seriesName)
-                val folderHint = item.seriesFolder
-                    .takeIf { it.isNotBlank() && !it.equals("Meu Drive", ignoreCase = true) && !it.equals("Pasta do Drive", ignoreCase = true) }
-                val seriesName = if (parsed.volumeNumber != null) {
-                    cleanTitleSeries
-                } else {
-                    ComicMetadataParser.extractCleanFolderName(folderHint ?: cleanTitleSeries, cleanTitleSeries)
-                }
                 val isBundle = item.format == "ZIP" || item.format == "RAR"
 
                 val entity = ComicEntity(
-                    title = parsed.title,
-                    seriesName = seriesName,
+                    title = displayTitle,
+                    seriesName = realFolderName,
                     volumeNumber = parsed.volumeNumber,
                     format = item.format,
                     filePath = "",
@@ -245,7 +265,7 @@ class DriveCatalogScanner(
                     addedAt = System.currentTimeMillis(),
                     isDownloaded = false,
                     remoteUrl = "https://www.googleapis.com/drive/v3/files/${item.dto.id}?alt=media",
-                    folderPath = ComicMetadataParser.buildHierarchicalFolderPath(parsed.title, seriesName),
+                    folderPath = realFolderPath,
                     thumbnailUrl = item.dto.thumbnailLink?.takeIf { it.isNotBlank() }
                         ?: if (item.format.equals("PDF", ignoreCase = true)) {
                             "https://drive.google.com/thumbnail?id=${item.dto.id}&sz=w400"
@@ -334,6 +354,25 @@ class DriveCatalogScanner(
 
                 if (html.isBlank()) continue
 
+                // For the root public folder, recover its real folder name from the HTML <title>
+                val effectiveFolderName = if (current.depth == 0 && current.name == "Pasta Compartilhada") {
+                    Regex("""<title>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                        .find(html)?.groupValues?.get(1)
+                        ?.let { cleanHtmlText(htmlTagRegex.replace(it, " ")) }
+                        ?.removeSuffix(" - Google Drive")
+                        ?.removeSuffix(" - Google Docs")
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() && !it.equals("Google Drive", ignoreCase = true) }
+                        ?: current.name
+                } else {
+                    current.name
+                }
+                val effectiveFolderPath = if (current.depth == 0 && current.path == "Pasta Compartilhada") {
+                    effectiveFolderName
+                } else {
+                    current.path
+                }
+
                 // Map entryId -> clean title from flip-entry blocks (often more complete than <a> inner text)
                 val titleById = mutableMapOf<String, String>()
                 flipEntryRegex.findAll(html).forEach { m ->
@@ -350,8 +389,8 @@ class DriveCatalogScanner(
 
                     if (kind == "drive/folders" || kind == "folders") {
                         if (current.depth < maxDepth && visitedFolders.add(itemId)) {
-                            val subName = bestTitle.ifBlank { current.name }
-                            val subPath = if (current.path == "Pasta Compartilhada") subName else "${current.path} / $subName"
+                            val subName = bestTitle.ifBlank { effectiveFolderName }
+                            val subPath = if (effectiveFolderPath == "Pasta Compartilhada") subName else "$effectiveFolderPath / $subName"
                             queue.add(FolderQueueItem(itemId, subName, subPath, current.depth + 1))
                         }
                     } else if (kind == "file/d") {
@@ -364,8 +403,8 @@ class DriveCatalogScanner(
                                     id = itemId,
                                     name = bestTitle.ifBlank { "Quadrinho_$itemId.$fmt" },
                                     format = fmt,
-                                    folderSeries = current.name,
-                                    folderPath = current.path
+                                    folderSeries = effectiveFolderName,
+                                    folderPath = effectiveFolderPath
                                 )
                             )
                         }
@@ -396,26 +435,46 @@ class DriveCatalogScanner(
                     return@forEachIndexed
                 }
 
+                val parsed = ComicMetadataParser.parseFilename(item.name)
+                val realFolderName = item.folderSeries
+                    .trim()
+                    .takeIf { it.isNotBlank() && it != "Pasta Compartilhada" }
+                    ?: ComicMetadataParser.extractCleanFolderName(parsed.title, parsed.seriesName)
+                val realFolderPath = item.folderPath
+                    .trim()
+                    .takeIf { it.isNotBlank() && it != "Pasta Compartilhada" }
+                    ?: realFolderName
+                val displayTitle = ComicMetadataParser.formatDisplayTitleForFolder(realFolderName, parsed.title)
+
                 val existing = comicDao.getComicByDriveFileId(item.id)
                 if (existing != null) {
+                    val refreshedTitle = if (
+                        ComicMetadataParser.isVolumeOrNumberOnlyTitle(existing.title) ||
+                        existing.title.equals(parsed.title, ignoreCase = true)
+                    ) {
+                        displayTitle
+                    } else {
+                        existing.title
+                    }
+                    val refreshed = existing.copy(
+                        title = refreshedTitle,
+                        seriesName = realFolderName,
+                        folderPath = realFolderPath,
+                        volumeNumber = existing.volumeNumber ?: parsed.volumeNumber
+                    )
+                    if (refreshed != existing) {
+                        comicDao.updateComic(refreshed)
+                        runCatching { onComicCataloged(refreshed) }
+                    }
                     skipped++
                     return@forEachIndexed
                 }
 
-                val parsed = ComicMetadataParser.parseFilename(item.name)
-                val cleanTitleSeries = ComicMetadataParser.extractCleanFolderName(parsed.title, parsed.seriesName)
-                val folderHint = item.folderSeries
-                    .takeIf { it.isNotBlank() && it != "Pasta Compartilhada" }
-                val seriesName = if (parsed.volumeNumber != null) {
-                    cleanTitleSeries
-                } else {
-                    ComicMetadataParser.extractCleanFolderName(folderHint ?: cleanTitleSeries, cleanTitleSeries)
-                }
                 val isBundle = item.format == "ZIP" || item.format == "RAR"
 
                 val entity = ComicEntity(
-                    title = parsed.title,
-                    seriesName = seriesName,
+                    title = displayTitle,
+                    seriesName = realFolderName,
                     volumeNumber = parsed.volumeNumber,
                     format = item.format,
                     filePath = "",
@@ -428,7 +487,7 @@ class DriveCatalogScanner(
                     addedAt = System.currentTimeMillis(),
                     isDownloaded = false,
                     remoteUrl = "https://drive.usercontent.google.com/download?id=${item.id}&export=download&confirm=t",
-                    folderPath = ComicMetadataParser.buildHierarchicalFolderPath(parsed.title, seriesName),
+                    folderPath = realFolderPath,
                     thumbnailUrl = if (item.format.equals("PDF", ignoreCase = true)) {
                         "https://drive.google.com/thumbnail?id=${item.id}&sz=w400"
                     } else null,

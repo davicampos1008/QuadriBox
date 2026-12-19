@@ -43,6 +43,12 @@ object ComicMetadataParser {
     private val numberTokenRegex = Regex(
         """(?iu)^([#＃*@~•(\[\-–—+°º№]*)(?:(?:vol(?:ume)?|v|cap(?:[íi]tulo)?|ed(?:i[çc][ãa]o)?|n[º°o]?|num(?:ero)?|tomo|tome|book|issue|parte|pt)\.?\s*[#＃*@\-–—:]?\s*)?(\d{1,5})(?:(?:\s*(?:de|of|/|-)\s*\d{1,5}))?([#＃*@~•)\]\-–—°º.,:;!?]*)$"""
     )
+    private val volumeOnlyRegex = Regex(
+        """(?iu)^[\s#＃*@~•·(\[\-–—+°º№]*(?:(?:vol(?:ume)?|v|cap(?:[íi]tulo)?|ch(?:apter)?|ed(?:i[çc][ãa]o)?|n[º°o]?|num(?:ero)?|tomo|tome|book|livro|issue|parte|pt|ep(?:is[óo]dio)?)\.?\s*[#＃*@\-–—:°º№]*\s*)?\d{1,5}(?:[.,]\d{1,2})?(?:\s*(?:a|ao|de|of|/|-|–|—)\s*\d{1,5}(?:[.,]\d{1,2})?)?[\s#＃*@~•·)\]\-–—°º№.,:;!?]*$"""
+    )
+    private val pureVolumeNumberExtractRegex = Regex(
+        """(?iu)^[\s#＃*@~•·(\[\-–—+°º№]*(?:(?:vol(?:ume)?|v|cap(?:[íi]tulo)?|ch(?:apter)?|ed(?:i[çc][ãa]o)?|n[º°o]?|num(?:ero)?|tomo|tome|book|livro|issue|parte|pt|ep(?:is[óo]dio)?)\.?\s*[#＃*@\-–—:°º№]*\s*)?0*(\d{1,5})(?:[.,]\d{1,2})?(?:\s*(?:a|ao|de|of|/|-|–|—)\s*\d{1,5}(?:[.,]\d{1,2})?)?[\s#＃*@~•·)\]\-–—°º№.,:;!?]*$"""
+    )
     private val pureSymbolTokenRegex = Regex("""^[\s*#＃@~•·|\-–—_:/\\.,;!?+=\[\]()°º№]+$""")
 
     private data class FranchiseRule(
@@ -605,6 +611,90 @@ object ComicMetadataParser {
     }
 
     /**
+     * Returns true when [rawTitle] consists solely of a volume/issue number
+     * (e.g. "01", "#02", "Vol. 03", "Edição 04", "005 (Scan BR)", "01-02").
+     * Returns false when the title contains real descriptive words (e.g. "Batman #01", "01 - A Queda").
+     */
+    fun isVolumeOrNumberOnlyTitle(rawTitle: String): Boolean {
+        val withoutExt = rawTitle
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("""(?i)\.(cbz|cbr|pdf|mobi|prc|azw3?|epub|zip|rar)$"""), "")
+            .replace('_', ' ')
+            .let { bracketNoiseRegex.replace(it, " ") }
+            .let { standaloneNoiseTagRegex.replace(it, " ") }
+            .replace(multiSpaceRegex, " ")
+            .trim()
+        if (withoutExt.isBlank()) return false
+        return volumeOnlyRegex.matches(withoutExt)
+    }
+
+    /**
+     * Renames a comic inside its containing [folderName] to "<folderName> <title>" ONLY when
+     * the existing title is purely a volume/issue number (e.g. "01" -> "Cable 01", "Vol. 02" -> "Cable Vol. 02").
+     * When the title already has non-numeric words, it is returned unchanged.
+     */
+    fun formatDisplayTitleForFolder(folderName: String, rawTitle: String): String {
+        val cleanTitle = rawTitle
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("""(?i)\.(cbz|cbr|pdf|mobi|prc|azw3?|epub|zip|rar)$"""), "")
+            .replace('_', ' ')
+            .replace(multiSpaceRegex, " ")
+            .trim()
+            .ifBlank { return rawTitle.trim() }
+
+        val cleanFolder = folderName.trim()
+        if (cleanFolder.isBlank() ||
+            cleanFolder.lowercase() in genericFolderNames ||
+            cleanFolder.equals("Downloads dos Sites", ignoreCase = true)
+        ) {
+            return cleanTitle
+        }
+        if (!isVolumeOrNumberOnlyTitle(cleanTitle)) {
+            return cleanTitle
+        }
+        if (cleanTitle.equals(cleanFolder, ignoreCase = true) ||
+            cleanTitle.startsWith("$cleanFolder ", ignoreCase = true)
+        ) {
+            return cleanTitle
+        }
+        return "$cleanFolder $cleanTitle"
+    }
+
+    /**
+     * Extracts the immediate containing folder name from [folderPath]
+     * (e.g. "HQs / Marvel / Cable" -> "Cable", "Batman - Ano Um" -> "Batman - Ano Um"),
+     * without franchise or title-based re-division.
+     */
+    fun extractContainingFolderName(folderPath: String, fallbackSeries: String = ""): String {
+        val pathSegments = folderPath
+            .replace('\\', '/')
+            .split('/')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+
+        val leafFromPath = pathSegments.lastOrNull()
+        if (!leafFromPath.isNullOrBlank() && leafFromPath.lowercase() !in genericFolderNames) {
+            return leafFromPath
+        }
+
+        val cleanFallback = fallbackSeries
+            .replace('\\', '/')
+            .split('/')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .lastOrNull()
+        if (!cleanFallback.isNullOrBlank() && cleanFallback.lowercase() !in genericFolderNames) {
+            return cleanFallback
+        }
+
+        return leafFromPath?.takeIf { it.isNotBlank() }
+            ?: cleanFallback?.takeIf { it.isNotBlank() }
+            ?: "Avulsos"
+    }
+
+    /**
      * Builds the canonical hierarchical folder path saved in Room and Firebase Firestore
      * (e.g. "Batman / Batman: Ano Um" or "Batman").
      */
@@ -715,6 +805,16 @@ object ComicMetadataParser {
                     volumeNumber = volNum
                 )
             }
+        }
+
+        val pureNumMatch = pureVolumeNumberExtractRegex.find(cleanedForNum)
+        if (pureNumMatch != null) {
+            val volNum = pureNumMatch.groupValues[1].toIntOrNull()
+            return ParsedComicInfo(
+                title = normalized,
+                seriesName = normalized,
+                volumeNumber = volNum
+            )
         }
 
         val cleanTitle = extractCleanFolderName(normalized)

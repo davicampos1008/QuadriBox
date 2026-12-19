@@ -299,42 +299,44 @@ class LibraryViewModel(
         val totalStorageBytes: Long = 0L
     )
 
-    // Stage 1: Heavy filename/collection resolution runs ONLY when Room comic list actually changes.
+    // Stage 1: Folder-based organization (strictly by containing folder name; volume-only titles prefixed with folder name).
     private val collectionBaseFlow = comicRepository.allComicsFlow
         .distinctUntilChanged()
         .map { rawComics ->
             val hiddenComics = rawComics.filter { it.isHidden }
-            val comics = rawComics.filter { !it.isHidden }
-            val collectionAssignments = ComicMetadataParser.resolveCollectionFolderAssignments(
-                comics.map { it.id to it.title }
-            )
-            val folderById = HashMap<Long, String>(comics.size)
-            val issueNumById = HashMap<Long, Int>(comics.size)
-            val franchiseById = HashMap<Long, String>(comics.size)
+            val visibleRawComics = rawComics.filter { !it.isHidden }
+            val normalizedComics = ArrayList<ComicEntity>(visibleRawComics.size)
+            val folderById = HashMap<Long, String>(visibleRawComics.size)
+            val issueNumById = HashMap<Long, Int>(visibleRawComics.size)
+            val franchiseById = HashMap<Long, String>(visibleRawComics.size)
 
             var offlineCount = 0
             var totalStorage = 0L
             var continueComic: ComicEntity? = null
             var firstUnreadOffline: ComicEntity? = null
 
-            for (comic in comics) {
-                val resolvedFolder = if (isFromVisitedSite(comic)) {
-                    comic.folderPath.substringAfter(" / ").trim()
+            for (rawComic in visibleRawComics) {
+                val resolvedFolder = if (isFromVisitedSite(rawComic)) {
+                    rawComic.folderPath.substringAfter(" / ").trim()
                         .ifBlank { ComicRepository.SITE_DOWNLOADS_ROOT_FOLDER }
                 } else {
-                    collectionAssignments[comic.id]?.folderName?.takeIf { it.isNotBlank() }
-                        ?: resolveFolderName(comic)
+                    resolveFolderName(rawComic)
                 }
+                val displayTitle = ComicMetadataParser.formatDisplayTitleForFolder(
+                    folderName = resolvedFolder,
+                    rawTitle = rawComic.title
+                )
+                val comic = if (displayTitle != rawComic.title) {
+                    rawComic.copy(title = displayTitle)
+                } else {
+                    rawComic
+                }
+                normalizedComics.add(comic)
                 folderById[comic.id] = resolvedFolder
 
-                val resolvedIssue = collectionAssignments[comic.id]?.volumeNumber?.takeIf { it >= 0 }
-                    ?: ComicMetadataParser.extractSortableIssueNumber(comic.title, comic.volumeNumber)
+                val resolvedIssue = ComicMetadataParser.extractSortableIssueNumber(comic.title, comic.volumeNumber)
                 issueNumById[comic.id] = resolvedIssue
-
-                val franchise = ComicMetadataParser.detectKnownFranchise(comic.title, resolvedFolder).orEmpty()
-                if (franchise.isNotBlank()) {
-                    franchiseById[comic.id] = franchise
-                }
+                franchiseById[comic.id] = resolvedFolder
 
                 if (!comic.isCloudOnly) {
                     offlineCount++
@@ -351,14 +353,14 @@ class LibraryViewModel(
             }
 
             CollectionBaseData(
-                allComics = comics,
+                allComics = normalizedComics,
                 hiddenComics = hiddenComics,
                 folderById = folderById,
                 issueNumById = issueNumById,
                 franchiseById = franchiseById,
                 continueReadingComic = continueComic ?: firstUnreadOffline,
                 offlineCount = offlineCount,
-                cloudOnlyCount = comics.size - offlineCount,
+                cloudOnlyCount = normalizedComics.size - offlineCount,
                 totalStorageBytes = totalStorage
             )
         }
@@ -568,9 +570,12 @@ class LibraryViewModel(
     private fun ComicEntity.hasUsableCover(): Boolean = Companion.hasUsableCover(this)
     private fun resolveFolderName(comic: ComicEntity): String {
         val fallback = comic.seriesName.ifBlank {
-            comic.folderPath.substringAfterLast(" / ").trim()
+            ComicMetadataParser.extractCleanFolderName(comic.title)
         }
-        return ComicMetadataParser.extractCleanFolderName(comic.title, fallback)
+        return ComicMetadataParser.extractContainingFolderName(
+            folderPath = comic.folderPath,
+            fallbackSeries = fallback
+        )
     }
 
     fun onSearchChange(value: String) {
@@ -1023,115 +1028,52 @@ class LibraryViewModel(
                 folder.comics.isNotEmpty() && folder.comics.all { isFromVisitedSite(it) }
             }
 
-            val dynamicPrefixCounts = mutableMapOf<String, Int>()
-            val knownFranchiseCounts = mutableMapOf<String, Int>()
-            regularSubfolders.forEach { folder ->
-                val known = ComicMetadataParser.detectKnownFranchise(folder.folderName)
-                if (known != null) {
-                    knownFranchiseCounts[known.lowercase()] = (knownFranchiseCounts[known.lowercase()] ?: 0) + 1
-                } else {
-                    val prefix = ComicMetadataParser.extractDynamicPrefix(folder.folderName)?.lowercase()
-                    if (prefix != null) {
-                        dynamicPrefixCounts[prefix] = (dynamicPrefixCounts[prefix] ?: 0) + 1
-                    }
-                }
-            }
-
-            // Detect unknown folders where one folder name is a clean word-prefix of another (e.g. "Invencível" & "Invencível Especial")
-            val unknownFolderRoots = regularSubfolders
-                .map { it.folderName }
-                .filter { name ->
-                    val norm = name.lowercase().trim()
-                    val known = ComicMetadataParser.detectKnownFranchise(name)
-                    known == null && norm.length >= 4 && !norm.contains(':') && !norm.contains(" - ")
-                }
-                .distinctBy { it.lowercase() }
-                .sortedBy { it.length }
-
-            fun resolveUnknownRootMatch(folderName: String): String? {
-                val lower = folderName.lowercase().trim()
-                val matchedRoot = unknownFolderRoots.firstOrNull { root ->
-                    val rLower = root.lowercase().trim()
-                    lower == rLower || lower.startsWith("$rLower ")
-                }
-                if (matchedRoot != null) return matchedRoot
-                return null
-            }
-
-            val unknownRootCounts = mutableMapOf<String, Int>()
-            regularSubfolders.forEach { folder ->
-                if (ComicMetadataParser.detectKnownFranchise(folder.folderName) == null) {
-                    val rootMatch = resolveUnknownRootMatch(folder.folderName)
-                    if (rootMatch != null) {
-                        val key = rootMatch.lowercase()
-                        unknownRootCounts[key] = (unknownRootCounts[key] ?: 0) + 1
-                    }
-                }
-            }
-
-            val canonicalNames = mutableMapOf<String, String>()
-            val groupedByLowerKey = regularSubfolders.groupBy { folder ->
-                val known = ComicMetadataParser.detectKnownFranchise(folder.folderName)
-                val dynamicPrefix = ComicMetadataParser.extractDynamicPrefix(folder.folderName)
-                val rootMatch = resolveUnknownRootMatch(folder.folderName)
-                val rawName = when {
-                    known != null && (knownFranchiseCounts[known.lowercase()] ?: 0) >= 2 -> known
-                    dynamicPrefix != null && (dynamicPrefixCounts[dynamicPrefix.lowercase()] ?: 0) >= 2 -> dynamicPrefix
-                    rootMatch != null && (unknownRootCounts[rootMatch.lowercase()] ?: 0) >= 2 -> rootMatch
-                    else -> folder.folderName
-                }.ifBlank { "Sem Pasta" }
-
-                val key = rawName.lowercase()
-                val existing = canonicalNames[key]
-                if (existing == null || (!existing.any { it.isUpperCase() } && rawName.any { it.isUpperCase() })) {
-                    canonicalNames[key] = rawName
-                }
-                key
-            }
-
-            val builtFranchises = groupedByLowerKey.map { (lowerKey, rawChildren) ->
-                val franchiseName = canonicalNames[lowerKey] ?: rawChildren.first().folderName.ifBlank { "Sem Pasta" }
-                val children = rawChildren.distinctBy { it.folderName.lowercase() }
-                val orderedSubfolders = children.sortedWith(
-                    Comparator { a, b ->
-                        val aExact = a.folderName.equals(franchiseName, ignoreCase = true)
-                        val bExact = b.folderName.equals(franchiseName, ignoreCase = true)
-                        when {
-                            aExact && !bExact -> -1
-                            !aExact && bExact -> 1
-                            else -> ComicMetadataParser.naturalCompare(a.folderName, b.folderName)
+            // Organize strictly by each comic's exact containing folder (no automatic franchise/prefix splitting or merging).
+            val builtFolders = regularSubfolders
+                .groupBy { it.folderName.trim().lowercase().ifBlank { "avulsos" } }
+                .values
+                .map { sameKeyGroups ->
+                    val displayName = sameKeyGroups
+                        .map { it.folderName.trim() }
+                        .firstOrNull { name -> name.any { it.isUpperCase() } }
+                        ?: sameKeyGroups.first().folderName.trim().ifBlank { "Avulsos" }
+                    val mergedComics = sameKeyGroups.flatMap { it.comics }.distinctBy { it.id }
+                    val mergedGroup = if (sameKeyGroups.size == 1) {
+                        sameKeyGroups.first().copy(folderName = displayName)
+                    } else {
+                        val firstCover = sameKeyGroups.first().coverComic
+                        val cover = if (hasUsableCover(firstCover)) firstCover
+                        else mergedComics.firstOrNull { hasUsableCover(it) } ?: firstCover
+                        val offline = mergedComics.count { !it.isCloudOnly }
+                        val completed = mergedComics.count { it.isCompleted }
+                        val avgProg = if (mergedComics.isEmpty()) 0f else {
+                            mergedComics.map { it.progressFraction }.average().toFloat().coerceIn(0f, 1f)
                         }
+                        ComicFolderGroup(
+                            folderName = displayName,
+                            comics = mergedComics,
+                            coverComic = cover,
+                            totalCount = mergedComics.size,
+                            offlineCount = offline,
+                            cloudCount = mergedComics.size - offline,
+                            completedCount = completed,
+                            averageProgress = avgProg,
+                            issueRangeLabel = sameKeyGroups.first().issueRangeLabel
+                        )
                     }
-                )
-                val allComicsInFranchise = orderedSubfolders.flatMap { it.comics }
-                val previewCovers = orderedSubfolders
-                    .map { it.coverComic }
-                    .distinctBy { it.id }
-                    .take(3)
-                val firstSubCover = orderedSubfolders.first().coverComic
-                val primaryCover = if (hasUsableCover(firstSubCover)) {
-                    firstSubCover
-                } else {
-                    previewCovers.firstOrNull { hasUsableCover(it) } ?: firstSubCover
+                    ComicFranchiseFolder(
+                        franchiseName = displayName,
+                        subfolders = listOf(mergedGroup),
+                        allComics = mergedGroup.comics,
+                        coverComic = mergedGroup.coverComic,
+                        previewCovers = listOf(mergedGroup.coverComic),
+                        totalCount = mergedGroup.totalCount,
+                        offlineCount = mergedGroup.offlineCount,
+                        cloudCount = mergedGroup.cloudCount,
+                        completedCount = mergedGroup.completedCount,
+                        averageProgress = mergedGroup.averageProgress
+                    )
                 }
-                val offlineCount = allComicsInFranchise.count { !it.isCloudOnly }
-                val completedCount = allComicsInFranchise.count { it.isCompleted }
-                val avgProgress = if (allComicsInFranchise.isEmpty()) 0f else {
-                    allComicsInFranchise.map { it.progressFraction }.average().toFloat().coerceIn(0f, 1f)
-                }
-                ComicFranchiseFolder(
-                    franchiseName = franchiseName,
-                    subfolders = orderedSubfolders,
-                    allComics = allComicsInFranchise,
-                    coverComic = primaryCover,
-                    previewCovers = previewCovers,
-                    totalCount = allComicsInFranchise.size,
-                    offlineCount = offlineCount,
-                    cloudCount = allComicsInFranchise.size - offlineCount,
-                    completedCount = completedCount,
-                    averageProgress = avgProgress
-                )
-            }.distinctBy { it.franchiseName.lowercase() }
                 .let { folders ->
                     when (sort) {
                         LibrarySort.RECENT -> folders.sortedByDescending { grp ->
@@ -1170,9 +1112,9 @@ class LibraryViewModel(
                     completedCount = completed,
                     averageProgress = avgProg
                 )
-                listOf(dedicatedSiteFolder) + builtFranchises
+                listOf(dedicatedSiteFolder) + builtFolders
             } else {
-                builtFranchises
+                builtFolders
             }
         }
     }

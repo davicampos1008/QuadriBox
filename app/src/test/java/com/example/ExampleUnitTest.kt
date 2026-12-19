@@ -273,21 +273,53 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun franchiseFolderBuilder_deduplicatesMixedCaseDynamicPrefixesWithoutKeyCollision() {
-        val c1 = ComicEntity(id = 1L, title = "Saga Cósmica: Parte 1", seriesName = "Saga Cósmica", format = "CBZ", filePath = "")
-        val c2 = ComicEntity(id = 2L, title = "SAGA CÓSMICA: Parte 2", seriesName = "SAGA CÓSMICA", format = "CBZ", filePath = "")
+    fun franchiseFolderBuilder_preservesExactFolderNamesAndDeduplicatesOnlyCaseDuplicates() {
+        val c1 = ComicEntity(id = 1L, title = "Saga Cósmica: Parte 1", seriesName = "Saga Cósmica: Parte 1", format = "CBZ", filePath = "")
+        val c2 = ComicEntity(id = 2L, title = "SAGA CÓSMICA: Parte 2", seriesName = "SAGA CÓSMICA: Parte 2", format = "CBZ", filePath = "")
+        val c3 = ComicEntity(id = 3L, title = "Cable 01", seriesName = "Cable", format = "CBZ", filePath = "")
+        val c4 = ComicEntity(id = 4L, title = "Cable 02", seriesName = "CABLE", format = "CBZ", filePath = "")
         val subfolders = listOf(
             ComicFolderGroup("Saga Cósmica: Parte 1", listOf(c1), c1, 1, 0, 1, 0, 0f),
-            ComicFolderGroup("SAGA CÓSMICA: Parte 2", listOf(c2), c2, 1, 0, 1, 0, 0f)
+            ComicFolderGroup("SAGA CÓSMICA: Parte 2", listOf(c2), c2, 1, 0, 1, 0, 0f),
+            ComicFolderGroup("Cable", listOf(c3), c3, 1, 0, 1, 0, 0f),
+            ComicFolderGroup("CABLE", listOf(c4), c4, 1, 0, 1, 0, 0f)
         )
 
-        val franchises = LibraryViewModel.buildFranchiseFolders(subfolders, LibrarySort.TITLE)
-        assertEquals(1, franchises.size)
-        assertEquals(2, franchises.first().subfolders.size)
+        val folders = LibraryViewModel.buildFranchiseFolders(subfolders, LibrarySort.TITLE)
+        // Distinct folder names stay separate (no prefix/franchise division), while case duplicates ("Cable"/"CABLE") merge cleanly
+        assertEquals(3, folders.size)
         assertEquals(
-            franchises.map { it.franchiseName.lowercase() }.distinct().size,
-            franchises.size
+            folders.map { it.franchiseName.lowercase() }.distinct().size,
+            folders.size
         )
+        val cableFolder = folders.first { it.franchiseName.equals("Cable", ignoreCase = true) }
+        assertEquals(2, cableFolder.totalCount)
+    }
+
+    @Test
+    fun volumeOnlyDetection_andFolderDisplayTitleFormatting_workAsExpected() {
+        assertTrue(ComicMetadataParser.isVolumeOrNumberOnlyTitle("01"))
+        assertTrue(ComicMetadataParser.isVolumeOrNumberOnlyTitle("#02"))
+        assertTrue(ComicMetadataParser.isVolumeOrNumberOnlyTitle("Vol. 03"))
+        assertTrue(ComicMetadataParser.isVolumeOrNumberOnlyTitle("Edição 04"))
+        assertTrue(ComicMetadataParser.isVolumeOrNumberOnlyTitle("005 (Scan BR)"))
+        assertFalse(ComicMetadataParser.isVolumeOrNumberOnlyTitle("Batman #01"))
+        assertFalse(ComicMetadataParser.isVolumeOrNumberOnlyTitle("01 - A Queda"))
+        assertFalse(ComicMetadataParser.isVolumeOrNumberOnlyTitle("Watchmen"))
+
+        assertEquals("Cable 01", ComicMetadataParser.formatDisplayTitleForFolder("Cable", "01"))
+        assertEquals("Batman - Ano Um #02", ComicMetadataParser.formatDisplayTitleForFolder("Batman - Ano Um", "#02"))
+        assertEquals("Thunderbolts Vol. 03", ComicMetadataParser.formatDisplayTitleForFolder("Thunderbolts", "Vol. 03"))
+        assertEquals("Batman - Silêncio #01", ComicMetadataParser.formatDisplayTitleForFolder("Batman", "Batman - Silêncio #01"))
+        assertEquals("01 - A Saga da Fênix", ComicMetadataParser.formatDisplayTitleForFolder("X-Men", "01 - A Saga da Fênix"))
+        assertEquals("Cable 01", ComicMetadataParser.formatDisplayTitleForFolder("Cable", "Cable 01"))
+        assertEquals("01", ComicMetadataParser.formatDisplayTitleForFolder("Avulsos", "01"))
+
+        assertEquals("Cable", ComicMetadataParser.extractContainingFolderName("HQs / Marvel / Cable"))
+        assertEquals("Batman - Ano Um", ComicMetadataParser.extractContainingFolderName("Batman - Ano Um"))
+        assertEquals(1, ComicMetadataParser.parseFilename("01.cbr").volumeNumber)
+        assertEquals(2, ComicMetadataParser.parseFilename("#02.cbz").volumeNumber)
+        assertEquals(3, ComicMetadataParser.parseFilename("Vol 03.pdf").volumeNumber)
     }
 
     @Test

@@ -69,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.PageFitMode
+import com.example.data.local.ReaderBackgroundTheme
 import com.example.data.local.ReaderOrientation
 import com.example.data.local.ReaderSettings
 import com.example.data.local.ReaderTintMode
@@ -86,12 +87,18 @@ fun ReaderSettingsSheet(
     onSelectReadingMode: (ReadingMode) -> Unit,
     onSelectFitMode: (PageFitMode) -> Unit,
     onSelectTintMode: (ReaderTintMode) -> Unit,
+    onSelectBackgroundTheme: (ReaderBackgroundTheme) -> Unit,
+    onSelectPagePaddingDp: (Int) -> Unit,
     onSelectOrientation: (ReaderOrientation) -> Unit,
     onBrightnessChange: (Float) -> Unit,
     onDimChange: (Float) -> Unit,
     onToggleSplitDoublePages: (Boolean) -> Unit,
     onToggleMiniProgressBar: (Boolean) -> Unit,
-    onToggleKeepScreenOn: (Boolean) -> Unit
+    onToggleKeepScreenOn: (Boolean) -> Unit,
+    onToggleTapZones: (Boolean) -> Unit,
+    onToggleVolumeKeyTurn: (Boolean) -> Unit,
+    onToggleAnimateTurn: (Boolean) -> Unit,
+    onToggleGrayscale: (Boolean) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -196,6 +203,48 @@ fun ReaderSettingsSheet(
                 }
             }
 
+            Text(
+                text = "Cor de Fundo do Leitor",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ReaderBackgroundTheme.entries.forEach { bgTheme ->
+                    FilterChip(
+                        selected = bgTheme == settings.readerBackgroundTheme,
+                        onClick = { onSelectBackgroundTheme(bgTheme) },
+                        label = { Text(bgTheme.labelPt, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("reader_setting_bg_${bgTheme.name.lowercase()}")
+                    )
+                }
+            }
+
+            Text(
+                text = "Margem das Páginas",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(0 to "Sem Borda", 8 to "Média", 16 to "Larga").forEach { (padValue, padLabel) ->
+                    FilterChip(
+                        selected = settings.pagePaddingDp == padValue,
+                        onClick = { onSelectPagePaddingDp(padValue) },
+                        label = { Text(padLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("reader_setting_padding_$padValue")
+                    )
+                }
+            }
+
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
             // Real Screen Brightness override
@@ -290,6 +339,38 @@ fun ReaderSettingsSheet(
                 checked = settings.keepScreenOn,
                 onCheckedChange = onToggleKeepScreenOn,
                 testTag = "reader_switch_keep_screen_on"
+            )
+
+            ReaderSwitchRow(
+                title = "Toque nas Bordas para Virar Página",
+                subtitle = "Toque na esquerda/direita para avançar ou voltar página",
+                checked = settings.tapZonesEnabled,
+                onCheckedChange = onToggleTapZones,
+                testTag = "reader_switch_tap_zones"
+            )
+
+            ReaderSwitchRow(
+                title = "Botões de Volume para Passar Páginas",
+                subtitle = "Vol- avança e Vol+ retorna (ativo também no Modo Cadeado)",
+                checked = settings.volumeKeyPageTurn,
+                onCheckedChange = onToggleVolumeKeyTurn,
+                testTag = "reader_switch_volume_keys"
+            )
+
+            ReaderSwitchRow(
+                title = "Animação Suave ao Virar Página",
+                subtitle = "Desative para troca instantânea e ainda mais leve",
+                checked = settings.animatePageTurn,
+                onCheckedChange = onToggleAnimateTurn,
+                testTag = "reader_switch_animate_turn"
+            )
+
+            ReaderSwitchRow(
+                title = "Modo Preto e Branco (P&B)",
+                subtitle = "Exibe as páginas em escala de cinza para conforto ou estilo clássico",
+                checked = settings.grayscaleMode,
+                onCheckedChange = onToggleGrayscale,
+                testTag = "reader_switch_grayscale"
             )
 
             Spacer(modifier = Modifier.height(12.dp))

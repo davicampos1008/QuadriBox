@@ -91,7 +91,7 @@ class TrailDiscoveryRepository(
                 val summary = ptWiki?.summary?.takeIf { it.isNotBlank() }
                     ?: enWiki?.summary?.takeIf { it.isNotBlank() }
                     ?: mangaMatch?.synopsis?.take(360)
-                    ?: "Linha de leitura completa pesquisada online para acompanhar toda a campanha \"$resolvedTitle\" na ordem recomendada."
+                    ?: "Linha de leitura montada priorizando seu repositório local/Drive e complementada online para \"$resolvedTitle\"."
 
                 val coverUrl = ptWiki?.coverUrl
                     ?: enWiki?.coverUrl
@@ -101,7 +101,14 @@ class TrailDiscoveryRepository(
 
                 val combinedRawSteps = mutableListOf<DiscoveredTrailStep>()
 
-                // 1. Add extracted storyline reading order issues from Wikipedia (EN tends to have full reading order tables/lists, PT adds localized titles)
+                // 0. ALWAYS inspect user's own repository FIRST (downloaded offline + Drive/cloud-cataloged)
+                val ownedCampaignComics = findMatchingCampaignComicsInUserRepo(
+                    rawQuery = cleanQuery,
+                    englishQuery = englishQuery,
+                    userComics = offlineComics
+                )
+
+                // 1. Add extracted storyline reading order issues from Wikipedia
                 enWiki?.extractedSteps.orEmpty().forEach { combinedRawSteps.add(it) }
                 ptWiki?.extractedSteps.orEmpty().forEach { combinedRawSteps.add(it) }
 
@@ -151,8 +158,8 @@ class TrailDiscoveryRepository(
                     }
                 }
 
-                // Deduplicate, sort chronologically by phase + year + volume number, and match against offline library
-                val deduped = combinedRawSteps
+                // Deduplicate online roadmap steps and resolve each against user's repository FIRST
+                val mappedOnlineSteps = combinedRawSteps
                     .filter { it.issueTitle.length >= 3 }
                     .distinctBy { SmartFolderMatcher.normalizeForComparison(it.issueTitle) + "_" + extractFirstNumber(it.issueTitle) }
                     .sortedWith(
@@ -161,16 +168,39 @@ class TrailDiscoveryRepository(
                             .thenBy { extractFirstNumber(it.issueTitle) ?: Int.MAX_VALUE }
                     )
                     .take(28)
-                    .mapIndexed { index, step ->
-                        val matchedComic = findMatchingOfflineComic(step.issueTitle, offlineComics)
-                        step.copy(
-                            orderIndex = index,
-                            matchedOfflineComicId = matchedComic?.id
+                    .map { step ->
+                        val matchedComic = findMatchingUserComic(step.issueTitle, offlineComics, resolvedTitle)
+                        step.copy(matchedOfflineComicId = matchedComic?.id)
+                    }
+
+                // Include any user-owned campaign issues not already matched by an online step so the user's repo always leads
+                val alreadyMatchedIds = mappedOnlineSteps.mapNotNull { it.matchedOfflineComicId }.toSet()
+                val extraOwnedSteps = ownedCampaignComics
+                    .filter { it.id !in alreadyMatchedIds }
+                    .take(20)
+                    .map { owned ->
+                        DiscoveredTrailStep(
+                            orderIndex = 0,
+                            phaseLabel = if (owned.isCloudOnly) "0. No seu Drive" else "0. Na sua Estante",
+                            issueTitle = owned.title,
+                            notes = if (owned.isCloudOnly) {
+                                "Encontrado no seu repositório (${owned.sourceLabel})"
+                            } else {
+                                "Disponível offline na sua estante"
+                            },
+                            year = "",
+                            coverUrl = owned.coverPath ?: owned.thumbnailUrl,
+                            searchQuery = owned.title,
+                            matchedOfflineComicId = owned.id
                         )
                     }
 
+                val deduped = (extraOwnedSteps + mappedOnlineSteps)
+                    .take(32)
+                    .mapIndexed { index, step -> step.copy(orderIndex = index) }
+
                 if (deduped.isEmpty()) {
-                    throw IllegalStateException("Não encontramos edições suficientes para \"$cleanQuery\". Tente incluir a editora (ex: \"Guerras Secretas Marvel\").")
+                    throw IllegalStateException("Não encontramos edições nem na sua estante nem online para \"$cleanQuery\". Tente incluir a editora (ex: \"Guerras Secretas Marvel\").")
                 }
 
                 DiscoveredReadingTrail(
@@ -479,22 +509,70 @@ class TrailDiscoveryRepository(
             lower == "marvel comics" || lower == "dc comics"
     }
 
-    private fun findMatchingOfflineComic(issueTitle: String, offlineComics: List<ComicEntity>): ComicEntity? {
-        if (offlineComics.isEmpty()) return null
+    fun findMatchingCampaignComicsInUserRepo(
+        rawQuery: String,
+        englishQuery: String,
+        userComics: List<ComicEntity>
+    ): List<ComicEntity> {
+        if (userComics.isEmpty()) return emptyList()
+        val ignoreTokens = setOf("marvel", "comics", "vertigo", "image", "hq", "hqs", "manga", "storyline", "trilha")
+        val qTokens = (SmartFolderMatcher.normalizeForComparison(rawQuery) + " " +
+            SmartFolderMatcher.normalizeForComparison(englishQuery))
+            .split(" ")
+            .filter { it.length >= 3 && it !in ignoreTokens }
+            .distinct()
+        if (qTokens.isEmpty()) return emptyList()
+
+        return userComics
+            .filter { comic ->
+                val haystack = SmartFolderMatcher.normalizeForComparison(
+                    "${comic.title} ${comic.seriesName} ${comic.folderPath}"
+                )
+                val matchCount = qTokens.count { haystack.contains(it) }
+                val simSeries = SmartFolderMatcher.similarityScore(
+                    SmartFolderMatcher.normalizeForComparison(rawQuery),
+                    SmartFolderMatcher.normalizeForComparison(comic.seriesName)
+                )
+                matchCount >= minOf(2, qTokens.size) || simSeries >= 0.72
+            }
+            .sortedWith(
+                compareBy<ComicEntity> { it.isCloudOnly }
+                    .thenBy { com.example.data.archive.ComicMetadataParser.extractSortableIssueNumber(it.title, it.volumeNumber) }
+                    .thenComparator { a, b -> com.example.data.archive.ComicMetadataParser.naturalCompare(a.title, b.title) }
+            )
+    }
+
+    fun findMatchingUserComic(
+        issueTitle: String,
+        userComics: List<ComicEntity>,
+        campaignHint: String = ""
+    ): ComicEntity? {
+        if (userComics.isEmpty() || issueTitle.isBlank()) return null
         val normTarget = SmartFolderMatcher.normalizeForComparison(issueTitle)
+        if (normTarget.isBlank()) return null
         val targetVol = extractFirstNumber(issueTitle)
-        return offlineComics.firstOrNull { comic ->
-            val simTitle = SmartFolderMatcher.similarityScore(
-                normTarget,
-                SmartFolderMatcher.normalizeForComparison(comic.title)
-            )
-            val simSeries = SmartFolderMatcher.similarityScore(
-                normTarget,
-                SmartFolderMatcher.normalizeForComparison(comic.seriesName)
-            )
+        val normHint = SmartFolderMatcher.normalizeForComparison(campaignHint)
+
+        // Prioritize offline downloaded copies first, then cloud/Drive items already in user's repo
+        val ordered = userComics.sortedBy { it.isCloudOnly }
+        return ordered.firstOrNull { comic ->
+            val normTitle = SmartFolderMatcher.normalizeForComparison(comic.title)
+            val normSeries = SmartFolderMatcher.normalizeForComparison(comic.seriesName)
+            val comicVol = comic.volumeNumber
+                ?: com.example.data.archive.ComicMetadataParser.extractSortableIssueNumber(comic.title, null)
+                    .takeIf { it != Int.MAX_VALUE }
+
+            val simTitle = SmartFolderMatcher.similarityScore(normTarget, normTitle)
+            val simSeries = SmartFolderMatcher.similarityScore(normTarget, normSeries)
+            val simHint = if (normHint.isNotBlank()) SmartFolderMatcher.similarityScore(normHint, normSeries) else 0.0
+            val containedExact = normTitle.length >= 6 &&
+                (normTarget.contains(normTitle) || normTitle.contains(normTarget)) &&
+                (targetVol == null || comicVol == null || targetVol == comicVol)
+
             when {
-                simTitle >= 0.78 -> true
-                simSeries >= 0.75 && targetVol != null && comic.volumeNumber == targetVol -> true
+                simTitle >= 0.72 -> true
+                containedExact -> true
+                targetVol != null && comicVol == targetVol && (simSeries >= 0.68 || simHint >= 0.72) -> true
                 else -> false
             }
         }

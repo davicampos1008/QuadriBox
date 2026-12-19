@@ -55,7 +55,10 @@ object ComicMetadataParser {
         FranchiseRule("Homem-Aranha", Regex("""\b(homem[\s\-]*aranha|spider[\s\-]*man|spiderman|teia do aranha|aranhaverso|spider[\s\-]*verse|miles morales)\b""")),
         FranchiseRule("Vingadores", Regex("""\b(vingadores|avengers)\b""")),
         FranchiseRule("X-Men", Regex("""\b(x[\s\-]*men|novos mutantes|new mutants|x[\s\-]*force|x[\s\-]*factor|dinastia x|potencias de x|house of x)\b""")),
+        FranchiseRule("Cable", Regex("""\b(cable)\b""")),
+        FranchiseRule("Thunderbolts", Regex("""\b(thunderbolts?)\b""")),
         FranchiseRule("Superman", Regex("""\b(superman|super[\s\-]*homem|homem de aco|man of steel|action comics)\b""")),
+        FranchiseRule("Supergirl", Regex("""\b(supergirl)\b""")),
         FranchiseRule("Liga da Justiça", Regex("""\b(liga da justica|justice league|sociedade da justica|jla)\b""")),
         FranchiseRule("Wolverine", Regex("""\b(wolverine|velho logan|old man logan|arma x)\b""")),
         FranchiseRule("Deadpool", Regex("""\b(deadpool)\b""")),
@@ -65,16 +68,26 @@ object ComicMetadataParser {
         FranchiseRule("Homem de Ferro", Regex("""\b(homem de ferro|iron man)\b""")),
         FranchiseRule("Thor", Regex("""\b(thor)\b""")),
         FranchiseRule("Hulk", Regex("""\b(hulk)\b""")),
-        FranchiseRule("Flash", Regex("""\b(the flash|flash)\b""")),
+        FranchiseRule("Flash", Regex("""\b(the flash|flash(?!\s*gordon))\b""")),
         FranchiseRule("Lanterna Verde", Regex("""\b(lanterna verde|green lantern)\b""")),
         FranchiseRule("Mulher-Maravilha", Regex("""\b(mulher[\s\-]*maravilha|wonder woman)\b""")),
         FranchiseRule("Aquaman", Regex("""\b(aquaman)\b""")),
+        FranchiseRule("Shazam", Regex("""\b(shazam)\b""")),
         FranchiseRule("Arqueiro Verde", Regex("""\b(arqueiro verde|green arrow)\b""")),
         FranchiseRule("Asa Noturna", Regex("""\b(asa noturna|nightwing)\b""")),
         FranchiseRule("Coringa", Regex("""\b(coringa|joker)\b""")),
         FranchiseRule("Arlequina", Regex("""\b(arlequina|harley quinn)\b""")),
         FranchiseRule("Jovens Titãs", Regex("""\b(jovens titas|novos titas|teen titans)\b""")),
         FranchiseRule("Constantine", Regex("""\b(constantine|hellblazer)\b""")),
+        FranchiseRule("Cavaleiro da Lua", Regex("""\b(cavaleiro da lua|moon knight)\b""")),
+        FranchiseRule("Surfista Prateado", Regex("""\b(surfista prateado|silver surfer)\b""")),
+        FranchiseRule("Capitã Marvel", Regex("""\b(capita marvel|captain marvel|ms\.?\s*marvel)\b""")),
+        FranchiseRule("Viúva Negra", Regex("""\b(viuva negra|black widow)\b""")),
+        FranchiseRule("Gavião Arqueiro", Regex("""\b(gaviao arqueiro|hawkeye)\b""")),
+        FranchiseRule("Homem-Formiga", Regex("""\b(homem[\s\-]*formiga|ant[\s\-]*man)\b""")),
+        FranchiseRule("Defensores", Regex("""\b(defensores|defenders)\b""")),
+        FranchiseRule("Eternos", Regex("""\b(eternos|eternals)\b""")),
+        FranchiseRule("Inumanos", Regex("""\b(inumanos|inhumans)\b""")),
         FranchiseRule("Sandman", Regex("""\b(sandman)\b""")),
         FranchiseRule("Watchmen", Regex("""\b(watchmen)\b""")),
         FranchiseRule("Invencível", Regex("""\b(invencivel|invincible)\b""")),
@@ -451,30 +464,50 @@ object ComicMetadataParser {
     }
 
     /**
-     * Detects a well-known comic/manga franchise (e.g. "Batman", "Vingadores", "Homem-Aranha")
-     * so multiple distinct titles/arcs under the same universe group together in a parent folder.
-     * Returns null if no built-in franchise rule matches.
+     * Detects a well-known comic/manga franchise (e.g. "Cable", "Thunderbolts", "Vingadores", "X-Men").
+     * When multiple names appear in the same title (e.g. "Cable & Deadpool" or "Vingadores vs X-Men"),
+     * always picks the FIRST franchise name appearing in the title!
      */
     fun detectKnownFranchise(rawTitle: String, fallbackSeries: String = ""): String? {
-        val combined = normalizeAsciiLower("$rawTitle $fallbackSeries")
-        if (combined.isBlank()) return null
-        return franchiseRules.firstOrNull { it.regex.containsMatchIn(combined) }?.canonicalName
+        val normTitle = normalizeAsciiLower(rawTitle)
+        if (normTitle.isNotBlank()) {
+            val earliestInTitle = franchiseRules
+                .mapNotNull { rule ->
+                    rule.regex.find(normTitle)?.let { match -> Triple(match.range.first, -match.value.length, rule.canonicalName) }
+                }
+                .minWithOrNull(compareBy<Triple<Int, Int, String>> { it.first }.thenBy { it.second })
+            if (earliestInTitle != null) return earliestInTitle.third
+        }
+        val normFallback = normalizeAsciiLower(fallbackSeries)
+        if (normFallback.isNotBlank()) {
+            val earliestInFallback = franchiseRules
+                .mapNotNull { rule ->
+                    rule.regex.find(normFallback)?.let { match -> Triple(match.range.first, -match.value.length, rule.canonicalName) }
+                }
+                .minWithOrNull(compareBy<Triple<Int, Int, String>> { it.first }.thenBy { it.second })
+            if (earliestInFallback != null) return earliestInFallback.third
+        }
+        return null
     }
 
     /**
-     * Extracts a shared root prefix before `:` or ` - ` (e.g. "Saga do Infinito: Parte A" -> "Saga do Infinito")
-     * so unknown/custom universes with 2+ distinct titles also group automatically into a parent folder.
+     * Extracts a shared root prefix before `:`, ` - `, ` & `, ` vs `, etc.
+     * (e.g. "Saga do Infinito: Parte A" -> "Saga do Infinito", "Cable & Deadpool" -> "Cable")
+     * so multiple crossovers/arcs always group under the FIRST appearing name.
      */
     fun extractDynamicPrefix(cleanSeriesTitle: String): String? {
         val trimmed = cleanSeriesTitle.trim()
-        val separators = listOf(":", " - ", " – ", " — ")
-        for (sep in separators) {
-            val idx = trimmed.indexOf(sep)
-            if (idx >= 3) {
-                val prefix = trimmed.substring(0, idx).trim(' ', '-', '–', ':')
-                if (prefix.length >= 3 && prefix.lowercase() !in genericFolderNames) {
-                    return prefix
-                }
+        if (trimmed.isBlank()) return null
+        val separatorRegex = Regex("""(?iu)(?::|\s+-\s+|\s+–\s+|\s+—\s+|\s+&\s+|\s+vs\.?\s+|\s+/\s+|\s+\+\s+|\s+\()""")
+        val firstMatch = separatorRegex.find(trimmed)
+        if (firstMatch != null && firstMatch.range.first >= 3) {
+            val prefix = trimmed.substring(0, firstMatch.range.first)
+                .trim(' ', '-', '–', '—', ':', '&', '+', '/')
+            val normPrefix = prefix.lowercase()
+            if (prefix.length >= 3 && normPrefix !in genericFolderNames && !normPrefix.startsWith("o ") && !normPrefix.startsWith("a ")) {
+                return prefix
+            } else if (prefix.length >= 4 && normPrefix !in genericFolderNames) {
+                return prefix
             }
         }
         return null

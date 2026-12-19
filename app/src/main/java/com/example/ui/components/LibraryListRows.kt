@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -63,26 +64,39 @@ fun FranchiseFolderListRow(
     franchise: ComicFranchiseFolder,
     onOpenFranchise: () -> Unit,
     onDownloadFolderOffline: (() -> Unit)? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isMultiSeries = franchise.hasMultipleSubfolders
     var menuExpanded by remember { mutableStateOf(false) }
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = if (isSelectionMode && isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
         modifier = modifier
             .fillMaxWidth()
             .border(
-                width = 1.dp,
-                color = if (isMultiSeries) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)
-                } else {
-                    MaterialTheme.colorScheme.outlineVariant
+                width = if (isSelectionMode && isSelected) 2.dp else 1.dp,
+                color = when {
+                    isSelectionMode && isSelected -> MaterialTheme.colorScheme.primary
+                    isMultiSeries -> MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)
+                    else -> MaterialTheme.colorScheme.outlineVariant
                 },
                 shape = MaterialTheme.shapes.medium
             )
             .clip(MaterialTheme.shapes.medium)
-            .clickable(onClick = onOpenFranchise)
+            .clickable {
+                if (isSelectionMode) {
+                    onToggleSelect?.invoke()
+                } else {
+                    onOpenFranchise()
+                }
+            }
             .testTag("library_franchise_list_row_${franchise.franchiseName}")
     ) {
         Row(
@@ -179,40 +193,50 @@ fun FranchiseFolderListRow(
                 )
             }
 
-            if (franchise.cloudCount > 0 && onDownloadFolderOffline != null) {
-                Box {
-                    IconButton(
-                        onClick = { menuExpanded = true },
-                        modifier = Modifier.testTag("franchise_row_download_menu_${franchise.franchiseName}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.CloudDownload,
-                            contentDescription = "Baixar pasta ${franchise.franchiseName}",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Baixar pasta toda (${franchise.cloudCount})") },
-                            leadingIcon = { Icon(Icons.Outlined.CloudDownload, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onDownloadFolderOffline()
-                            }
-                        )
+            if (isSelectionMode) {
+                IconButton(onClick = { onToggleSelect?.invoke() }) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "Selecionada" else "Selecionar pasta",
+                        tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                if (franchise.cloudCount > 0 && onDownloadFolderOffline != null) {
+                    Box {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.testTag("franchise_row_download_menu_${franchise.franchiseName}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.CloudDownload,
+                                contentDescription = "Baixar pasta ${franchise.franchiseName}",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Baixar pasta toda (${franchise.cloudCount})") },
+                                leadingIcon = { Icon(Icons.Outlined.CloudDownload, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDownloadFolderOffline()
+                                }
+                            )
+                        }
                     }
                 }
-            }
 
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                contentDescription = "Abrir pasta",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp)
-            )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Abrir pasta",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }
@@ -225,17 +249,38 @@ fun ComicFolderListRow(
     folder: ComicFolderGroup,
     onOpenFolder: () -> Unit,
     onDownloadFolderOffline: (() -> Unit)? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = if (isSelectionMode && isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
         modifier = modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+            .border(
+                width = if (isSelectionMode && isSelected) 2.dp else 1.dp,
+                color = if (isSelectionMode && isSelected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant
+                },
+                shape = MaterialTheme.shapes.medium
+            )
             .clip(MaterialTheme.shapes.medium)
-            .clickable(onClick = onOpenFolder)
+            .clickable {
+                if (isSelectionMode) {
+                    onToggleSelect?.invoke()
+                } else {
+                    onOpenFolder()
+                }
+            }
             .testTag("library_folder_list_row_${folder.folderName}")
     ) {
         Row(
@@ -315,40 +360,50 @@ fun ComicFolderListRow(
                 )
             }
 
-            if (folder.cloudCount > 0 && onDownloadFolderOffline != null) {
-                Box {
-                    IconButton(
-                        onClick = { menuExpanded = true },
-                        modifier = Modifier.testTag("folder_row_download_menu_${folder.folderName}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.CloudDownload,
-                            contentDescription = "Baixar subpasta ${folder.folderName}",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Baixar pasta toda (${folder.cloudCount})") },
-                            leadingIcon = { Icon(Icons.Outlined.CloudDownload, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onDownloadFolderOffline()
-                            }
-                        )
+            if (isSelectionMode) {
+                IconButton(onClick = { onToggleSelect?.invoke() }) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "Selecionada" else "Selecionar subpasta",
+                        tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                if (folder.cloudCount > 0 && onDownloadFolderOffline != null) {
+                    Box {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.testTag("folder_row_download_menu_${folder.folderName}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.CloudDownload,
+                                contentDescription = "Baixar subpasta ${folder.folderName}",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Baixar pasta toda (${folder.cloudCount})") },
+                                leadingIcon = { Icon(Icons.Outlined.CloudDownload, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDownloadFolderOffline()
+                                }
+                            )
+                        }
                     }
                 }
-            }
 
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                contentDescription = "Abrir subpasta",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp)
-            )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Abrir subpasta",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }
@@ -367,6 +422,9 @@ fun ComicListRow(
     onSearchNextVolumes: () -> Unit,
     onEditDetails: () -> Unit,
     onDelete: () -> Unit,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -376,12 +434,30 @@ fun ComicListRow(
 
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = if (isSelectionMode && isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
         modifier = modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f), MaterialTheme.shapes.medium)
+            .border(
+                width = if (isSelectionMode && isSelected) 2.dp else 1.dp,
+                color = if (isSelectionMode && isSelected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                },
+                shape = MaterialTheme.shapes.medium
+            )
             .clip(MaterialTheme.shapes.medium)
-            .clickable(onClick = onOpenReader)
+            .clickable {
+                if (isSelectionMode) {
+                    onToggleSelect?.invoke()
+                } else {
+                    onOpenReader()
+                }
+            }
             .testTag("comic_list_row_${comic.id}")
     ) {
         Row(
@@ -492,73 +568,86 @@ fun ComicListRow(
                 }
             }
 
-            IconButton(
-                onClick = onToggleFavorite,
-                modifier = Modifier.testTag("comic_list_fav_${comic.id}")
-            ) {
-                Icon(
-                    imageVector = if (comic.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                    contentDescription = if (comic.isFavorite) "Remover dos favoritos" else "Favoritar",
-                    tint = if (comic.isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
-            Box {
+            if (isSelectionMode) {
                 IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.testTag("comic_list_menu_${comic.id}")
+                    onClick = { onToggleSelect?.invoke() },
+                    modifier = Modifier.testTag("comic_list_select_${comic.id}")
                 ) {
                     Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "Mais opções para ${comic.title}",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "Selecionado" else "Selecionar HQ",
+                        tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                IconButton(
+                    onClick = onToggleFavorite,
+                    modifier = Modifier.testTag("comic_list_fav_${comic.id}")
+                ) {
+                    Icon(
+                        imageVector = if (comic.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                        contentDescription = if (comic.isFavorite) "Remover dos favoritos" else "Favoritar",
+                        tint = if (comic.isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(20.dp)
                     )
                 }
 
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false }
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Buscar Capa Online") },
-                        leadingIcon = { Icon(Icons.Default.ImageSearch, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onSearchCover()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Próximos Volumes") },
-                        leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onSearchNextVolumes()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Editar Detalhes") },
-                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onEditDetails()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Excluir Offline", color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Default.DeleteOutline,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
-                        }
-                    )
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.testTag("comic_list_menu_${comic.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "Mais opções para ${comic.title}",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Buscar Capa Online") },
+                            leadingIcon = { Icon(Icons.Default.ImageSearch, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onSearchCover()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Próximos Volumes") },
+                            leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onSearchNextVolumes()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Editar Detalhes") },
+                            leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onEditDetails()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Excluir Offline", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            }
+                        )
+                    }
                 }
             }
         }

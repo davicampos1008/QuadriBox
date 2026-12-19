@@ -58,10 +58,21 @@ class ComicArchiveEngine(private val context: Context) {
     val unpackStagingDir: File
         get() = File(context.cacheDir, "unpack_staging").apply { mkdirs() }
 
+    val onlineStreamCacheDir: File
+        get() = File(context.cacheDir, "online_stream_cache").apply { mkdirs() }
+
     private val cbrCacheRoot: File
         get() = File(context.cacheDir, "cbr_pages").apply { mkdirs() }
 
     private val pdfRenderLock = Any()
+
+    fun clearOnlineStreamCache() {
+        runCatching {
+            onlineStreamCacheDir.listFiles()?.forEach { child ->
+                child.deleteRecursively()
+            }
+        }
+    }
 
     fun detectArchiveFormat(file: File): DetectedArchiveFormat {
         if (!file.exists() || file.length() < 4L) return DetectedArchiveFormat.UNKNOWN

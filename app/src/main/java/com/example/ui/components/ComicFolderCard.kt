@@ -19,11 +19,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material3.Button
@@ -69,6 +71,9 @@ fun FranchiseFolderCard(
     franchise: ComicFranchiseFolder,
     onOpenFranchise: () -> Unit,
     onDownloadFolderOffline: (() -> Unit)? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isMultiSeries = franchise.hasMultipleSubfolders
@@ -77,21 +82,35 @@ fun FranchiseFolderCard(
 
     Surface(
         shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = if (isSelectionMode && isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
         tonalElevation = if (isMultiSeries) 4.dp else 2.dp,
         modifier = modifier
             .fillMaxWidth()
             .border(
-                width = if (isMultiSeries) 1.5.dp else 1.dp,
-                color = if (isMultiSeries) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                } else {
-                    MaterialTheme.colorScheme.outlineVariant
+                width = when {
+                    isSelectionMode && isSelected -> 2.5.dp
+                    isMultiSeries -> 1.5.dp
+                    else -> 1.dp
+                },
+                color = when {
+                    isSelectionMode && isSelected -> MaterialTheme.colorScheme.primary
+                    isMultiSeries -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    else -> MaterialTheme.colorScheme.outlineVariant
                 },
                 shape = MaterialTheme.shapes.large
             )
             .clip(MaterialTheme.shapes.large)
-            .clickable(onClick = onOpenFranchise)
+            .clickable {
+                if (isSelectionMode) {
+                    onToggleSelect?.invoke()
+                } else {
+                    onOpenFranchise()
+                }
+            }
             .testTag("library_franchise_card_${franchise.franchiseName}")
     ) {
         Column {
@@ -193,7 +212,31 @@ fun FranchiseFolderCard(
                     )
                 }
 
-                if (franchise.cloudCount > 0 && onDownloadFolderOffline != null) {
+                if (isSelectionMode) {
+                    IconButton(
+                        onClick = { onToggleSelect?.invoke() },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .testTag("franchise_select_${franchise.franchiseName}")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primary else Color(0x990B0D14)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                contentDescription = if (isSelected) "Pasta selecionada" else "Selecionar pasta",
+                                tint = if (isSelected) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                } else if (franchise.cloudCount > 0 && onDownloadFolderOffline != null) {
                     Box(modifier = Modifier.align(Alignment.TopEnd)) {
                         IconButton(
                             onClick = { menuExpanded = true },
@@ -299,22 +342,39 @@ fun ComicFolderCard(
     folder: ComicFolderGroup,
     onOpenFolder: () -> Unit,
     onDownloadFolderOffline: (() -> Unit)? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     Surface(
         shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = if (isSelectionMode && isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
         tonalElevation = 2.dp,
         modifier = modifier
             .fillMaxWidth()
             .border(
-                1.dp,
-                MaterialTheme.colorScheme.outlineVariant,
-                MaterialTheme.shapes.large
+                width = if (isSelectionMode && isSelected) 2.5.dp else 1.dp,
+                color = if (isSelectionMode && isSelected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant
+                },
+                shape = MaterialTheme.shapes.large
             )
             .clip(MaterialTheme.shapes.large)
-            .clickable(onClick = onOpenFolder)
+            .clickable {
+                if (isSelectionMode) {
+                    onToggleSelect?.invoke()
+                } else {
+                    onOpenFolder()
+                }
+            }
             .testTag("library_folder_card_${folder.folderName}")
     ) {
         Column {
@@ -402,7 +462,31 @@ fun ComicFolderCard(
                     )
                 }
 
-                if (folder.cloudCount > 0 && onDownloadFolderOffline != null) {
+                if (isSelectionMode) {
+                    IconButton(
+                        onClick = { onToggleSelect?.invoke() },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .testTag("folder_select_${folder.folderName}")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primary else Color(0x990B0D14)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                contentDescription = if (isSelected) "Subpasta selecionada" else "Selecionar subpasta",
+                                tint = if (isSelected) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                } else if (folder.cloudCount > 0 && onDownloadFolderOffline != null) {
                     Box(modifier = Modifier.align(Alignment.TopEnd)) {
                         IconButton(
                             onClick = { menuExpanded = true },

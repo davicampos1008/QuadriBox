@@ -11,6 +11,7 @@ import com.example.data.archive.ComicArchiveException
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.archive.ComicUnpacker
 import com.example.data.archive.DetectedArchiveFormat
+import com.example.data.archive.IndexedComicArchive
 import com.example.data.archive.OnlineCbzStreamer
 import com.example.data.archive.SmartFolderMatcher
 import com.example.data.local.ComicDao
@@ -65,6 +66,26 @@ data class MaterializedComicResult(
     val summary: String
 )
 
+data class CoverEnrichmentProgress(
+    val processedCount: Int,
+    val totalPendingCount: Int,
+    val currentTitle: String
+) {
+    val fraction: Float
+        get() = if (totalPendingCount > 0) {
+            (processedCount.toFloat() / totalPendingCount.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+}
+
+data class WebSiteDownloadRequest(
+    val url: String,
+    val siteName: String,
+    val suggestedFileName: String? = null,
+    val cookieHeader: String? = null,
+    val refererUrl: String? = null,
+    val userAgent: String? = null
+)
+
 class ComicRepository(
     private val context: Context,
     private val comicDao: ComicDao,
@@ -78,7 +99,8 @@ class ComicRepository(
         comicDao = comicDao,
         onComicCataloged = { comic ->
             runCatching { firestoreSyncRepository?.syncComicToCloud(comic, preferDirectCreate = true) }
-        }
+        },
+        getDismissedDriveIds = { readerPreferences.getDismissedDriveFileIds() }
     )
 
     val allComicsFlow: Flow<List<ComicEntity>> = comicDao.observeAllComics()
@@ -102,10 +124,14 @@ class ComicRepository(
             local.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { byDriveId[it] = local }
         }
 
+        val dismissedDriveIds = runCatching { readerPreferences.getDismissedDriveFileIds() }.getOrDefault(emptySet())
         val toInsert = mutableListOf<ComicEntity>()
         val toUpdate = mutableListOf<ComicEntity>()
         for (cloud in cloudComics) {
             val extractedDriveId = cloud.remoteUrl?.let { extractDriveFileId(it) }
+            if (extractedDriveId != null && extractedDriveId in dismissedDriveIds) {
+                continue
+            }
             val matchedLocal = byDocId[cloud.id]
                 ?: cloud.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { byRemoteUrl[it] }
                 ?: extractedDriveId?.let { byDriveId[it] }
@@ -233,12 +259,26 @@ class ComicRepository(
                 val detected = archiveEngine.detectArchiveFormat(file)
                 val formatLabel = formatLabelForDetected(detected) ?: return@runCatching
                 val parsed = ComicMetadataParser.parseFilename(file.name)
-                val parentSeries = file.parentFile
+                val parentDirName = file.parentFile
                     ?.takeIf { it != archiveEngine.comicsDir }
                     ?.name
                     .orEmpty()
-                val cleanSeries = ComicMetadataParser.extractCleanFolderName(parsed.title, parentSeries.ifBlank { parsed.seriesName })
-                val hierarchicalPath = ComicMetadataParser.buildHierarchicalFolderPath(parsed.title, cleanSeries)
+                val grandParentDirName = file.parentFile?.parentFile
+                    ?.takeIf { it != archiveEngine.comicsDir }
+                    ?.name
+                    .orEmpty()
+                val isVisitedSiteFile = grandParentDirName.equals(SITE_DOWNLOADS_ROOT_FOLDER, ignoreCase = true) ||
+                    parentDirName.equals(SITE_DOWNLOADS_ROOT_FOLDER, ignoreCase = true)
+                val cleanSeries = if (isVisitedSiteFile) {
+                    parentDirName.ifBlank { SITE_DOWNLOADS_ROOT_FOLDER }
+                } else {
+                    ComicMetadataParser.extractCleanFolderName(parsed.title, parentDirName.ifBlank { parsed.seriesName })
+                }
+                val hierarchicalPath = if (isVisitedSiteFile) {
+                    "$SITE_DOWNLOADS_ROOT_FOLDER / $cleanSeries"
+                } else {
+                    ComicMetadataParser.buildHierarchicalFolderPath(parsed.title, cleanSeries)
+                }
                 val (coverPath, totalPages) = archiveEngine.extractCoverImage(file)
                 newlyIndexed.add(
                     ComicEntity(
@@ -251,7 +291,7 @@ class ComicRepository(
                         fileSizeBytes = file.length(),
                         totalPages = totalPages,
                         currentPage = 0,
-                        sourceLabel = "Dispositivo",
+                        sourceLabel = if (isVisitedSiteFile) "Site: $cleanSeries" else "Dispositivo",
                         addedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
                         isDownloaded = true,
                         folderPath = hierarchicalPath
@@ -369,6 +409,21 @@ class ComicRepository(
     private val seriesCatalogCoverCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val isEnrichingCovers = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    private val _coverEnrichmentProgress = MutableStateFlow<CoverEnrichmentProgress?>(null)
+    val coverEnrichmentProgress: StateFlow<CoverEnrichmentProgress?> = _coverEnrichmentProgress.asStateFlow()
+
+    @Volatile
+    private var coverSessionTotalCount: Int = 0
+
+    @Volatile
+    private var coverSessionDoneCount: Int = 0
+
+    fun finishCoverEnrichmentSweep() {
+        coverSessionTotalCount = 0
+        coverSessionDoneCount = 0
+        _coverEnrichmentProgress.value = null
+    }
+
     private fun hasValidLocalCoverFile(coverPath: String?): Boolean {
         if (coverPath.isNullOrBlank()) return false
         val file = File(coverPath)
@@ -431,21 +486,42 @@ class ComicRepository(
      */
     suspend fun enrichMissingCoversAutomatically(
         discoveryRepository: DiscoveryRepository,
-        maxSeriesPerPass: Int = 6
+        maxSeriesPerPass: Int = 4
     ): Int = withContext(Dispatchers.IO) {
         if (!isEnrichingCovers.compareAndSet(false, true)) return@withContext 0
         try {
             val allComics = comicDao.getAllComicsOnce()
-            if (allComics.isEmpty()) return@withContext 0
+            if (allComics.isEmpty()) {
+                finishCoverEnrichmentSweep()
+                return@withContext 0
+            }
+
+            val pendingTotalNow = allComics.count { comic ->
+                !hasValidLocalCoverFile(comic.coverPath) && comic.id !in attemptedAutoCoverComicIds &&
+                    (!comic.isCloudOnly || comic.isCloudOnly)
+            }
+            if (pendingTotalNow == 0) {
+                finishCoverEnrichmentSweep()
+                return@withContext 0
+            }
+            if (coverSessionTotalCount == 0 || coverSessionDoneCount >= coverSessionTotalCount) {
+                coverSessionTotalCount = pendingTotalNow
+                coverSessionDoneCount = 0
+            } else {
+                val estimatedTotal = coverSessionDoneCount + pendingTotalNow
+                if (estimatedTotal > coverSessionTotalCount) {
+                    coverSessionTotalCount = estimatedTotal
+                }
+            }
 
             val assignments = ComicMetadataParser.resolveCollectionFolderAssignments(
                 allComics.map { it.id to it.title }
             )
 
-            // Step 1: Extract pages 1..5 silently from offline archives (bounded per pass so app stays snappy)
+            // Step 1: Extract pages 1..5 from offline archives in small light batches
             val workingMap = allComics.associateBy { it.id }.toMutableMap()
             val localExtractedUpdates = mutableListOf<ComicEntity>()
-            val offlineBatchLimit = 6
+            val offlineBatchLimit = 4
             var offlineProcessed = 0
             for (comic in allComics) {
                 if (offlineProcessed >= offlineBatchLimit) break
@@ -458,6 +534,12 @@ class ComicRepository(
                     if (localFile.exists()) {
                         attemptedAutoCoverComicIds.add(comic.id)
                         offlineProcessed++
+                        coverSessionDoneCount++
+                        _coverEnrichmentProgress.value = CoverEnrichmentProgress(
+                            processedCount = coverSessionDoneCount,
+                            totalPendingCount = maxOf(coverSessionTotalCount, coverSessionDoneCount),
+                            currentTitle = comic.title
+                        )
                         val extracted = runCatching { archiveEngine.extractCoverImage(localFile) }.getOrNull()
                         val newPath = extracted?.first
                         if (!newPath.isNullOrBlank()) {
@@ -466,6 +548,7 @@ class ComicRepository(
                             localExtractedUpdates.add(updated)
                             workingMap[comic.id] = updated
                         }
+                        delay(40L)
                         yield()
                     }
                 }
@@ -521,12 +604,18 @@ class ComicRepository(
                 }
             }
 
-            // Step 3: Quietly resolve up to maxSeriesPerPass cloud comics from Pages 1..5 / Thumbnail / Catalog
+            // Step 3: Lightly resolve up to maxSeriesPerPass cloud comics from Pages 1..5 / Thumbnail / Catalog
             var cloudProcessed = 0
             for ((displayName, comic) in prioritizedCloudCandidates) {
                 if (cloudProcessed >= maxSeriesPerPass) break
                 if (!attemptedAutoCoverComicIds.add(comic.id)) continue
                 cloudProcessed++
+                coverSessionDoneCount++
+                _coverEnrichmentProgress.value = CoverEnrichmentProgress(
+                    processedCount = coverSessionDoneCount,
+                    totalPendingCount = maxOf(coverSessionTotalCount, coverSessionDoneCount),
+                    currentTitle = comic.title
+                )
 
                 var appliedLocalPath: String? = null
                 var appliedRemoteUrl: String? = comic.thumbnailUrl
@@ -613,7 +702,7 @@ class ComicRepository(
                     }
                 }
 
-                delay(60L)
+                delay(120L)
             }
 
             // Step 4: Share Volume 1's (or earliest covered issue's) cover as fallback for siblings
@@ -655,7 +744,11 @@ class ComicRepository(
                 comicDao.updateComics(siblingBatchUpdates)
             }
 
-            offlineProcessed + cloudProcessed
+            val totalProcessed = offlineProcessed + cloudProcessed
+            if (totalProcessed == 0) {
+                finishCoverEnrichmentSweep()
+            }
+            totalProcessed
         } finally {
             isEnrichingCovers.set(false)
         }
@@ -1200,6 +1293,85 @@ class ComicRepository(
         }
     }
 
+    /**
+     * Universal Online Reader cache loader: downloads any CBZ, CBR, PDF, MOBI, EPUB, ZIP, or RAR
+     * into a temporary cache folder (`online_stream_cache`) without adding it to offline storage,
+     * allowing instant online reading even when the server doesn't support HTTP Range requests or is CBR/PDF.
+     */
+    suspend fun downloadToOnlineStreamCache(
+        rawUrl: String,
+        authHeader: String?,
+        fallbackTitle: String
+    ): Pair<File, IndexedComicArchive> = withContext(Dispatchers.IO) {
+        val effectiveUrl = remoteStreamer.normalizeDirectDownloadUrl(rawUrl, authHeader)
+        if (!NetworkModule.isSafeHttpsUrl(effectiveUrl)) {
+            throw ComicArchiveException("Link de leitura online inválido ou inseguro (use HTTPS).")
+        }
+
+        archiveEngine.clearOnlineStreamCache()
+        val cacheDir = archiveEngine.onlineStreamCacheDir
+        val tempFile = File(cacheDir, "stream_${UUID.randomUUID()}.tmp")
+
+        try {
+            val reqBuilder = Request.Builder()
+                .url(effectiveUrl)
+                .header("User-Agent", "QuadriBox/1.6 (Android Comic Reader)")
+                .header("Accept", "*/*")
+            if (!authHeader.isNullOrBlank()) {
+                reqBuilder.header("Authorization", authHeader)
+            }
+
+            NetworkModule.okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val hint = when {
+                        (response.code == 401 || response.code == 403) && !authHeader.isNullOrBlank() ->
+                            "Permissão expirada no Drive (HTTP ${response.code}). Reconecte sua conta na aba Drive."
+                        response.code == 401 || response.code == 403 ->
+                            "Acesso bloqueado pelo servidor (HTTP ${response.code}). Se for Drive privado, conecte sua conta na aba Drive."
+                        else ->
+                            "Não foi possível abrir online (HTTP ${response.code})."
+                    }
+                    throw ComicArchiveException(hint)
+                }
+
+                val contentType = response.header("Content-Type").orEmpty().lowercase()
+                if (contentType.contains("text/html")) {
+                    throw ComicArchiveException(
+                        "Este link retornou uma página da web em vez do arquivo. Se for Drive, conecte sua conta ou abra o site na aba Explorar."
+                    )
+                }
+
+                val body = response.body ?: throw ComicArchiveException("Arquivo vazio recebido do servidor.")
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
+                }
+            }
+
+            val detected = archiveEngine.detectArchiveFormat(tempFile)
+            if (ComicUnpacker.isCompressedComicBundle(tempFile, detected)) {
+                val unpacked = ComicUnpacker.unpackBundle(
+                    archiveFile = tempFile,
+                    detectedFormat = detected,
+                    stagingRoot = cacheDir,
+                    parentSeriesHint = fallbackTitle
+                )
+                tempFile.delete()
+                val firstComic = unpacked.firstOrNull()?.file
+                    ?: throw ComicArchiveException("Nenhuma HQ legível encontrada dentro deste pacote online.")
+                val indexed = archiveEngine.indexArchive(firstComic)
+                return@withContext firstComic to indexed
+            }
+
+            val indexed = archiveEngine.indexArchive(tempFile)
+            tempFile to indexed
+        } catch (t: Throwable) {
+            if (tempFile.exists()) tempFile.delete()
+            throw t
+        }
+    }
+
     private suspend fun importTempFileOrUnpackBundle(
         tempFile: File,
         originalFileName: String,
@@ -1207,6 +1379,7 @@ class ComicRepository(
         driveFileId: String?,
         overrideSeries: String?,
         applyExternalDestinationSync: Boolean,
+        dedicatedParentFolder: String? = null,
         onProgress: (String) -> Unit
     ): List<SavedComicResult> {
         val detected = archiveEngine.detectArchiveFormat(tempFile)
@@ -1231,8 +1404,13 @@ class ComicRepository(
                         originalFileName = candidate.originalName,
                         sourceLabel = "$sourceLabel (Descompactado)",
                         driveFileId = null,
-                        overrideSeries = candidate.subfolderSeries ?: overrideSeries,
-                        applyExternalDestinationSync = applyExternalDestinationSync
+                        overrideSeries = if (!dedicatedParentFolder.isNullOrBlank()) {
+                            overrideSeries ?: candidate.subfolderSeries
+                        } else {
+                            candidate.subfolderSeries ?: overrideSeries
+                        },
+                        applyExternalDestinationSync = applyExternalDestinationSync,
+                        dedicatedParentFolder = dedicatedParentFolder
                     )
                 }.onSuccess { savedList.add(it) }
                     .onFailure { candidate.file.delete() }
@@ -1249,7 +1427,8 @@ class ComicRepository(
             sourceLabel = sourceLabel,
             driveFileId = driveFileId,
             overrideSeries = overrideSeries?.takeIf { it.isNotBlank() },
-            applyExternalDestinationSync = applyExternalDestinationSync
+            applyExternalDestinationSync = applyExternalDestinationSync,
+            dedicatedParentFolder = dedicatedParentFolder
         )
         return listOf(saved)
     }
@@ -1614,6 +1793,112 @@ class ComicRepository(
                 applyExternalDestinationSync = true
             )
         }.also {
+            removeTransfer(transferKey)
+        }
+    }
+
+    /**
+     * Downloads a comic/manga directly from an in-app visited website into a dedicated
+     * separate folder (`Downloads dos Sites / <Site>`) without disrupting browsing.
+     * Supports cookies, referer, multi-format archives, and auto-unpacking of .ZIP/.RAR bundles.
+     */
+    suspend fun downloadFromVisitedSite(
+        request: WebSiteDownloadRequest,
+        onProgress: (String, Float) -> Unit = { _, _ -> }
+    ): Result<SavedComicResult> = withContext(Dispatchers.IO) {
+        val cleanUrl = request.url.trim()
+        if (!NetworkModule.isSafeHttpsUrl(cleanUrl)) {
+            return@withContext Result.failure(
+                ComicArchiveException("Por segurança, apenas downloads HTTPS são aceitos.")
+            )
+        }
+        if (cleanUrl.contains("drive.google.com", ignoreCase = true)) {
+            return@withContext importFromDriveShareLink(cleanUrl, explicitSeries = request.siteName)
+        }
+
+        val cleanSiteName = SmartFolderMatcher.sanitizeFolderName(
+            request.siteName.ifBlank { Uri.parse(cleanUrl).host.orEmpty().ifBlank { "Sites" } }
+        ).take(40).ifBlank { "Sites" }
+
+        val guessedName = request.suggestedFileName
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: Uri.parse(cleanUrl).lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: "quadrinho_${cleanSiteName.lowercase()}.cbz"
+
+        val transferKey = "web_${cleanUrl.hashCode()}"
+        updateTransfer(transferKey, guessedName, 0f, "Baixando para pasta \"$SITE_DOWNLOADS_ROOT_FOLDER / $cleanSiteName\"…")
+        onProgress("Baixando para pasta separada…", 0f)
+
+        val tempFile = File(archiveEngine.comicsDir, "webdl_${UUID.randomUUID()}.tmp")
+        var resolvedFileName = guessedName
+        try {
+            val reqBuilder = Request.Builder()
+                .url(cleanUrl)
+                .header("User-Agent", request.userAgent?.takeIf { it.isNotBlank() } ?: "QuadriBox/1.2 (Android Comic Reader)")
+                .header("Accept", "*/*")
+            request.cookieHeader?.takeIf { it.isNotBlank() }?.let {
+                reqBuilder.header("Cookie", it)
+            }
+            request.refererUrl?.takeIf { NetworkModule.isSafeHttpsUrl(it) }?.let {
+                reqBuilder.header("Referer", it)
+            }
+
+            NetworkModule.okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw ComicArchiveException(
+                        "O site recusou o download (HTTP ${response.code}). Tente outro link ou formato."
+                    )
+                }
+                extractFilenameFromHeader(response.header("Content-Disposition"))?.let {
+                    resolvedFileName = it
+                }
+                val contentType = response.header("Content-Type").orEmpty().lowercase()
+                if (contentType.contains("text/html")) {
+                    throw ComicArchiveException(
+                        "O link retornou uma página HTML em vez de um arquivo .CBZ, .CBR, .PDF, .ZIP ou .RAR."
+                    )
+                }
+                val body = response.body ?: throw ComicArchiveException("Arquivo vazio retornado pelo site.")
+                val totalBytes = body.contentLength()
+                var downloaded = 0L
+
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(32 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            val pct = if (totalBytes > 0L) (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else -1f
+                            val status = if (totalBytes > 0L) {
+                                "Pasta $cleanSiteName • ${ComicMetadataParser.formatFileSize(downloaded)} / ${ComicMetadataParser.formatFileSize(totalBytes)}"
+                            } else {
+                                "Pasta $cleanSiteName • ${ComicMetadataParser.formatFileSize(downloaded)}…"
+                            }
+                            updateTransfer(transferKey, resolvedFileName, pct, status)
+                            onProgress(status, pct)
+                        }
+                    }
+                }
+            }
+
+            val savedList = importTempFileOrUnpackBundle(
+                tempFile = tempFile,
+                originalFileName = resolvedFileName,
+                sourceLabel = "Site: $cleanSiteName",
+                driveFileId = null,
+                overrideSeries = cleanSiteName,
+                applyExternalDestinationSync = true,
+                dedicatedParentFolder = SITE_DOWNLOADS_ROOT_FOLDER,
+                onProgress = { status -> onProgress(status, -1f) }
+            )
+            Result.success(savedList.first())
+        } catch (t: Throwable) {
+            if (tempFile.exists()) tempFile.delete()
+            Result.failure(t)
+        } finally {
             removeTransfer(transferKey)
         }
     }
@@ -2179,14 +2464,48 @@ class ComicRepository(
     }
 
     suspend fun deleteComic(comic: ComicEntity) = withContext(Dispatchers.IO) {
-        deleteLocalFileForComic(comic)
-        comicDao.deleteComicById(comic.id)
-        firestoreSyncRepository?.deleteComicFromCloud(comic)
-        comic.coverPath?.let { cover ->
-            val coverFile = File(cover)
-            if (coverFile.exists() && coverFile.canonicalPath.startsWith(archiveEngine.coversDir.canonicalPath)) {
-                coverFile.delete()
+        deleteComicsFromAppAndFirebase(listOf(comic))
+    }
+
+    /**
+     * Permanently removes the given comics from the app (Room + local files/covers/caches)
+     * AND from Firebase Firestore, while NEVER deleting anything in the user's Google Drive.
+     */
+    suspend fun deleteComicsFromAppAndFirebase(comics: List<ComicEntity>): Int = withContext(Dispatchers.IO) {
+        if (comics.isEmpty()) return@withContext 0
+        val idsToDelete = comics.map { it.id }.filter { it > 0L }.distinct()
+        val dismissedDriveIds = comics.mapNotNull { it.driveFileId?.trim()?.takeIf { id -> id.isNotBlank() } }
+
+        for (comic in comics) {
+            deleteLocalFileForComic(comic)
+            comic.coverPath?.let { cover ->
+                val coverFile = File(cover)
+                if (coverFile.exists() && coverFile.canonicalPath.startsWith(archiveEngine.coversDir.canonicalPath)) {
+                    coverFile.delete()
+                }
             }
+        }
+
+        if (dismissedDriveIds.isNotEmpty()) {
+            readerPreferences.addDismissedDriveFileIds(dismissedDriveIds)
+        }
+
+        for (chunk in idsToDelete.chunked(500)) {
+            comicDao.deleteComicsByIds(chunk)
+        }
+        firestoreSyncRepository?.deleteComicsFromCloudBatch(comics)
+        comics.size
+    }
+
+    /**
+     * Moves comics into or out of the protected Hidden Folder (`isHidden = true/false`)
+     * without deleting them from the app, Firebase, or Google Drive.
+     */
+    suspend fun setComicsHiddenState(comicIds: List<Long>, isHidden: Boolean) = withContext(Dispatchers.IO) {
+        val cleanIds = comicIds.filter { it > 0L }.distinct()
+        if (cleanIds.isEmpty()) return@withContext
+        for (chunk in cleanIds.chunked(500)) {
+            comicDao.updateHiddenForIds(chunk, isHidden)
         }
     }
 
@@ -2322,7 +2641,8 @@ class ComicRepository(
         overrideVolume: Int? = null,
         overrideAuthor: String = "",
         overrideSynopsis: String = "",
-        applyExternalDestinationSync: Boolean = true
+        applyExternalDestinationSync: Boolean = true,
+        dedicatedParentFolder: String? = null
     ): SavedComicResult {
         // Strict binary magic-byte validation (blocks HTML, APK, DEX, EXE, scripts)
         val detected = archiveEngine.detectArchiveFormat(tempFile)
@@ -2349,7 +2669,8 @@ class ComicRepository(
         // 1. Place inside fuzzy-matched (or newly created) series folder on Android
         val (seriesDir, localFolderOutcome) = smartStorage.resolveAppSeriesFolder(
             comicsRoot = archiveEngine.comicsDir,
-            seriesName = finalSeries
+            seriesName = finalSeries,
+            dedicatedParentFolder = dedicatedParentFolder
         )
         val ext = extensionForFormat(formatLabel)
         val safeBase = SmartFolderMatcher.sanitizeFolderName(finalTitle)
@@ -2435,7 +2756,16 @@ class ComicRepository(
             }
         }
 
-        val normalizedSeries = ComicMetadataParser.extractCleanFolderName(finalTitle, finalSeries)
+        val normalizedSeries = if (!dedicatedParentFolder.isNullOrBlank()) {
+            SmartFolderMatcher.sanitizeFolderName(finalSeries).ifBlank { SITE_DOWNLOADS_ROOT_FOLDER }
+        } else {
+            ComicMetadataParser.extractCleanFolderName(finalTitle, finalSeries)
+        }
+        val entityFolderPath = if (!dedicatedParentFolder.isNullOrBlank()) {
+            "${SmartFolderMatcher.sanitizeFolderName(dedicatedParentFolder)} / $normalizedSeries"
+        } else {
+            normalizedSeries
+        }
         val entity = ComicEntity(
             title = finalTitle,
             seriesName = normalizedSeries,
@@ -2451,7 +2781,7 @@ class ComicRepository(
             sourceLabel = sourceLabel,
             driveFileId = resolvedDriveId,
             addedAt = System.currentTimeMillis(),
-            folderPath = normalizedSeries,
+            folderPath = entityFolderPath,
             remoteUrl = resolvedDriveId?.let { "https://www.googleapis.com/drive/v3/files/$it?alt=media" },
             thumbnailUrl = resolvedDriveId?.let { "https://drive.google.com/thumbnail?id=$it&sz=w400" }
         )
@@ -2564,6 +2894,7 @@ class ComicRepository(
     }
 
     companion object {
+        const val SITE_DOWNLOADS_ROOT_FOLDER = "Downloads dos Sites"
         private val SAFE_DRIVE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{10,80}$")
     }
 

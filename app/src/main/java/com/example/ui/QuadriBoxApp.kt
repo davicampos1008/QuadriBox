@@ -202,7 +202,7 @@ fun QuadriBoxApp(
         var didInitialMissingUpload = false
         try {
             firestoreSyncRepository.observeUserComics(currentUser.uid)
-                .debounce(350L)
+                .debounce(1_200L)
                 .catch { error ->
                     if (error is CancellationException) throw error
                     val message = when (error) {
@@ -265,16 +265,22 @@ fun QuadriBoxApp(
         }
     }
 
-    // Ultra-lightweight silent check every 5s while app is in foreground (uses ETag 304 Not Modified — 0 bytes when unchanged)
+    // Light silent check (4s after launch, then once every 3 minutes — never interrupts active reading)
     LaunchedEffect(effectiveGithubRepo, lifecycleOwner) {
         if (effectiveGithubRepo.isBlank()) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            delay(4_000L)
             while (true) {
-                val fresh = AppUpdateChecker.checkVersionLightweight(context, effectiveGithubRepo)
-                if (fresh != null) {
-                    updateInfo = fresh
+                val activeRoute = navController.currentBackStackEntry?.destination?.route
+                val currentlyReading = activeRoute?.startsWith("reader/") == true ||
+                    activeRoute == QuadriBoxRoutes.ROUTE_ONLINE_READER
+                if (!currentlyReading) {
+                    val fresh = AppUpdateChecker.checkVersionLightweight(context, effectiveGithubRepo)
+                    if (fresh != null) {
+                        updateInfo = fresh
+                    }
                 }
-                delay(5_000L)
+                delay(180_000L)
             }
         }
     }
@@ -599,6 +605,7 @@ fun QuadriBoxApp(
                             composable(QuadriBoxRoutes.ROUTE_TRAILS) {
                                 TrailsScreen(
                                     viewModel = trailsViewModel,
+                                    onOpenUserComic = openComicOrCloud,
                                     onOpenOfflineComic = { comicId ->
                                         navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
                                     },
@@ -768,7 +775,14 @@ fun QuadriBoxApp(
         CloudComicActionSheet(
             comic = cloudComic,
             onReadOnlineNow = {
-                val url = cloudComic.remoteUrl.orEmpty()
+                val url = cloudComic.remoteUrl?.takeIf { it.isNotBlank() }
+                    ?: cloudComic.driveFileId?.let { id ->
+                        if (cloudComic.isDriveAuthRequired) {
+                            "https://www.googleapis.com/drive/v3/files/$id?alt=media"
+                        } else {
+                            "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+                        }
+                    }.orEmpty()
                 selectedCloudComic = null
                 if (url.isNotBlank()) {
                     openOnlineStream(

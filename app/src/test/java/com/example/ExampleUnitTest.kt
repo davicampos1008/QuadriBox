@@ -3,18 +3,29 @@ package com.example
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.archive.NaturalOrderComparator
 import com.example.data.archive.SmartFolderMatcher
+import com.example.data.local.BuiltInRepositories
 import com.example.data.local.ComicEntity
+import com.example.data.local.ReaderPreferences
+import com.example.data.local.ReadingTrailDao
+import com.example.data.local.ReadingTrailEntity
+import com.example.data.local.ReadingTrailStepEntity
+import com.example.data.local.ReadingTrailWithSteps
 import com.example.data.remote.ApkAssetCandidate
 import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.NetworkModule
 import com.example.data.remote.ReleaseCandidate
+import com.example.data.repository.DiscoveryRepository
+import com.example.data.repository.TrailDiscoveryRepository
 import com.example.ui.components.isLikelyBrokenDriveArchiveThumb
 import com.example.ui.viewmodel.ComicFolderGroup
 import com.example.ui.viewmodel.LibrarySort
 import com.example.ui.viewmodel.LibraryViewModel
 import com.example.util.CrashGuard
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -349,5 +360,80 @@ class ExampleUnitTest {
             "https://github.com/davicampos1008/QuadriBox/releases/download/v1.8/QuadriBox-v1.8-universal.apk",
             bestApk
         )
+    }
+
+    @Test
+    fun franchiseDetection_usesFirstAppearingHeroOrTeamName() {
+        assertEquals("Cable", ComicMetadataParser.detectKnownFranchise("Cable & Deadpool #01"))
+        assertEquals("Deadpool", ComicMetadataParser.detectKnownFranchise("Deadpool & Cable #01"))
+        assertEquals("Vingadores", ComicMetadataParser.detectKnownFranchise("Vingadores vs X-Men #01"))
+    }
+
+    @Test
+    fun builtInRepositories_separateDownloadableSitesAndAdultSection() {
+        assertTrue(BuiltInRepositories.downloadableSites.isNotEmpty())
+        assertTrue(BuiltInRepositories.downloadableSites.all { it.supportsDirectArchive })
+        assertTrue(BuiltInRepositories.onlineReadingSources.size >= 8)
+        assertTrue(BuiltInRepositories.adultAndHentaiSources.isNotEmpty())
+        val standardIds = BuiltInRepositories.officialAndOpenSources.map { it.id }.toSet()
+        assertFalse(BuiltInRepositories.adultAndHentaiSources.any { it.id in standardIds && it.id.contains("adult") })
+        assertFalse("nhentai" in standardIds)
+    }
+
+    @Test
+    fun hiddenFolderPasswordHash_saltsAndVerifiesCorrectly() {
+        val hash1 = ReaderPreferences.createSaltedPasswordHash("segredo123")
+        val hash2 = ReaderPreferences.createSaltedPasswordHash("segredo123")
+        assertNotEquals(hash1, hash2)
+        assertTrue(ReaderPreferences.verifyPasswordHash("segredo123", hash1))
+        assertTrue(ReaderPreferences.verifyPasswordHash("  segredo123  ", hash1))
+        assertFalse(ReaderPreferences.verifyPasswordHash("errada", hash1))
+        assertFalse(ReaderPreferences.verifyPasswordHash("segredo123", "malformed_hash"))
+    }
+
+    @Test
+    fun trailDiscovery_prioritizesOfflineCopyOverCloudCopyInUserRepo() {
+        val fakeDao = object : ReadingTrailDao {
+            override fun observeAllTrailsWithSteps(): Flow<List<ReadingTrailWithSteps>> = flowOf(emptyList())
+            override fun observeTrailById(trailId: Long): Flow<ReadingTrailWithSteps?> = flowOf(null)
+            override suspend fun insertTrail(trail: ReadingTrailEntity): Long = 0L
+            override suspend fun insertSteps(steps: List<ReadingTrailStepEntity>) {}
+            override suspend fun updateStepReadStatus(stepId: Long, isRead: Boolean) {}
+            override suspend fun linkComicToStep(stepId: Long, comicId: Long?) {}
+            override suspend fun touchTrail(trailId: Long, timestamp: Long) {}
+            override suspend fun deleteTrailById(trailId: Long) {}
+            override suspend fun findStepByLinkedComicId(comicId: Long): ReadingTrailStepEntity? = null
+            override suspend fun findNextStepInTrail(trailId: Long, afterOrder: Int): ReadingTrailStepEntity? = null
+        }
+        val repo = TrailDiscoveryRepository(
+            trailDao = fakeDao,
+            discoveryRepository = DiscoveryRepository()
+        )
+        val cloudCopy = ComicEntity(
+            id = 10L,
+            title = "Guerras Secretas #01",
+            seriesName = "Guerras Secretas",
+            volumeNumber = 1,
+            format = "CBZ",
+            filePath = "",
+            isDownloaded = false,
+            remoteUrl = "https://drive.google.com/file/d/abc/view"
+        )
+        val offlineCopy = ComicEntity(
+            id = 20L,
+            title = "Guerras Secretas #01",
+            seriesName = "Guerras Secretas",
+            volumeNumber = 1,
+            format = "CBZ",
+            filePath = "/data/user/0/app/guerras_01.cbz",
+            isDownloaded = true
+        )
+
+        val matched = repo.findMatchingUserComic(
+            issueTitle = "Guerras Secretas #1",
+            userComics = listOf(cloudCopy, offlineCopy),
+            campaignHint = "Guerras Secretas Marvel"
+        )
+        assertEquals(20L, matched?.id)
     }
 }

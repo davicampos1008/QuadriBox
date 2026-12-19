@@ -32,7 +32,8 @@ data class ComicEntity(
     val thumbnailUrl: String? = null,
     val driveAccountEmail: String? = null,
     val isDriveAuthRequired: Boolean = false,
-    val isCompressedBundle: Boolean = false
+    val isCompressedBundle: Boolean = false,
+    val isHidden: Boolean = false
 ) {
     val isCloudOnly: Boolean
         get() = !isDownloaded || filePath.isBlank()

@@ -57,10 +57,10 @@ fun CloudComicActionSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val canStreamOnline = comic.format.equals("CBZ", ignoreCase = true) && !comic.isCompressedBundle
     val isBundle = comic.isCompressedBundle ||
         comic.format.equals("ZIP", ignoreCase = true) ||
         comic.format.equals("RAR", ignoreCase = true)
+    val canStreamOnline = !isBundle
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,

@@ -12,6 +12,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.QuadriBoxApplication
 import com.example.data.notifications.DownloadNotificationHelper
+import com.example.data.repository.WebSiteDownloadRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +76,11 @@ sealed interface BackgroundImportTask {
         val comicTitle: String,
         val openWhenReady: Boolean = true,
         override val label: String = "Preparando \"$comicTitle\""
+    ) : BackgroundImportTask
+
+    data class DownloadVisitedSiteUrl(
+        val request: WebSiteDownloadRequest,
+        override val label: String = "Baixando de ${request.siteName}"
     ) : BackgroundImportTask
 }
 
@@ -276,6 +282,39 @@ class BackgroundImportService : Service() {
                                     )
                                 }
                             }
+
+                            is BackgroundImportTask.DownloadVisitedSiteUrl -> {
+                                val res = repo.downloadFromVisitedSite(
+                                    request = task.request,
+                                    onProgress = { status, pct ->
+                                        updateStatus(task.request.siteName, status, pct)
+                                    }
+                                )
+                                res.onSuccess { saved ->
+                                    val msg = "\"${saved.comic.title}\" salvo na pasta ${saved.comic.folderPath}!"
+                                    emitOutcome(
+                                        message = msg,
+                                        isError = false,
+                                        readyComicId = saved.comic.id,
+                                        readyComicTitle = saved.comic.title
+                                    )
+                                    DownloadNotificationHelper.notifyComicDownloaded(
+                                        context = applicationContext,
+                                        title = saved.comic.title,
+                                        folderSummary = saved.folderSummary,
+                                        comicId = saved.comic.id
+                                    )
+                                }.onFailure { err ->
+                                    val msg = err.message ?: "Não foi possível baixar o arquivo do site."
+                                    emitOutcome(msg, isError = true)
+                                    DownloadNotificationHelper.notifyImportCompleted(
+                                        applicationContext,
+                                        "Erro no download do site",
+                                        msg,
+                                        isError = true
+                                    )
+                                }
+                            }
                         }
                     } catch (_: CancellationException) {
                         emitOutcome("Importação em segundo plano cancelada.", isError = false)
@@ -462,6 +501,22 @@ class BackgroundImportService : Service() {
                                         )
                                     )
                                 }.onFailure { _outcomes.tryEmit(BackgroundJobOutcome(it.message ?: "Erro ao preparar HQ.", true)) }
+                            }
+                            is BackgroundImportTask.DownloadVisitedSiteUrl -> {
+                                repo.downloadFromVisitedSite(task.request) { status, pct ->
+                                    _progress.value = BackgroundJobProgress(jobId, task.request.siteName, status, pct, true, pendingQueue.size)
+                                }.onSuccess { saved ->
+                                    _outcomes.tryEmit(
+                                        BackgroundJobOutcome(
+                                            message = "\"${saved.comic.title}\" salvo na pasta ${saved.comic.folderPath}!",
+                                            isError = false,
+                                            readyComicId = saved.comic.id,
+                                            readyComicTitle = saved.comic.title
+                                        )
+                                    )
+                                }.onFailure { err ->
+                                    _outcomes.tryEmit(BackgroundJobOutcome(err.message ?: "Erro no download do site.", true))
+                                }
                             }
                         }
                     }.onFailure { err ->

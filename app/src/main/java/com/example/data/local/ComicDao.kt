@@ -107,6 +107,12 @@ interface ComicDao {
     @Query("UPDATE comics SET bookmarkedPagesCsv = :bookmarksCsv WHERE id = :comicId")
     suspend fun updateBookmarks(comicId: Long, bookmarksCsv: String)
 
+    @Query("UPDATE comics SET isHidden = :isHidden WHERE id IN (:comicIds)")
+    suspend fun updateHiddenForIds(comicIds: List<Long>, isHidden: Boolean)
+
     @Query("DELETE FROM comics WHERE id = :comicId")
     suspend fun deleteComicById(comicId: Long)
+
+    @Query("DELETE FROM comics WHERE id IN (:comicIds)")
+    suspend fun deleteComicsByIds(comicIds: List<Long>)
 }

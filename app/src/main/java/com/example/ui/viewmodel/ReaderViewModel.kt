@@ -8,6 +8,7 @@ import com.example.data.archive.OnlineCbzStreamer
 import com.example.data.archive.OnlineStreamIndex
 import com.example.data.local.ComicEntity
 import com.example.data.local.PageFitMode
+import com.example.data.local.ReaderBackgroundTheme
 import com.example.data.local.ReaderOrientation
 import com.example.data.local.ReaderPreferences
 import com.example.data.local.ReaderSettings
@@ -94,6 +95,7 @@ class ReaderViewModel(
             _state.value = ReaderLoadState.Loading
             activeOnlineIndex = null
             activeStreamRequest = null
+            comicRepository.archiveEngine.clearOnlineStreamCache()
             val comic = comicRepository.getComic(comicId)
             if (comic == null) {
                 _state.value = ReaderLoadState.Error("Quadrinho não encontrado na coleção.")
@@ -135,16 +137,19 @@ class ReaderViewModel(
     }
 
     /**
-     * Opens a remote CBZ, Internet Archive comic, or MangaDex chapter for immediate page-by-page
-     * online reading without downloading the full archive first. Restores the exact last page memorized!
+     * Opens any remote comic (CBZ, CBR, PDF, MOBI, EPUB, Drive, Archive.org, or MangaDex)
+     * for immediate online reading. Tries direct Range/page streaming first and automatically falls
+     * back to a temporary auto-cleaned stream cache when the format or server doesn't support Range.
      */
     fun openOnlineStream(request: OnlineStreamRequest, autoStartBackgroundDownload: Boolean = false) {
         viewModelScope.launch {
             _state.value = ReaderLoadState.Loading
             activeComicFile = null
             activeArchive = null
+            activeOnlineIndex = null
             activeStreamRequest = request
             activeResolvedPageUrls = null
+            comicRepository.archiveEngine.clearOnlineStreamCache()
             try {
                 val authHeader = if (request.useDriveAuth) {
                     val token = comicRepository.getDriveTokenForAccount(request.driveAccountEmail)
@@ -162,29 +167,45 @@ class ReaderViewModel(
                 }
                 activeResolvedPageUrls = resolvedPageUrls
 
-                val streamIndex = onlineStreamer.openOnlineStream(
-                    archiveUrl = request.archiveUrl,
-                    archiveIdentifier = request.archiveIdentifier,
-                    authHeader = authHeader,
-                    directPageUrls = resolvedPageUrls
-                )
-                activeOnlineIndex = streamIndex
+                val fastIndex = runCatching {
+                    onlineStreamer.openOnlineStream(
+                        archiveUrl = request.archiveUrl,
+                        archiveIdentifier = request.archiveIdentifier,
+                        authHeader = authHeader,
+                        directPageUrls = resolvedPageUrls
+                    )
+                }.getOrNull()
+
+                val totalPages: Int = if (fastIndex != null) {
+                    activeOnlineIndex = fastIndex
+                    fastIndex.totalPages
+                } else {
+                    val (cachedFile, indexedArchive) = comicRepository.downloadToOnlineStreamCache(
+                        rawUrl = request.archiveUrl,
+                        authHeader = authHeader,
+                        fallbackTitle = request.title
+                    )
+                    activeComicFile = cachedFile
+                    activeArchive = indexedArchive
+                    indexedArchive.pageEntries.size
+                }
+
                 val defaultMode = readerPreferences.settingsFlow.first().defaultReadingMode
                 val streamKey = resolveStreamProgressKey(request)
                 val savedOnlinePage = readerPreferences.getOnlineStreamPage(streamKey)
-                    .coerceIn(0, (streamIndex.totalPages - 1).coerceAtLeast(0))
+                    .coerceIn(0, (totalPages - 1).coerceAtLeast(0))
 
                 _state.value = ReaderLoadState.Ready(
                     title = request.title,
                     formatLabel = "${request.format} • ONLINE",
-                    totalPages = streamIndex.totalPages,
+                    totalPages = totalPages,
                     currentPage = savedOnlinePage,
                     readingMode = defaultMode,
                     bookmarkedPages = emptySet(),
                     isOnlineStream = true,
                     canSaveOffline = request.downloadableComic != null ||
                         !resolvedPageUrls.isNullOrEmpty() ||
-                        !request.useDriveAuth,
+                        request.archiveUrl.isNotBlank(),
                     comic = null,
                     nextTrailStep = null
                 )
@@ -195,7 +216,7 @@ class ReaderViewModel(
                 }
             } catch (t: Throwable) {
                 _state.value = ReaderLoadState.Error(
-                    t.message ?: "Não foi possível iniciar o streaming online. Verifique sua conexão ou baixe para leitura offline."
+                    t.message ?: "Não foi possível abrir a leitura online. Verifique sua conexão ou tente baixar."
                 )
             }
         }
@@ -373,6 +394,36 @@ class ReaderViewModel(
 
     fun setKeepScreenOn(enabled: Boolean) {
         viewModelScope.launch { readerPreferences.setKeepScreenOn(enabled) }
+    }
+
+    fun setReaderBackgroundTheme(theme: ReaderBackgroundTheme) {
+        viewModelScope.launch { readerPreferences.setReaderBackgroundTheme(theme) }
+    }
+
+    fun setPagePaddingDp(dp: Int) {
+        viewModelScope.launch { readerPreferences.setPagePaddingDp(dp) }
+    }
+
+    fun setTapZonesEnabled(enabled: Boolean) {
+        viewModelScope.launch { readerPreferences.setTapZonesEnabled(enabled) }
+    }
+
+    fun setVolumeKeyPageTurn(enabled: Boolean) {
+        viewModelScope.launch { readerPreferences.setVolumeKeyPageTurn(enabled) }
+    }
+
+    fun setAnimatePageTurn(enabled: Boolean) {
+        viewModelScope.launch { readerPreferences.setAnimatePageTurn(enabled) }
+    }
+
+    fun setGrayscaleMode(enabled: Boolean) {
+        viewModelScope.launch { readerPreferences.setGrayscaleMode(enabled) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        onlineStreamer.clearCache()
+        comicRepository.archiveEngine.clearOnlineStreamCache()
     }
 
     suspend fun loadPageBitmap(pageIndex: Int, targetWidthPx: Int = 1440): Bitmap? {

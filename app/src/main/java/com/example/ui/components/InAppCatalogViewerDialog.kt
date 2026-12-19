@@ -3,12 +3,15 @@ package com.example.ui.components
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,11 +20,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
@@ -32,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -40,24 +46,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.data.archive.ComicMetadataParser
 import com.example.data.remote.NetworkModule
+import com.example.data.repository.WebSiteDownloadRequest
+import kotlinx.coroutines.delay
 
 /**
- * Safe in-app HTTPS catalog browser for official and open comic platforms.
- * Never opens Google redirects or external apps; intercepts direct .cbz, .cbr, and .pdf
- * download links to save straight into QuadriBox offline storage.
+ * Safe in-app HTTPS catalog browser & online reader for comic/manga platforms.
+ * Intercepts .cbz, .cbr, .pdf, .zip, .rar, .epub, and .mobi download links and sends them
+ * directly into QuadriBox's dedicated `Downloads dos Sites` folder without interrupting reading.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun InAppCatalogViewerDialog(
     title: String,
     initialUrl: String,
-    onInterceptArchiveUrl: (String) -> Unit,
+    onInterceptArchiveUrl: (WebSiteDownloadRequest) -> Unit,
     onDismiss: () -> Unit
 ) {
     val safeInitialUrl = remember(initialUrl) {
@@ -71,6 +81,36 @@ fun InAppCatalogViewerDialog(
     var isLoading by remember { mutableStateOf(true) }
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
+    var downloadBannerMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(downloadBannerMessage) {
+        if (downloadBannerMessage != null) {
+            delay(4000L)
+            downloadBannerMessage = null
+        }
+    }
+
+    fun dispatchSiteDownload(
+        url: String,
+        suggestedName: String? = null,
+        referer: String? = null,
+        userAgent: String? = null
+    ) {
+        val cookieHeader = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        val cleanName = suggestedName?.takeIf { it.isNotBlank() }
+        val displayTitle = cleanName ?: Uri.parse(url).lastPathSegment ?: "HQ do site"
+        downloadBannerMessage = "Baixando \"$displayTitle\" direto para pasta Downloads dos Sites…"
+        onInterceptArchiveUrl(
+            WebSiteDownloadRequest(
+                url = url,
+                siteName = title,
+                suggestedFileName = cleanName,
+                cookieHeader = cookieHeader,
+                refererUrl = referer,
+                userAgent = userAgent
+            )
+        )
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -172,6 +212,34 @@ fun InAppCatalogViewerDialog(
                                     .height(3.dp)
                             )
                         }
+
+                        AnimatedVisibility(visible = downloadBannerMessage != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CloudDownload,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = downloadBannerMessage.orEmpty(),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -182,6 +250,7 @@ fun InAppCatalogViewerDialog(
                             .testTag("inapp_catalog_webview"),
                         factory = { ctx ->
                             WebView(ctx).apply {
+                                CookieManager.getInstance().setAcceptCookie(true)
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
                                 settings.allowFileAccess = false
@@ -209,7 +278,12 @@ fun InAppCatalogViewerDialog(
                                             return true
                                         }
                                         if (isDirectComicDownloadUrl(targetUrl)) {
-                                            onInterceptArchiveUrl(targetUrl)
+                                            dispatchSiteDownload(
+                                                url = targetUrl,
+                                                suggestedName = Uri.parse(targetUrl).lastPathSegment,
+                                                referer = view?.url,
+                                                userAgent = view?.settings?.userAgentString
+                                            )
                                             return true
                                         }
                                         return false
@@ -232,13 +306,27 @@ fun InAppCatalogViewerDialog(
                                     }
                                 }
 
-                                setDownloadListener { url, _, _, mimeType, _ ->
-                                    if (NetworkModule.isSafeHttpsUrl(url) &&
-                                        (isDirectComicDownloadUrl(url) ||
-                                            mimeType.equals("application/pdf", ignoreCase = true) ||
-                                            mimeType.contains("comicbook", ignoreCase = true))
-                                    ) {
-                                        onInterceptArchiveUrl(url)
+                                setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                                    if (!NetworkModule.isSafeHttpsUrl(url)) return@setDownloadListener
+                                    val guessedFileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                                    val lowerMime = mimeType.orEmpty().lowercase()
+                                    val looksLikeSupportedComic = isDirectComicDownloadUrl(url) ||
+                                        ComicMetadataParser.extractFormatFromNameOrMime(guessedFileName, mimeType) != null ||
+                                        lowerMime.contains("pdf") ||
+                                        lowerMime.contains("comicbook") ||
+                                        lowerMime.contains("zip") ||
+                                        lowerMime.contains("rar") ||
+                                        lowerMime.contains("epub") ||
+                                        lowerMime.contains("mobi") ||
+                                        (lowerMime == "application/octet-stream" && contentDisposition.orEmpty().contains("attachment", ignoreCase = true))
+
+                                    if (looksLikeSupportedComic) {
+                                        dispatchSiteDownload(
+                                            url = url,
+                                            suggestedName = guessedFileName,
+                                            referer = currentUrl,
+                                            userAgent = userAgent
+                                        )
                                     }
                                 }
 
@@ -263,5 +351,12 @@ fun InAppCatalogViewerDialog(
 
 private fun isDirectComicDownloadUrl(url: String): Boolean {
     val cleanPath = url.substringBefore('?').substringBefore('#').lowercase()
-    return cleanPath.endsWith(".cbz") || cleanPath.endsWith(".cbr") || cleanPath.endsWith(".pdf")
+    return cleanPath.endsWith(".cbz") ||
+        cleanPath.endsWith(".cbr") ||
+        cleanPath.endsWith(".pdf") ||
+        cleanPath.endsWith(".zip") ||
+        cleanPath.endsWith(".rar") ||
+        cleanPath.endsWith(".epub") ||
+        cleanPath.endsWith(".mobi") ||
+        cleanPath.endsWith(".azw3")
 }

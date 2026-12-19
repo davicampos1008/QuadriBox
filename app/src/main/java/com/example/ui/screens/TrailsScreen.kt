@@ -70,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.example.data.local.ComicEntity
 import com.example.data.local.ComicRepositorySource
 import com.example.data.local.ReadingTrailStepEntity
 import com.example.data.local.ReadingTrailWithSteps
@@ -82,6 +83,7 @@ import com.example.ui.viewmodel.TrailsViewModel
 @Composable
 fun TrailsScreen(
     viewModel: TrailsViewModel,
+    onOpenUserComic: (ComicEntity) -> Unit,
     onOpenOfflineComic: (Long) -> Unit,
     onOpenOnlineStream: (OnlineStreamRequest, Boolean) -> Unit,
     onSearchInDiscover: (String) -> Unit
@@ -248,11 +250,13 @@ fun TrailsScreen(
                     }
 
                     itemsIndexed(trail.steps, key = { idx, s -> "${idx}_${s.issueTitle}" }) { idx, step ->
+                        val matchedComic = uiState.matchedComicsByStepKey["disc_${step.orderIndex}_${step.issueTitle}"]
+                            ?: step.matchedOfflineComicId?.let { id -> uiState.offlineComics.firstOrNull { it.id == id } }
                         DiscoveredTrailStepCard(
                             stepNumber = idx + 1,
                             step = step,
-                            repositories = uiState.repositories,
-                            onOpenOffline = { comicId -> onOpenOfflineComic(comicId) },
+                            matchedUserComic = matchedComic,
+                            onOpenUserComic = onOpenUserComic,
                             onStreamArchive = { url, identifier ->
                                 onOpenOnlineStream(
                                     OnlineStreamRequest(
@@ -266,8 +270,7 @@ fun TrailsScreen(
                             },
                             onGoogleSearchIssue = {
                                 onSearchInDiscover(step.searchQuery.ifBlank { step.issueTitle })
-                            },
-                            onSearchInDiscover = { onSearchInDiscover(step.issueTitle) }
+                            }
                         )
                     }
                 } else {
@@ -392,12 +395,16 @@ fun TrailsScreen(
                     }
 
                     uiState.selectedSavedTrail?.let { activeTrail ->
+                        val nextMatchedComic = activeTrail.nextUnreadStep?.let { next ->
+                            uiState.matchedComicsByStepKey["saved_${next.id}"]
+                                ?: next.linkedComicId?.let { id -> uiState.offlineComics.firstOrNull { it.id == id } }
+                        }
                         // Active Saved Trail Header + "Next Up" Spotlight
                         item {
                             SavedTrailOverviewCard(
                                 trailWithSteps = activeTrail,
-                                repositories = uiState.repositories,
-                                onOpenOffline = onOpenOfflineComic,
+                                nextMatchedUserComic = nextMatchedComic,
+                                onOpenUserComic = onOpenUserComic,
                                 onGoogleSearchNext = { step ->
                                     onSearchInDiscover(step.issueTitle)
                                 },
@@ -409,12 +416,15 @@ fun TrailsScreen(
 
                         // Full Interactive Campaign Checklist
                         itemsIndexed(activeTrail.orderedSteps, key = { _, step -> step.id }) { idx, step ->
+                            val matchedComic = uiState.matchedComicsByStepKey["saved_${step.id}"]
+                                ?: step.linkedComicId?.let { id -> uiState.offlineComics.firstOrNull { it.id == id } }
                             SavedTrailStepRow(
                                 stepNumber = idx + 1,
                                 step = step,
                                 isNextUp = activeTrail.nextUnreadStep?.id == step.id,
+                                matchedUserComic = matchedComic,
                                 onToggleRead = { viewModel.toggleStepRead(step) },
-                                onOpenOffline = { comicId -> onOpenOfflineComic(comicId) },
+                                onOpenUserComic = onOpenUserComic,
                                 onStreamArchive = { url, identifier ->
                                     onOpenOnlineStream(
                                         OnlineStreamRequest(
@@ -425,9 +435,6 @@ fun TrailsScreen(
                                         ),
                                         false
                                     )
-                                },
-                                onGoogleSearchIssue = {
-                                    onSearchInDiscover(step.issueTitle)
                                 },
                                 onSearchInDiscover = { onSearchInDiscover(step.issueTitle) }
                             )
@@ -528,18 +535,21 @@ private fun DiscoveredCampaignHeaderCard(
 private fun DiscoveredTrailStepCard(
     stepNumber: Int,
     step: DiscoveredTrailStep,
-    repositories: List<ComicRepositorySource>,
-    onOpenOffline: (Long) -> Unit,
+    matchedUserComic: ComicEntity?,
+    onOpenUserComic: (ComicEntity) -> Unit,
     onStreamArchive: (String, String?) -> Unit,
-    onGoogleSearchIssue: () -> Unit,
-    onSearchInDiscover: () -> Unit
+    onGoogleSearchIssue: () -> Unit
 ) {
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainer,
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+            .border(
+                width = if (matchedUserComic != null) 1.5.dp else 1.dp,
+                color = if (matchedUserComic != null) MaterialTheme.colorScheme.primary.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outlineVariant,
+                shape = MaterialTheme.shapes.medium
+            )
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -580,6 +590,20 @@ private fun DiscoveredTrailStepCard(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
+                    if (matchedUserComic != null) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = if (matchedUserComic.isCloudOnly) "No seu Drive" else "Na sua estante",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     if (step.year.isNotBlank()) {
                         Text(
                             text = step.year,
@@ -611,37 +635,39 @@ private fun DiscoveredTrailStepCard(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (step.matchedOfflineComicId != null) {
+                    if (matchedUserComic != null) {
                         Button(
-                            onClick = { onOpenOffline(step.matchedOfflineComicId) },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            onClick = { onOpenUserComic(matchedUserComic) },
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("trails_open_owned_${matchedUserComic.id}")
                         ) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Ler na Estante")
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (matchedUserComic.isCloudOnly) "Abrir do Meu Drive" else "Ler da Estante")
                         }
-                    }
-                    if (!step.archiveDownloadUrl.isNullOrBlank()) {
-                        Button(
-                            onClick = { onStreamArchive(step.archiveDownloadUrl, step.archiveIdentifier) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.tertiary,
-                                contentColor = MaterialTheme.colorScheme.onTertiary
-                            ),
+                    } else {
+                        if (!step.archiveDownloadUrl.isNullOrBlank()) {
+                            Button(
+                                onClick = { onStreamArchive(step.archiveDownloadUrl, step.archiveIdentifier) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.tertiary,
+                                    contentColor = MaterialTheme.colorScheme.onTertiary
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Default.Stream, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Ler Online")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onGoogleSearchIssue,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Icon(Icons.Default.Stream, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Ler Online")
+                            Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Baixar / Buscar HQ")
                         }
-                    }
-                    OutlinedButton(
-                        onClick = onGoogleSearchIssue,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Buscar HQ e Ler no App")
                     }
                 }
             }
@@ -652,8 +678,8 @@ private fun DiscoveredTrailStepCard(
 @Composable
 private fun SavedTrailOverviewCard(
     trailWithSteps: ReadingTrailWithSteps,
-    repositories: List<ComicRepositorySource>,
-    onOpenOffline: (Long) -> Unit,
+    nextMatchedUserComic: ComicEntity?,
+    onOpenUserComic: (ComicEntity) -> Unit,
     onGoogleSearchNext: (ReadingTrailStepEntity) -> Unit,
     onDeleteTrail: () -> Unit
 ) {
@@ -741,23 +767,24 @@ private fun SavedTrailOverviewCard(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (nextStep.linkedComicId != null) {
+                            if (nextMatchedUserComic != null) {
                                 Button(
-                                    onClick = { onOpenOffline(nextStep.linkedComicId) },
+                                    onClick = { onOpenUserComic(nextMatchedUserComic) },
                                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                                 ) {
                                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Ler Agora")
+                                    Text(if (nextMatchedUserComic.isCloudOnly) "Abrir do Meu Drive" else "Ler da Estante")
                                 }
-                            }
-                            OutlinedButton(
-                                onClick = { onGoogleSearchNext(nextStep) },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                            ) {
-                                Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Buscar HQ e Ler no App")
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onGoogleSearchNext(nextStep) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Baixar / Buscar HQ")
+                                }
                             }
                         }
                     }
@@ -784,10 +811,10 @@ private fun SavedTrailStepRow(
     stepNumber: Int,
     step: ReadingTrailStepEntity,
     isNextUp: Boolean,
+    matchedUserComic: ComicEntity?,
     onToggleRead: () -> Unit,
-    onOpenOffline: (Long) -> Unit,
+    onOpenUserComic: (ComicEntity) -> Unit,
     onStreamArchive: (String, String?) -> Unit,
-    onGoogleSearchIssue: () -> Unit,
     onSearchInDiscover: () -> Unit
 ) {
     Surface(
@@ -831,6 +858,20 @@ private fun SavedTrailStepRow(
                         color = if (isNextUp) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
                         fontWeight = FontWeight.Bold
                     )
+                    if (matchedUserComic != null) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = if (matchedUserComic.isCloudOnly) "No seu Drive" else "Na sua estante",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
                     if (isNextUp) {
                         Surface(
                             shape = RoundedCornerShape(4.dp),
@@ -858,33 +899,34 @@ private fun SavedTrailStepRow(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (step.linkedComicId != null) {
+                    if (matchedUserComic != null) {
                         Button(
-                            onClick = { onOpenOffline(step.linkedComicId) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            onClick = { onOpenUserComic(matchedUserComic) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         ) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Ler")
+                            Text(if (matchedUserComic.isCloudOnly) "Abrir do Meu Drive" else "Ler da Estante")
                         }
-                    }
-                    if (!step.archiveDownloadUrl.isNullOrBlank()) {
+                    } else {
+                        if (!step.archiveDownloadUrl.isNullOrBlank()) {
+                            OutlinedButton(
+                                onClick = { onStreamArchive(step.archiveDownloadUrl, step.archiveIdentifier) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(Icons.Default.Stream, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Ler Online")
+                            }
+                        }
                         OutlinedButton(
-                            onClick = { onStreamArchive(step.archiveDownloadUrl, step.archiveIdentifier) },
+                            onClick = onSearchInDiscover,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
-                            Icon(Icons.Default.Stream, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(14.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Streaming")
+                            Text("Baixar HQ no App")
                         }
-                    }
-                    OutlinedButton(
-                        onClick = onSearchInDiscover,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Buscar HQ no App")
                     }
                 }
             }

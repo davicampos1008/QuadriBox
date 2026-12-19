@@ -31,26 +31,49 @@ class SmartStorageManager(private val context: Context) {
     /**
      * Resolves (or creates) a fuzzy-matched series folder inside the app's private offline comics directory.
      */
-    fun resolveAppSeriesFolder(comicsRoot: File, seriesName: String): Pair<File, SmartSaveOutcome> {
+    fun resolveAppSeriesFolder(
+        comicsRoot: File,
+        seriesName: String,
+        dedicatedParentFolder: String? = null
+    ): Pair<File, SmartSaveOutcome> {
         comicsRoot.mkdirs()
-        val existingDirs = comicsRoot.listFiles()
+        val baseRoot = if (!dedicatedParentFolder.isNullOrBlank()) {
+            val safeParent = SmartFolderMatcher.sanitizeFolderName(dedicatedParentFolder)
+            File(comicsRoot, safeParent).also { parentDir ->
+                val canonicalRoot = comicsRoot.canonicalPath + File.separator
+                if (!parentDir.canonicalPath.startsWith(canonicalRoot)) {
+                    throw SecurityException("Nome de pasta inválido detectado.")
+                }
+                parentDir.mkdirs()
+            }
+        } else {
+            comicsRoot
+        }
+
+        val existingDirs = baseRoot.listFiles()
             ?.filter { it.isDirectory }
             ?.map { it.name }
             .orEmpty()
 
         val match = SmartFolderMatcher.resolveFolder(seriesName, existingDirs)
         val safeName = if (match.matchedExisting) match.folderName else SmartFolderMatcher.sanitizeFolderName(match.folderName)
-        val targetDir = File(comicsRoot, safeName)
+        val targetDir = File(baseRoot, safeName)
 
         // Strict path confinement check
-        val canonicalRoot = comicsRoot.canonicalPath + File.separator
-        if (!targetDir.canonicalPath.startsWith(canonicalRoot) && targetDir.canonicalPath != comicsRoot.canonicalPath) {
+        val canonicalBase = baseRoot.canonicalPath + File.separator
+        if (!targetDir.canonicalPath.startsWith(canonicalBase) && targetDir.canonicalPath != baseRoot.canonicalPath) {
             throw SecurityException("Nome de pasta inválido detectado.")
         }
         targetDir.mkdirs()
 
+        val displayFolder = if (!dedicatedParentFolder.isNullOrBlank()) {
+            "${baseRoot.name} / ${targetDir.name}"
+        } else {
+            targetDir.name
+        }
+
         return targetDir to SmartSaveOutcome(
-            folderName = targetDir.name,
+            folderName = displayFolder,
             matchedExisting = match.matchedExisting,
             destinationLabel = "Android (App)"
         )

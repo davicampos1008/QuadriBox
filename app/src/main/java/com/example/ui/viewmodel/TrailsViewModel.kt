@@ -33,6 +33,7 @@ data class TrailsUiState(
     val savedTrails: List<ReadingTrailWithSteps> = emptyList(),
     val selectedSavedTrailId: Long? = null,
     val offlineComics: List<ComicEntity> = emptyList(),
+    val matchedComicsByStepKey: Map<String, ComicEntity> = emptyMap(),
     val repositories: List<ComicRepositorySource> = BuiltInRepositories.officialAndOpenSources,
     val snackbarMessage: String? = null
 ) {
@@ -54,10 +55,37 @@ class TrailsViewModel(
         trailRepository.savedTrailsFlow,
         comicRepository.allComicsFlow,
         readerPreferences.settingsFlow
-    ) { state, savedTrails, offlineComics, settings ->
+    ) { state, savedTrails, allUserComics, settings ->
+        val userComics = allUserComics.filter { !it.isHidden }
+        val comicsById = userComics.associateBy { it.id }
+        val resolvedMap = HashMap<String, ComicEntity>()
+
+        state.discoveredTrail?.let { discovered ->
+            discovered.steps.forEach { step ->
+                val direct = step.matchedOfflineComicId?.let { comicsById[it] }
+                    ?: trailRepository.findMatchingUserComic(step.issueTitle, userComics, discovered.title)
+                if (direct != null) {
+                    resolvedMap["disc_${step.orderIndex}_${step.issueTitle}"] = direct
+                }
+            }
+        }
+
+        val activeSaved = savedTrails.firstOrNull { it.trail.id == state.selectedSavedTrailId }
+            ?: savedTrails.firstOrNull()
+        activeSaved?.let { active ->
+            active.orderedSteps.forEach { step ->
+                val direct = step.linkedComicId?.let { comicsById[it] }
+                    ?: trailRepository.findMatchingUserComic(step.issueTitle, userComics, active.trail.title)
+                if (direct != null) {
+                    resolvedMap["saved_${step.id}"] = direct
+                }
+            }
+        }
+
         state.copy(
             savedTrails = savedTrails,
-            offlineComics = offlineComics,
+            offlineComics = userComics,
+            matchedComicsByStepKey = resolvedMap,
             repositories = BuiltInRepositories.officialAndOpenSources + settings.customRepositories
         )
     }.stateIn(

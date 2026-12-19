@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.BuiltInRepositories
@@ -13,6 +14,9 @@ import com.example.data.repository.ComicRepository
 import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.OnlineChapterItem
 import com.example.data.repository.OnlineDownloadableComic
+import com.example.data.repository.WebSiteDownloadRequest
+import com.example.data.service.BackgroundImportService
+import com.example.data.service.BackgroundImportTask
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -24,7 +28,8 @@ import kotlinx.coroutines.launch
 enum class DiscoverMode(val labelPt: String) {
     DOWNLOADABLE("HQs Online"),
     REPOSITORIES("Sites no App"),
-    CATALOG("Capas e Séries")
+    CATALOG("Capas e Séries"),
+    ADULT_18("Adulto +18")
 }
 
 data class DiscoverUiState(
@@ -32,7 +37,11 @@ data class DiscoverUiState(
     val mode: DiscoverMode = DiscoverMode.DOWNLOADABLE,
     val sourceFilter: String? = null,
     val isLoading: Boolean = false,
+    val downloadableSites: List<ComicRepositorySource> = BuiltInRepositories.downloadableSites,
+    val onlineReadingSites: List<ComicRepositorySource> = BuiltInRepositories.onlineReadingSources,
     val repositories: List<ComicRepositorySource> = BuiltInRepositories.officialAndOpenSources,
+    val adultRepositories: List<ComicRepositorySource> = BuiltInRepositories.adultAndHentaiSources,
+    val adultUnlocked: Boolean = false,
     val saveDestination: SaveDestination = SaveDestination.ANDROID_LOCAL,
     val androidExportFolderLabel: String? = null,
     val hasDriveToken: Boolean = false,
@@ -40,6 +49,7 @@ data class DiscoverUiState(
     val directSeriesHintInput: String = "",
     val isDownloadingDirectUrl: Boolean = false,
     val downloadableComics: List<OnlineDownloadableComic> = emptyList(),
+    val adultComics: List<OnlineDownloadableComic> = emptyList(),
     val catalogItems: List<CatalogComicItem> = emptyList(),
     val downloadedExternalIds: Map<String, Long> = emptyMap(),
     val activeTransfers: List<ActiveTransfer> = emptyList(),
@@ -55,6 +65,13 @@ data class DiscoverUiState(
             downloadableComics
         } else {
             downloadableComics.filter { it.source.equals(sourceFilter, ignoreCase = true) }
+        }
+
+    val filteredAdultComics: List<OnlineDownloadableComic>
+        get() = if (sourceFilter.isNullOrBlank()) {
+            adultComics
+        } else {
+            adultComics.filter { it.source.equals(sourceFilter, ignoreCase = true) }
         }
 }
 
@@ -76,8 +93,14 @@ class DiscoverViewModel(
         val idMap = offlineComics
             .mapNotNull { comic -> comic.driveFileId?.let { it to comic.id } }
             .toMap()
+        val downloadSites = BuiltInRepositories.downloadableSites + settings.customRepositories
+        val onlineSites = BuiltInRepositories.onlineReadingSources + settings.customRepositories
         state.copy(
-            repositories = BuiltInRepositories.officialAndOpenSources + settings.customRepositories,
+            downloadableSites = downloadSites,
+            onlineReadingSites = onlineSites,
+            repositories = (downloadSites + onlineSites).distinctBy { it.id },
+            adultRepositories = BuiltInRepositories.adultAndHentaiSources,
+            adultUnlocked = settings.adultContentUnlocked,
             saveDestination = settings.saveDestination,
             androidExportFolderLabel = settings.androidExportFolderLabel,
             hasDriveToken = driveToken.isNotBlank(),
@@ -111,12 +134,46 @@ class DiscoverViewModel(
     }
 
     fun onModeChange(mode: DiscoverMode) {
-        localState.update { it.copy(mode = mode, error = null) }
-        if (mode != DiscoverMode.REPOSITORIES) {
-            val q = localState.value.query.ifBlank {
-                if (mode == DiscoverMode.DOWNLOADABLE) "superhero adventure" else "Batman"
+        localState.update { it.copy(mode = mode, sourceFilter = null, error = null) }
+        when (mode) {
+            DiscoverMode.REPOSITORIES -> Unit
+            DiscoverMode.ADULT_18 -> {
+                if (uiState.value.adultUnlocked && localState.value.adultComics.isEmpty()) {
+                    runSearch(localState.value.query, DiscoverMode.ADULT_18, forceAdultAllowed = true)
+                }
             }
-            runSearch(q, mode)
+            DiscoverMode.DOWNLOADABLE -> {
+                val q = localState.value.query.ifBlank { "superhero adventure" }
+                runSearch(q, DiscoverMode.DOWNLOADABLE)
+            }
+            DiscoverMode.CATALOG -> {
+                val q = localState.value.query.ifBlank { "Batman" }
+                runSearch(q, DiscoverMode.CATALOG)
+            }
+        }
+    }
+
+    fun unlockAdultContent(unlocked: Boolean) {
+        viewModelScope.launch {
+            readerPreferences.setAdultContentUnlocked(unlocked)
+            if (unlocked) {
+                localState.update {
+                    it.copy(
+                        adultUnlocked = true,
+                        snackbarMessage = "Seção Adulto +18 liberada para pesquisa, leitura online e download."
+                    )
+                }
+                runSearch(localState.value.query, DiscoverMode.ADULT_18, forceAdultAllowed = true)
+            } else {
+                localState.update {
+                    it.copy(
+                        adultUnlocked = false,
+                        adultComics = emptyList(),
+                        sourceFilter = null,
+                        snackbarMessage = "Seção Adulto +18 bloqueada novamente."
+                    )
+                }
+            }
         }
     }
 
@@ -178,7 +235,11 @@ class DiscoverViewModel(
             )
         }
         viewModelScope.launch {
-            val chapters = discoveryRepository.fetchMangaDexChapters(mangaId, item.title)
+            val chapters = discoveryRepository.fetchMangaDexChapters(
+                mangaId = mangaId,
+                seriesTitle = item.title,
+                includeAdult = item.includeAdultChapters
+            )
             localState.update {
                 it.copy(
                     chaptersForSeries = chapters,
@@ -268,8 +329,27 @@ class DiscoverViewModel(
         }
     }
 
-    private fun runSearch(query: String, mode: DiscoverMode) {
+    fun downloadFromVisitedSite(context: Context, request: WebSiteDownloadRequest) {
+        BackgroundImportService.enqueue(
+            context = context,
+            task = BackgroundImportTask.DownloadVisitedSiteUrl(request)
+        )
+        localState.update {
+            it.copy(
+                snackbarMessage = "Baixando \"${request.suggestedFileName ?: "HQ"}\" direto para pasta Downloads dos Sites / ${request.siteName}…"
+            )
+        }
+    }
+
+    private fun runSearch(
+        query: String,
+        mode: DiscoverMode,
+        forceAdultAllowed: Boolean = false
+    ) {
         viewModelScope.launch {
+            if (mode == DiscoverMode.ADULT_18 && !forceAdultAllowed && !uiState.value.adultUnlocked) {
+                return@launch
+            }
             localState.update { it.copy(isLoading = true, error = null) }
             try {
                 when (mode) {
@@ -281,6 +361,19 @@ class DiscoverViewModel(
                                 downloadableComics = items,
                                 error = if (items.isEmpty()) {
                                     "Nenhuma HQ direta encontrada para \"$query\" nos acervos abertos. Toque em \"Sites no App\" para abrir outros catálogos direto aqui."
+                                } else null
+                            )
+                        }
+                    }
+
+                    DiscoverMode.ADULT_18 -> {
+                        val items = discoveryRepository.searchAdultComics(query)
+                        localState.update {
+                            it.copy(
+                                isLoading = false,
+                                adultComics = items,
+                                error = if (items.isEmpty()) {
+                                    "Nenhum título +18 encontrado para \"$query\" na busca direta. Use os sites +18 abaixo direto no app."
                                 } else null
                             )
                         }

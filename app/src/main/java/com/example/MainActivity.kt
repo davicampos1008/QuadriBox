@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -266,6 +267,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val handler = activeVolumeKeyHandler
+        if (handler != null && (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val handled = handler(event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+                if (handled) return true
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     private fun extractIncomingSharedLink(intent: Intent?): String? {
         if (intent == null || intent.action != Intent.ACTION_SEND) return null
         if (intent.type != "text/plain") return null
@@ -273,5 +287,10 @@ class MainActivity : ComponentActivity() {
         if (sharedText.isBlank()) return null
         val urlMatch = Regex("""https://[^\s"'<>]+""").find(sharedText)
         return urlMatch?.value?.trimEnd('.', ',', ';', ')')
+    }
+
+    companion object {
+        @Volatile
+        var activeVolumeKeyHandler: ((isVolumeDown: Boolean) -> Boolean)? = null
     }
 }

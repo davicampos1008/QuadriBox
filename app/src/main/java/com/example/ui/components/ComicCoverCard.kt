@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -68,6 +69,9 @@ fun ComicCoverCard(
     onSearchNextVolumes: () -> Unit,
     onEditDetails: () -> Unit,
     onDelete: () -> Unit,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -75,11 +79,30 @@ fun ComicCoverCard(
     Surface(
         modifier = modifier
             .fillMaxWidth()
+            .then(
+                if (isSelectionMode && isSelected) {
+                    Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.medium)
+                } else if (isSelectionMode) {
+                    Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+                } else {
+                    Modifier
+                }
+            )
             .clip(MaterialTheme.shapes.medium)
-            .clickable(onClick = onOpenReader)
+            .clickable {
+                if (isSelectionMode) {
+                    onToggleSelect?.invoke()
+                } else {
+                    onOpenReader()
+                }
+            }
             .testTag("comic_card_${comic.id}"),
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = if (isSelectionMode && isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
         tonalElevation = 2.dp
     ) {
         Column {
@@ -166,26 +189,52 @@ fun ComicCoverCard(
                     }
                 }
 
-                // Favorite button (48.dp touch target preserved via unsized IconButton)
-                IconButton(
-                    onClick = onToggleFavorite,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .testTag("comic_fav_${comic.id}")
-                ) {
-                    Box(
+                // Favorite button OR Selection check badge (48.dp touch target preserved via unsized IconButton)
+                if (isSelectionMode) {
+                    IconButton(
+                        onClick = { onToggleSelect?.invoke() },
                         modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x880B0D14)),
-                        contentAlignment = Alignment.Center
+                            .align(Alignment.TopEnd)
+                            .testTag("comic_select_${comic.id}")
                     ) {
-                        Icon(
-                            imageVector = if (comic.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                            contentDescription = if (comic.isFavorite) "Remover dos favoritos" else "Favoritar quadrinho",
-                            tint = if (comic.isFavorite) MaterialTheme.colorScheme.primary else Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primary else Color(0x990B0D14)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                contentDescription = if (isSelected) "Selecionado" else "Selecionar",
+                                tint = if (isSelected) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                } else {
+                    IconButton(
+                        onClick = onToggleFavorite,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .testTag("comic_fav_${comic.id}")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x880B0D14)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (comic.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                contentDescription = if (comic.isFavorite) "Remover dos favoritos" else "Favoritar quadrinho",
+                                tint = if (comic.isFavorite) MaterialTheme.colorScheme.primary else Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
 

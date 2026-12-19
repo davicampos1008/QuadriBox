@@ -63,7 +63,8 @@ data class OnlineDownloadableComic(
     val languageTag: String = "",
     val hasDirectArchiveDownload: Boolean = true,
     val downloadOptions: List<ComicDownloadOption> = emptyList(),
-    val webViewerUrl: String? = null
+    val webViewerUrl: String? = null,
+    val includeAdultChapters: Boolean = false
 )
 
 data class CoverCandidate(
@@ -194,7 +195,75 @@ class DiscoveryRepository(
             }.getOrDefault(emptyList())
         } else emptyList()
 
-        return (primary + secondary).distinctBy { it.id }.mapNotNull { dto ->
+        return mapMangaDexListToComics(
+            dtos = (primary + secondary).distinctBy { it.id },
+            sourceLabel = "MangaDex",
+            includeAdultChapters = false
+        )
+    }
+
+    /**
+     * Searches adult (+18) manga, ecchi, doujinshi, and underground comics across MangaDex (+18)
+     * and Internet Archive open adult/underground collections for online reading or CBZ/PDF download.
+     */
+    suspend fun searchAdultComics(rawQuery: String): List<OnlineDownloadableComic> =
+        withContext(Dispatchers.IO) {
+            val clean = sanitizeSearchQuery(rawQuery)
+            val baseQuery = extractBaseSeriesQuery(clean)
+
+            coroutineScope {
+                val mangaDexAdultJob = async {
+                    val q = baseQuery.ifBlank { clean }
+                    val dtos = runCatching {
+                        if (q.isBlank()) {
+                            mangaDexApi.searchManga(
+                                title = null,
+                                limit = 16,
+                                contentRating = listOf("erotica", "pornographic"),
+                                orderFollowed = "desc"
+                            ).data
+                        } else {
+                            mangaDexApi.searchManga(
+                                title = q,
+                                limit = 16,
+                                contentRating = listOf("erotica", "pornographic")
+                            ).data
+                        }
+                    }.getOrDefault(emptyList())
+                    mapMangaDexListToComics(
+                        dtos = dtos,
+                        sourceLabel = "MangaDex +18",
+                        includeAdultChapters = true
+                    )
+                }
+
+                val archiveAdultJob = async {
+                    searchInternetArchiveComics(
+                        cleanQuery = clean,
+                        collectionHint = "(subject:erotica OR subject:hentai OR subject:\"adult comics\" OR collection:undergroundcomix OR collection:erotica)",
+                        sourceLabel = "Archive +18",
+                        maxItems = 10
+                    )
+                }
+
+                val mdItems = mangaDexAdultJob.await()
+                val archiveItems = archiveAdultJob.await()
+                val combined = mutableListOf<OnlineDownloadableComic>()
+                val maxLen = maxOf(mdItems.size, archiveItems.size)
+                for (i in 0 until maxLen) {
+                    mdItems.getOrNull(i)?.let { combined.add(it) }
+                    archiveItems.getOrNull(i)?.let { combined.add(it) }
+                }
+                combined.distinctBy { it.id }
+            }
+        }
+
+    private fun mapMangaDexListToComics(
+        dtos: List<com.example.data.remote.MangaDexMangaDto>,
+        sourceLabel: String,
+        includeAdultChapters: Boolean
+    ): List<OnlineDownloadableComic> {
+        return dtos.mapNotNull { dto ->
             val attrs = dto.attributes ?: return@mapNotNull null
             val title = attrs.title["pt-br"]
                 ?: attrs.title["pt"]
@@ -225,7 +294,7 @@ class DiscoveryRepository(
             OnlineDownloadableComic(
                 id = "md_${dto.id}",
                 title = title,
-                author = authorName?.takeIf { it.isNotBlank() } ?: "MangaDex",
+                author = authorName?.takeIf { it.isNotBlank() } ?: sourceLabel,
                 year = attrs.year?.toString().orEmpty(),
                 description = desc.replace(Regex("""\[.*?]\(.*?\)"""), "").take(260),
                 coverUrl = coverUrl,
@@ -233,21 +302,32 @@ class DiscoveryRepository(
                 fileName = "${title.take(48)}.cbz",
                 format = "CAPÍTULOS",
                 fileSizeBytes = 0L,
-                source = "MangaDex",
+                source = sourceLabel,
                 mangaDexMangaId = dto.id,
                 languageTag = langTag,
                 hasDirectArchiveDownload = false,
-                webViewerUrl = "https://mangadex.org/title/${dto.id}"
+                webViewerUrl = "https://mangadex.org/title/${dto.id}",
+                includeAdultChapters = includeAdultChapters
             )
         }
     }
 
     suspend fun fetchMangaDexChapters(
         mangaId: String,
-        seriesTitle: String
+        seriesTitle: String,
+        includeAdult: Boolean = false
     ): List<OnlineChapterItem> = withContext(Dispatchers.IO) {
+        val ratings = if (includeAdult) {
+            listOf("safe", "suggestive", "erotica", "pornographic")
+        } else {
+            listOf("safe", "suggestive")
+        }
         val raw = runCatching {
-            mangaDexApi.getMangaChapters(mangaId = mangaId, limit = 50).data
+            mangaDexApi.getMangaChapters(
+                mangaId = mangaId,
+                contentRating = ratings,
+                limit = 50
+            ).data
         }.getOrDefault(emptyList())
 
         val mapped = raw.mapNotNull { ch ->

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stream
@@ -62,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -98,6 +100,7 @@ fun DiscoverScreen(
     onOpenReader: (Long) -> Unit,
     onOpenOnlineStream: (OnlineStreamRequest, Boolean) -> Unit
 ) {
+    val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var showAddRepoDialog by remember { mutableStateOf(false) }
@@ -142,6 +145,14 @@ fun DiscoverScreen(
                 "Berserk" to "Berserk",
                 "Watchmen" to "Watchmen",
                 "Turma da Mônica" to "Turma da Monica"
+            )
+            DiscoverMode.ADULT_18 -> listOf(
+                "Populares +18" to "",
+                "Hentai" to "hentai",
+                "Ecchi" to "ecchi",
+                "Doujinshi" to "doujinshi",
+                "Underground Comix" to "underground",
+                "Mangá Adulto" to "adult"
             )
         }
     }
@@ -259,6 +270,7 @@ fun DiscoverScreen(
                                     DiscoverMode.DOWNLOADABLE -> "Buscar HQ ou mangá para ler direto no app…"
                                     DiscoverMode.REPOSITORIES -> "Pesquisar dentro dos sites no app…"
                                     DiscoverMode.CATALOG -> "Pesquisar série, capas ou volumes…"
+                                    DiscoverMode.ADULT_18 -> "Pesquisar mangás, hentai ou HQs +18…"
                                 }
                             )
                         },
@@ -537,19 +549,23 @@ fun DiscoverScreen(
                                     onClick = {
                                         val url = uiState.directUrlInput.trim()
                                         if (url.isNotBlank()) {
-                                            if (url.substringBefore('?').lowercase().endsWith(".pdf")) {
-                                                viewModel.downloadDirectSafeUrl(url)
-                                            } else {
-                                                val title = uiState.directSeriesHintInput.trim().ifBlank { "Leitura Online" }
-                                                onOpenOnlineStream(
-                                                    OnlineStreamRequest(
-                                                        title = title,
-                                                        archiveUrl = url,
-                                                        format = if (url.lowercase().endsWith(".cbr")) "CBR" else "CBZ"
-                                                    ),
-                                                    false
-                                                )
+                                            val cleanPath = url.substringBefore('?').lowercase()
+                                            val detectedFormat = when {
+                                                cleanPath.endsWith(".pdf") -> "PDF"
+                                                cleanPath.endsWith(".cbr") || cleanPath.endsWith(".rar") -> "CBR"
+                                                cleanPath.endsWith(".epub") -> "EPUB"
+                                                cleanPath.endsWith(".mobi") || cleanPath.endsWith(".azw3") -> "MOBI"
+                                                else -> "CBZ"
                                             }
+                                            val title = uiState.directSeriesHintInput.trim().ifBlank { "Leitura Online" }
+                                            onOpenOnlineStream(
+                                                OnlineStreamRequest(
+                                                    title = title,
+                                                    archiveUrl = url,
+                                                    format = detectedFormat
+                                                ),
+                                                false
+                                            )
                                         }
                                     },
                                     enabled = uiState.directUrlInput.isNotBlank(),
@@ -567,7 +583,7 @@ fun DiscoverScreen(
                     }
                 }
 
-                // Header for Built-in + Custom Repositories (ALL open directly inside QuadriBox!)
+                // Section 1: Sites verified for direct file downloads (.CBZ / .CBR / .PDF / .EPUB)
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -576,11 +592,11 @@ fun DiscoverScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Repertórios Integrados (${uiState.repositories.size})",
+                                text = "Sites para Baixar (${uiState.downloadableSites.size})",
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Todos abrem diretamente dentro do QuadriBox com captura automática de .CBZ, .CBR e .PDF",
+                                text = "Apenas sites onde é possível baixar .CBZ, .CBR, .PDF e pacotes — salvos em \"Downloads dos Sites\" sem sair da página.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -588,7 +604,7 @@ fun DiscoverScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         OutlinedButton(
                             onClick = { showAddRepoDialog = true },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             modifier = Modifier.testTag("discover_add_repo_button")
                         ) {
                             Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -598,7 +614,7 @@ fun DiscoverScreen(
                     }
                 }
 
-                itemsIndexed(uiState.repositories, key = { idx, repo -> "repo_${idx}_${repo.id}" }) { _, repo ->
+                itemsIndexed(uiState.downloadableSites, key = { idx, repo -> "dl_repo_${idx}_${repo.id}" }) { _, repo ->
                     RepositorySourceCard(
                         repo = repo,
                         searchQuery = uiState.query.trim(),
@@ -617,6 +633,251 @@ fun DiscoverScreen(
                             { viewModel.removeCustomRepository(repo.domain) }
                         } else null
                     )
+                }
+
+                // Section 2: Repertórios dedicated to online reading directly inside QuadriBox
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Repertórios para Ler Online no App (${uiState.onlineReadingSites.size})",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                        Text(
+                            text = "Plataformas gratuitas e webcomics para ler capítulos e edições direto dentro do aplicativo sem preocupação.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                itemsIndexed(uiState.onlineReadingSites, key = { idx, repo -> "online_repo_${idx}_${repo.id}" }) { _, repo ->
+                    RepositorySourceCard(
+                        repo = repo,
+                        searchQuery = uiState.query.trim(),
+                        onOpenSiteInApp = {
+                            inAppViewer = InAppViewerState(title = repo.name, url = repo.baseUrl)
+                        },
+                        onSearchSiteInApp = {
+                            val q = uiState.query.trim()
+                            val url = if (q.isNotBlank()) repo.buildDirectSearchUrl(q) else repo.baseUrl
+                            inAppViewer = InAppViewerState(title = repo.name, url = url)
+                        },
+                        onBrowseNativePreviews = if (repo.supportsDirectArchive) {
+                            { viewModel.onModeChange(DiscoverMode.DOWNLOADABLE) }
+                        } else null,
+                        onRemoveCustom = if (repo.isCustom) {
+                            { viewModel.removeCustomRepository(repo.domain) }
+                        } else null
+                    )
+                }
+            } else if (uiState.mode == DiscoverMode.ADULT_18) {
+                if (!uiState.adultUnlocked) {
+                    item {
+                        Surface(
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = "Seção Adulta +18 (Mangás, Hentai e HQs)",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                }
+                                Text(
+                                    text = "Esta seção contém títulos eróticos, doujinshis, hentai e quadrinhos adultos destinados exclusivamente a maiores de 18 anos. Você poderá pesquisar, ler online ou baixar diretamente no app.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Button(
+                                    onClick = { viewModel.unlockAdultContent(true) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("discover_unlock_adult_button")
+                                ) {
+                                    Text("Confirmar +18 e Liberar Seção")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Catálogo Adulto & Hentai (+18)",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = "Pesquise para ler online em capítulos/streaming ou baixar direto.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = { viewModel.unlockAdultContent(false) },
+                                modifier = Modifier.testTag("discover_lock_adult_button")
+                            ) {
+                                Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Bloquear")
+                            }
+                        }
+                    }
+
+                    val adultSources = uiState.adultComics.map { it.source }.distinct()
+                    if (adultSources.size > 1 && !uiState.isLoading) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilterChip(
+                                    selected = uiState.sourceFilter == null,
+                                    onClick = { viewModel.onSourceFilterChange(null) },
+                                    label = { Text("Todos (${uiState.adultComics.size})") }
+                                )
+                                adultSources.forEach { sourceName ->
+                                    val count = uiState.adultComics.count { it.source == sourceName }
+                                    FilterChip(
+                                        selected = uiState.sourceFilter == sourceName,
+                                        onClick = { viewModel.onSourceFilterChange(sourceName) },
+                                        label = { Text("$sourceName ($count)") }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (uiState.isLoading) {
+                        item {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 36.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator()
+                            }
+                        }
+                    } else if (uiState.error != null) {
+                        item {
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = uiState.error.orEmpty(),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(16.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        itemsIndexed(uiState.filteredAdultComics, key = { idx, item -> "adult_${idx}_${item.id}" }) { _, comic ->
+                            val savedId = uiState.downloadedExternalIds["ia_${comic.id}"]
+                            DownloadableComicRowCard(
+                                item = comic,
+                                downloadedComicId = savedId,
+                                onOpenChapters = { viewModel.openChaptersForSeries(comic) },
+                                onOpenDownloadOptions = { viewModel.openDownloadOptions(comic) },
+                                onOpenWebInApp = comic.webViewerUrl?.let { webUrl ->
+                                    { inAppViewer = InAppViewerState(title = comic.title, url = webUrl) }
+                                },
+                                onDownload = { viewModel.downloadComic(comic) },
+                                onStreamOnline = {
+                                    onOpenOnlineStream(
+                                        OnlineStreamRequest(
+                                            title = comic.title,
+                                            archiveUrl = comic.downloadUrl,
+                                            format = comic.format,
+                                            archiveIdentifier = comic.id,
+                                            downloadableComic = comic
+                                        ),
+                                        false
+                                    )
+                                },
+                                onStreamWhileDownloading = {
+                                    onOpenOnlineStream(
+                                        OnlineStreamRequest(
+                                            title = comic.title,
+                                            archiveUrl = comic.downloadUrl,
+                                            format = comic.format,
+                                            archiveIdentifier = comic.id,
+                                            downloadableComic = comic
+                                        ),
+                                        true
+                                    )
+                                },
+                                onOpenOffline = { if (savedId != null) onOpenReader(savedId) }
+                            )
+                        }
+                    }
+
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Sites e Catálogos +18 no App (${uiState.adultRepositories.size})",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Abra diretamente no aplicativo para ler online ou baixar arquivos para \"Downloads dos Sites\".",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    itemsIndexed(uiState.adultRepositories, key = { idx, repo -> "adult_repo_${idx}_${repo.id}" }) { _, repo ->
+                        RepositorySourceCard(
+                            repo = repo,
+                            searchQuery = uiState.query.trim(),
+                            onOpenSiteInApp = {
+                                inAppViewer = InAppViewerState(title = repo.name, url = repo.baseUrl)
+                            },
+                            onSearchSiteInApp = {
+                                val q = uiState.query.trim()
+                                val url = if (q.isNotBlank()) repo.buildDirectSearchUrl(q) else repo.baseUrl
+                                inAppViewer = InAppViewerState(title = repo.name, url = url)
+                            },
+                            onBrowseNativePreviews = null,
+                            onRemoveCustom = null
+                        )
+                    }
                 }
             } else if (uiState.isLoading) {
                 item {
@@ -714,14 +975,13 @@ fun DiscoverScreen(
         )
     }
 
-    // In-App HTTPS Repository Viewer (NEVER leaves the app or opens Google!)
+    // In-App HTTPS Repository Viewer (NEVER leaves the app and captures downloads into Downloads dos Sites!)
     inAppViewer?.let { viewer ->
         InAppCatalogViewerDialog(
             title = viewer.title,
             initialUrl = viewer.url,
-            onInterceptArchiveUrl = { archiveUrl ->
-                inAppViewer = null
-                viewModel.downloadDirectSafeUrl(archiveUrl)
+            onInterceptArchiveUrl = { request ->
+                viewModel.downloadFromVisitedSite(context, request)
             },
             onDismiss = { inAppViewer = null }
         )
@@ -1089,8 +1349,17 @@ private fun DownloadableComicRowCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Button(
-                                onClick = onDownload,
+                                onClick = onStreamOnline,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.testTag("discover_stream_${item.id}")
+                            ) {
+                                Icon(Icons.Default.Stream, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Ler Agora")
+                            }
+                            OutlinedButton(
+                                onClick = onDownload,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                 modifier = Modifier.testTag("discover_download_${item.id}")
                             ) {
                                 Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1106,7 +1375,7 @@ private fun DownloadableComicRowCard(
                                     if (item.downloadOptions.size > 1) {
                                         "Opções (${item.downloadOptions.size})"
                                     } else {
-                                        "Mais Opções"
+                                        "Opções"
                                     }
                                 )
                             }

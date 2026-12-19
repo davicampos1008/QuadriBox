@@ -70,34 +70,65 @@ class OnlineCbzStreamer {
             }
         }
 
-        if (!NetworkModule.isSafeHttpsUrl(archiveUrl)) {
+        val normalizedUrl = normalizeDirectDownloadUrl(archiveUrl, authHeader)
+        if (!NetworkModule.isSafeHttpsUrl(normalizedUrl)) {
             throw ComicArchiveException("Streaming bloqueado por segurança: apenas URLs HTTPS são permitidas.")
         }
 
-        // Attempt HTTP Range ZIP Central Directory indexing first (works for CBZ on Archive.org & Drive!)
-        val rangeZip = runCatching { indexRemoteZipViaRange(archiveUrl, authHeader) }.getOrNull()
-        if (rangeZip != null && rangeZip.entries.isNotEmpty()) {
-            return@withContext rangeZip
+        val resolvedArchiveId = archiveIdentifier?.takeIf { it.isNotBlank() }
+            ?: extractArchiveIdentifierFromUrl(normalizedUrl)
+
+        val lowerClean = normalizedUrl.substringBefore('?').lowercase()
+        val likelyZipCbz = !lowerClean.endsWith(".cbr") &&
+            !lowerClean.endsWith(".rar") &&
+            !lowerClean.endsWith(".pdf") &&
+            !lowerClean.endsWith(".mobi") &&
+            !lowerClean.endsWith(".epub")
+
+        if (likelyZipCbz) {
+            val rangeZip = runCatching { indexRemoteZipViaRange(normalizedUrl, authHeader) }.getOrNull()
+            if (rangeZip != null && rangeZip.entries.isNotEmpty()) {
+                return@withContext rangeZip
+            }
         }
 
-        // Fallback: Internet Archive per-page JPEG streaming if identifier is available
-        if (!archiveIdentifier.isNullOrBlank()) {
+        // Fallback: Internet Archive per-page JPEG streaming (works even for CBR/PDF/JP2 items!)
+        if (!resolvedArchiveId.isNullOrBlank()) {
             val meta = runCatching {
-                NetworkModule.internetArchiveApi.getItemMetadata(archiveIdentifier)
+                NetworkModule.internetArchiveApi.getItemMetadata(resolvedArchiveId)
             }.getOrNull()
-            // Probe page count using Archive.org scandata or fallback to probing page n0
-            val estimatedCount = probeArchivePageCount(archiveIdentifier, meta?.files?.size ?: 0)
+            val estimatedCount = probeArchivePageCount(resolvedArchiveId, meta?.files?.size ?: 0)
             if (estimatedCount > 0) {
                 val urls = (0 until estimatedCount).map { idx ->
-                    "https://archive.org/download/$archiveIdentifier/page/n${idx}_w1200.jpg"
+                    "https://archive.org/download/$resolvedArchiveId/page/n${idx}_w1200.jpg"
                 }
                 return@withContext OnlineStreamIndex.ArchivePageUrls(urls)
             }
         }
 
         throw ComicArchiveException(
-            "Este servidor não suporta leitura online por streaming direto. Use o botão Baixar para ler offline."
+            "Leitura por Range indisponível; usando cache temporário de streaming."
         )
+    }
+
+    fun normalizeDirectDownloadUrl(rawUrl: String, authHeader: String?): String {
+        val trimmed = rawUrl.trim()
+        if (authHeader.isNullOrBlank()) {
+            val apiDriveMatch = Regex("""googleapis\.com/drive/v3/files/([a-zA-Z0-9_-]{15,})""").find(trimmed)
+            if (apiDriveMatch != null) {
+                return "https://drive.usercontent.google.com/download?id=${apiDriveMatch.groupValues[1]}&export=download&confirm=t"
+            }
+            val viewDriveMatch = Regex("""drive\.google\.com/(?:file/d/|open\?id=|uc\?(?:[^#]*&)id=)([a-zA-Z0-9_-]{15,})""").find(trimmed)
+            if (viewDriveMatch != null) {
+                return "https://drive.usercontent.google.com/download?id=${viewDriveMatch.groupValues[1]}&export=download&confirm=t"
+            }
+        }
+        return trimmed
+    }
+
+    fun extractArchiveIdentifierFromUrl(url: String): String? {
+        val match = Regex("""https://archive\.org/(?:download|details)/([^/?#]+)""", RegexOption.IGNORE_CASE).find(url)
+        return match?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
     }
 
     suspend fun loadOnlinePageBitmap(

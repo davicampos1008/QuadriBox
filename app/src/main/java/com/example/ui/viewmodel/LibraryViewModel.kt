@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,9 +14,13 @@ import com.example.data.local.ReadingMode
 import com.example.data.repository.ActiveTransfer
 import com.example.data.repository.ComicRepository
 import com.example.data.repository.CoverCandidate
+import com.example.data.repository.CoverEnrichmentProgress
 import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.NextVolumeResult
 import com.example.data.repository.OnlineDownloadableComic
+import com.example.data.repository.WebSiteDownloadRequest
+import com.example.data.service.BackgroundImportService
+import com.example.data.service.BackgroundImportTask
 import com.example.ui.components.isLikelyBrokenDriveArchiveThumb
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -93,8 +98,14 @@ data class NextVolumeState(
     val error: String? = null
 )
 
+enum class LibrarySelectionActionMode(val labelPt: String) {
+    DELETE("Apagar (App e Firebase)"),
+    HIDE("Ocultar Visualização")
+}
+
 data class LibraryUiState(
     val allComics: List<ComicEntity> = emptyList(),
+    val hiddenComics: List<ComicEntity> = emptyList(),
     val filteredComics: List<ComicEntity> = emptyList(),
     val folderGroups: List<ComicFolderGroup> = emptyList(),
     val franchiseFolders: List<ComicFranchiseFolder> = emptyList(),
@@ -119,7 +130,12 @@ data class LibraryUiState(
     val editingComic: ComicEntity? = null,
     val snackbarMessage: String? = null,
     val cloudSyncStatus: String? = null,
-    val isSyncingExistingComics: Boolean = false
+    val isSyncingExistingComics: Boolean = false,
+    val coverUpdateProgress: CoverEnrichmentProgress? = null,
+    val selectionMode: LibrarySelectionActionMode? = null,
+    val selectedComicIds: Set<Long> = emptySet(),
+    val hasHiddenPassword: Boolean = false,
+    val isHiddenFolderUnlocked: Boolean = false
 )
 
 @OptIn(FlowPreview::class)
@@ -142,6 +158,9 @@ class LibraryViewModel(
     private val cloudSyncStatus = MutableStateFlow<String?>(null)
     private val isSyncingExistingComics = MutableStateFlow(false)
     private val cbrCacheBytes = MutableStateFlow(0L)
+    private val selectionActionMode = MutableStateFlow<LibrarySelectionActionMode?>(null)
+    private val selectedComicIds = MutableStateFlow<Set<Long>>(emptySet())
+    private val isHiddenFolderUnlocked = MutableStateFlow(false)
 
     init {
         viewModelScope.launch {
@@ -150,22 +169,25 @@ class LibraryViewModel(
                     list.count { comic -> comic.coverPath.isNullOrBlank() }
                 }
                 .distinctUntilChanged()
-                .debounce(1200L)
+                .debounce(1800L)
                 .flowOn(Dispatchers.Default)
                 .collectLatest { missingCount ->
                     if (missingCount > 0) {
                         var passes = 0
-                        while (passes < 80) {
+                        while (passes < 120) {
                             val processed = runCatching {
                                 comicRepository.enrichMissingCoversAutomatically(
                                     discoveryRepository = discoveryRepository,
-                                    maxSeriesPerPass = 6
+                                    maxSeriesPerPass = 4
                                 )
                             }.getOrDefault(0)
                             if (processed <= 0) break
                             passes++
-                            delay(300L)
+                            delay(1_400L)
                         }
+                        comicRepository.finishCoverEnrichmentSweep()
+                    } else {
+                        comicRepository.finishCoverEnrichmentSweep()
                     }
                 }
         }
@@ -176,12 +198,31 @@ class LibraryViewModel(
         val subfolder: String?
     )
 
-    private data class QueryConfig(
+    private data class FilterSortConfig(
         val query: String,
         val filter: LibraryFilter,
         val sort: LibrarySort,
-        val groupBySeries: Boolean,
-        val folderNav: FolderNavState
+        val groupBySeries: Boolean
+    )
+
+    private data class CollectionBaseData(
+        val allComics: List<ComicEntity>,
+        val hiddenComics: List<ComicEntity>,
+        val folderById: Map<Long, String>,
+        val issueNumById: Map<Long, Int>,
+        val franchiseById: Map<Long, String>,
+        val continueReadingComic: ComicEntity?,
+        val offlineCount: Int,
+        val cloudOnlyCount: Int,
+        val totalStorageBytes: Long
+    )
+
+    private data class OrganizedCatalogData(
+        val base: CollectionBaseData,
+        val filteredComics: List<ComicEntity>,
+        val folderGroups: List<ComicFolderGroup>,
+        val franchiseFolders: List<ComicFranchiseFolder>,
+        val filterConfig: FilterSortConfig
     )
 
     private val folderNavFlow = combine(
@@ -189,23 +230,43 @@ class LibraryViewModel(
         selectedFolderName
     ) { franchise, subfolder -> FolderNavState(franchise, subfolder) }
 
-    private val queryConfigFlow = combine(
-        searchQuery,
+    private val filterSortConfigFlow = combine(
+        searchQuery.debounce(160L).distinctUntilChanged(),
         selectedFilter,
         selectedSort,
-        groupBySeries,
-        folderNavFlow
-    ) { q, f, s, g, nav -> QueryConfig(q, f, s, g, nav) }
+        groupBySeries
+    ) { q, f, s, g -> FilterSortConfig(q, f, s, g) }
 
     private data class SyncUiStatus(
         val statusText: String?,
-        val isSyncing: Boolean
+        val isSyncing: Boolean,
+        val coverProgress: CoverEnrichmentProgress?,
+        val selectionMode: LibrarySelectionActionMode?,
+        val selectedIds: Set<Long>,
+        val hiddenUnlocked: Boolean
     )
+
+    private val selectionUiFlow = combine(
+        selectionActionMode,
+        selectedComicIds,
+        isHiddenFolderUnlocked
+    ) { mode, ids, unlocked -> Triple(mode, ids, unlocked) }
 
     private val syncStatusFlow = combine(
         cloudSyncStatus,
-        isSyncingExistingComics
-    ) { text, active -> SyncUiStatus(text, active) }
+        isSyncingExistingComics,
+        comicRepository.coverEnrichmentProgress,
+        selectionUiFlow
+    ) { text, active, coverProg, sel ->
+        SyncUiStatus(
+            statusText = text,
+            isSyncing = active,
+            coverProgress = coverProg,
+            selectionMode = sel.first,
+            selectedIds = sel.second,
+            hiddenUnlocked = sel.third
+        )
+    }
 
     private val sheetStateFlow = combine(
         coverSearchState,
@@ -225,41 +286,97 @@ class LibraryViewModel(
 
     private data class ComputedCatalog(
         val allComics: List<ComicEntity> = emptyList(),
+        val hiddenComics: List<ComicEntity> = emptyList(),
         val filteredComics: List<ComicEntity> = emptyList(),
         val folderGroups: List<ComicFolderGroup> = emptyList(),
         val franchiseFolders: List<ComicFranchiseFolder> = emptyList(),
         val activeFranchiseFolder: ComicFranchiseFolder? = null,
         val activeFolderGroup: ComicFolderGroup? = null,
         val continueReadingComic: ComicEntity? = null,
-        val queryConfig: QueryConfig = QueryConfig("", LibraryFilter.ALL, LibrarySort.RECENT, true, FolderNavState(null, null)),
+        val queryConfig: FilterSortConfig = FilterSortConfig("", LibraryFilter.ALL, LibrarySort.RECENT, true),
         val cloudOnlyCount: Int = 0,
         val offlineCount: Int = 0,
         val totalStorageBytes: Long = 0L
     )
 
-    // Heavy filtering, sorting, and franchise/subfolder grouping runs strictly off the Main Thread
-    // and only recomputes when comics or search/filter/sort/folder nav change — NEVER on snackbars/sync text!
-    private val catalogFlow = combine(
-        comicRepository.allComicsFlow,
-        queryConfigFlow
-    ) { comics, cfg ->
-        val query = cfg.query.trim().lowercase()
-        // Analyze the ENTIRE collection together so varying issue numbers are removed while fixed title numbers stay!
-        val collectionAssignments = ComicMetadataParser.resolveCollectionFolderAssignments(
-            comics.map { it.id to it.title }
-        )
-        val folderCache = HashMap<Long, String>(comics.size)
-        fun cachedFolderName(comic: ComicEntity): String =
-            folderCache.getOrPut(comic.id) {
-                collectionAssignments[comic.id]?.folderName?.takeIf { it.isNotBlank() }
-                    ?: resolveFolderName(comic)
+    // Stage 1: Heavy filename/collection resolution runs ONLY when Room comic list actually changes.
+    private val collectionBaseFlow = comicRepository.allComicsFlow
+        .distinctUntilChanged()
+        .map { rawComics ->
+            val hiddenComics = rawComics.filter { it.isHidden }
+            val comics = rawComics.filter { !it.isHidden }
+            val collectionAssignments = ComicMetadataParser.resolveCollectionFolderAssignments(
+                comics.map { it.id to it.title }
+            )
+            val folderById = HashMap<Long, String>(comics.size)
+            val issueNumById = HashMap<Long, Int>(comics.size)
+            val franchiseById = HashMap<Long, String>(comics.size)
+
+            var offlineCount = 0
+            var totalStorage = 0L
+            var continueComic: ComicEntity? = null
+            var firstUnreadOffline: ComicEntity? = null
+
+            for (comic in comics) {
+                val resolvedFolder = if (isFromVisitedSite(comic)) {
+                    comic.folderPath.substringAfter(" / ").trim()
+                        .ifBlank { ComicRepository.SITE_DOWNLOADS_ROOT_FOLDER }
+                } else {
+                    collectionAssignments[comic.id]?.folderName?.takeIf { it.isNotBlank() }
+                        ?: resolveFolderName(comic)
+                }
+                folderById[comic.id] = resolvedFolder
+
+                val resolvedIssue = collectionAssignments[comic.id]?.volumeNumber?.takeIf { it >= 0 }
+                    ?: ComicMetadataParser.extractSortableIssueNumber(comic.title, comic.volumeNumber)
+                issueNumById[comic.id] = resolvedIssue
+
+                val franchise = ComicMetadataParser.detectKnownFranchise(comic.title, resolvedFolder).orEmpty()
+                if (franchise.isNotBlank()) {
+                    franchiseById[comic.id] = franchise
+                }
+
+                if (!comic.isCloudOnly) {
+                    offlineCount++
+                    totalStorage += comic.fileSizeBytes
+                    if (firstUnreadOffline == null && !comic.isCompleted) {
+                        firstUnreadOffline = comic
+                    }
+                }
+                if (comic.lastReadAt != null && !comic.isCompleted) {
+                    if (continueComic == null || (comic.lastReadAt > (continueComic.lastReadAt ?: 0L))) {
+                        continueComic = comic
+                    }
+                }
             }
 
-        fun resolvedIssueNumber(comic: ComicEntity): Int {
-            val assigned = collectionAssignments[comic.id]?.volumeNumber
-            if (assigned != null && assigned >= 0) return assigned
-            return ComicMetadataParser.extractSortableIssueNumber(comic.title, comic.volumeNumber)
+            CollectionBaseData(
+                allComics = comics,
+                hiddenComics = hiddenComics,
+                folderById = folderById,
+                issueNumById = issueNumById,
+                franchiseById = franchiseById,
+                continueReadingComic = continueComic ?: firstUnreadOffline,
+                offlineCount = offlineCount,
+                cloudOnlyCount = comics.size - offlineCount,
+                totalStorageBytes = totalStorage
+            )
         }
+        .flowOn(Dispatchers.Default)
+
+    // Stage 2: Filtering, sorting, and franchise consolidation run off Main thread ONLY when comics/filter/sort change.
+    private val organizedCatalogFlow = combine(
+        collectionBaseFlow,
+        filterSortConfigFlow
+    ) { base, cfg ->
+        val comics = base.allComics
+        val query = cfg.query.trim().lowercase()
+
+        fun cachedFolderName(comic: ComicEntity): String =
+            base.folderById[comic.id] ?: resolveFolderName(comic)
+
+        fun resolvedIssueNumber(comic: ComicEntity): Int =
+            base.issueNumById[comic.id] ?: Int.MAX_VALUE
 
         fun compareIssuesAscending(a: ComicEntity, b: ComicEntity): Int {
             val numA = resolvedIssueNumber(a)
@@ -282,7 +399,7 @@ class LibraryViewModel(
                 if (query.isBlank()) return@filter true
 
                 val cleanFolder = cachedFolderName(comic).lowercase()
-                val franchise = ComicMetadataParser.detectKnownFranchise(comic.title, cleanFolder).orEmpty().lowercase()
+                val franchise = base.franchiseById[comic.id].orEmpty().lowercase()
                 comic.title.lowercase().contains(query) ||
                     comic.seriesName.lowercase().contains(query) ||
                     cleanFolder.contains(query) ||
@@ -304,9 +421,11 @@ class LibraryViewModel(
                 }
             }
 
-        // Level 2: Series subfolders (varying numbers/symbols stripped, strictly ascending 0 -> 1 -> 2 -> N)
         val seriesSubfolders = filtered
-            .groupBy { cachedFolderName(it).lowercase() }
+            .groupBy {
+                val sitePrefix = if (isFromVisitedSite(it)) "site::" else ""
+                sitePrefix + cachedFolderName(it).lowercase()
+            }
             .values
             .map { groupComics ->
                 val displayFolderName = groupComics
@@ -316,7 +435,6 @@ class LibraryViewModel(
 
                 val orderedIssues = groupComics.sortedWith(::compareIssuesAscending)
                 val firstVolume = orderedIssues.first()
-                // Always prioritize the FIRST volume's cover (Vol. 0 / Vol. 1) as the folder cover!
                 val coverCandidate = when {
                     firstVolume.hasUsableCover() -> firstVolume
                     else -> orderedIssues.firstOrNull { it.hasUsableCover() } ?: firstVolume
@@ -350,50 +468,45 @@ class LibraryViewModel(
             }
             .sortedWith { a, b -> ComicMetadataParser.naturalCompare(a.folderName, b.folderName) }
 
-        // Level 1: Franchise / Universe parent folders
         val franchiseFolders = buildFranchiseFolders(seriesSubfolders, cfg.sort)
 
-        val activeFranchiseFolder = cfg.folderNav.franchise?.let { selectedKey ->
-            franchiseFolders.firstOrNull { it.franchiseName.equals(selectedKey, ignoreCase = true) }
-        }
-        val activeFolderGroup = cfg.folderNav.subfolder?.let { subKey ->
-            activeFranchiseFolder?.subfolders?.firstOrNull { it.folderName.equals(subKey, ignoreCase = true) }
-                ?: seriesSubfolders.firstOrNull { it.folderName.equals(subKey, ignoreCase = true) }
-        }
-
-        var offlineCount = 0
-        var totalStorage = 0L
-        var continueComic: ComicEntity? = null
-        var firstUnreadOffline: ComicEntity? = null
-        for (comic in comics) {
-            if (!comic.isCloudOnly) {
-                offlineCount++
-                totalStorage += comic.fileSizeBytes
-                if (firstUnreadOffline == null && !comic.isCompleted) {
-                    firstUnreadOffline = comic
-                }
-            }
-            if (comic.lastReadAt != null && !comic.isCompleted) {
-                if (continueComic == null || (comic.lastReadAt > (continueComic.lastReadAt ?: 0L))) {
-                    continueComic = comic
-                }
-            }
-        }
-
-        ComputedCatalog(
-            allComics = comics,
+        OrganizedCatalogData(
+            base = base,
             filteredComics = filtered,
             folderGroups = seriesSubfolders,
             franchiseFolders = franchiseFolders,
-            activeFranchiseFolder = activeFranchiseFolder,
-            activeFolderGroup = activeFolderGroup,
-            continueReadingComic = continueComic ?: firstUnreadOffline,
-            queryConfig = cfg,
-            cloudOnlyCount = comics.size - offlineCount,
-            offlineCount = offlineCount,
-            totalStorageBytes = totalStorage
+            filterConfig = cfg
         )
     }.flowOn(Dispatchers.Default)
+
+    // Stage 3: Instant (<1ms) folder open / close lookup — zero recomputation of regex or sorting!
+    private val catalogFlow = combine(
+        organizedCatalogFlow,
+        folderNavFlow
+    ) { org, nav ->
+        val activeFranchiseFolder = nav.franchise?.let { selectedKey ->
+            org.franchiseFolders.firstOrNull { it.franchiseName.equals(selectedKey, ignoreCase = true) }
+        }
+        val activeFolderGroup = nav.subfolder?.let { subKey ->
+            activeFranchiseFolder?.subfolders?.firstOrNull { it.folderName.equals(subKey, ignoreCase = true) }
+                ?: org.folderGroups.firstOrNull { it.folderName.equals(subKey, ignoreCase = true) }
+        }
+
+        ComputedCatalog(
+            allComics = org.base.allComics,
+            hiddenComics = org.base.hiddenComics,
+            filteredComics = org.filteredComics,
+            folderGroups = org.folderGroups,
+            franchiseFolders = org.franchiseFolders,
+            activeFranchiseFolder = activeFranchiseFolder,
+            activeFolderGroup = activeFolderGroup,
+            continueReadingComic = org.base.continueReadingComic,
+            queryConfig = org.filterConfig,
+            cloudOnlyCount = org.base.cloudOnlyCount,
+            offlineCount = org.base.offlineCount,
+            totalStorageBytes = org.base.totalStorageBytes
+        )
+    }
 
     val uiState: StateFlow<LibraryUiState> = combine(
         catalogFlow,
@@ -402,8 +515,14 @@ class LibraryViewModel(
         readerPreferences.settingsFlow,
         cbrCacheBytes
     ) { catalog, transfers, sheets, settings, cacheBytes ->
+        val validSelectionIds = if (sheets.sync.selectionMode != null) {
+            val allVisibleIds = catalog.allComics.map { it.id }.toSet()
+            sheets.sync.selectedIds.intersect(allVisibleIds)
+        } else emptySet()
+
         LibraryUiState(
             allComics = catalog.allComics,
+            hiddenComics = catalog.hiddenComics,
             filteredComics = catalog.filteredComics,
             folderGroups = catalog.folderGroups,
             franchiseFolders = catalog.franchiseFolders,
@@ -422,13 +541,18 @@ class LibraryViewModel(
             totalStorageBytes = catalog.totalStorageBytes,
             cbrCacheBytes = cacheBytes,
             activeTransfers = transfers.values.toList(),
-            repositories = BuiltInRepositories.officialAndOpenSources + settings.customRepositories,
+            repositories = BuiltInRepositories.downloadableSites + BuiltInRepositories.onlineReadingSources + settings.customRepositories,
             coverSearch = sheets.cover,
             nextVolumeSearch = sheets.next,
             editingComic = sheets.edit,
             snackbarMessage = sheets.snack,
             cloudSyncStatus = sheets.sync.statusText,
-            isSyncingExistingComics = sheets.sync.isSyncing
+            isSyncingExistingComics = sheets.sync.isSyncing,
+            coverUpdateProgress = sheets.sync.coverProgress,
+            selectionMode = sheets.sync.selectionMode,
+            selectedComicIds = validSelectionIds,
+            hasHiddenPassword = settings.hasHiddenPassword,
+            isHiddenFolderUnlocked = sheets.sync.hiddenUnlocked
         )
     }.stateIn(
         scope = viewModelScope,
@@ -601,6 +725,14 @@ class LibraryViewModel(
         }
     }
 
+    fun downloadFromVisitedSite(context: Context, request: WebSiteDownloadRequest) {
+        BackgroundImportService.enqueue(
+            context = context,
+            task = BackgroundImportTask.DownloadVisitedSiteUrl(request)
+        )
+        snackbarMessage.value = "Baixando de \"${request.siteName}\" direto para pasta ${ComicRepository.SITE_DOWNLOADS_ROOT_FOLDER}!"
+    }
+
     fun toggleFavorite(comic: ComicEntity) {
         viewModelScope.launch {
             comicRepository.toggleFavorite(comic)
@@ -634,7 +766,124 @@ class LibraryViewModel(
         viewModelScope.launch {
             comicRepository.deleteComic(comic)
             if (editingComic.value?.id == comic.id) editingComic.value = null
-            snackbarMessage.value = "\"${comic.title}\" removido do armazenamento offline."
+            snackbarMessage.value = "\"${comic.title}\" apagado do app e do Firebase (Google Drive mantido intacto)."
+        }
+    }
+
+    // --- In-place Multi-Selection (Delete from App+Firebase or Hide into Protected Folder) ---
+
+    fun startSelectionMode(mode: LibrarySelectionActionMode) {
+        // Deliberately preserves open folder, filters, sort, and LazyVerticalGrid scroll position.
+        selectionActionMode.value = mode
+    }
+
+    fun switchSelectionMode(mode: LibrarySelectionActionMode) {
+        selectionActionMode.value = mode
+    }
+
+    fun cancelSelectionMode() {
+        selectionActionMode.value = null
+        selectedComicIds.value = emptySet()
+    }
+
+    fun toggleComicSelection(comicId: Long) {
+        selectedComicIds.update { current ->
+            if (comicId in current) current - comicId else current + comicId
+        }
+    }
+
+    fun toggleFolderSelection(comicIds: List<Long>) {
+        if (comicIds.isEmpty()) return
+        selectedComicIds.update { current ->
+            val allAlreadySelected = comicIds.all { it in current }
+            if (allAlreadySelected) {
+                current - comicIds.toSet()
+            } else {
+                current + comicIds
+            }
+        }
+    }
+
+    fun selectAllVisibleInCurrentView() {
+        val state = uiState.value
+        val currentComics = when {
+            state.groupBySeries && state.activeFolderGroup != null -> state.activeFolderGroup.comics
+            state.groupBySeries && state.activeFranchiseFolder != null && state.activeFranchiseFolder.hasMultipleSubfolders ->
+                state.activeFranchiseFolder.allComics
+            state.groupBySeries && state.franchiseFolders.isNotEmpty() ->
+                state.franchiseFolders.flatMap { it.allComics }
+            else -> state.filteredComics
+        }
+        val visibleIds = currentComics.map { it.id }.toSet()
+        if (visibleIds.isEmpty()) return
+        selectedComicIds.update { current ->
+            if (visibleIds.all { it in current }) {
+                current - visibleIds
+            } else {
+                current + visibleIds
+            }
+        }
+    }
+
+    fun confirmDeleteSelectedFromAppAndFirebase() {
+        val targetIds = selectedComicIds.value
+        if (targetIds.isEmpty()) return
+        val targets = uiState.value.allComics.filter { it.id in targetIds }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            val count = comicRepository.deleteComicsFromAppAndFirebase(targets)
+            selectionActionMode.value = null
+            selectedComicIds.value = emptySet()
+            snackbarMessage.value = "$count item(ns) apagado(s) do app e do Firebase (Google Drive intacto)."
+        }
+    }
+
+    fun confirmHideSelected() {
+        val targetIds = selectedComicIds.value.toList()
+        if (targetIds.isEmpty()) return
+        viewModelScope.launch {
+            comicRepository.setComicsHiddenState(targetIds, isHidden = true)
+            selectionActionMode.value = null
+            selectedComicIds.value = emptySet()
+            snackbarMessage.value = "${targetIds.size} item(ns) movido(s) para a Pasta Oculta."
+        }
+    }
+
+    // --- Password-Protected Hidden Folder ---
+
+    suspend fun registerHiddenPassword(password: String): Boolean {
+        val clean = password.trim()
+        if (clean.length < 4) return false
+        readerPreferences.setHiddenFolderPassword(clean)
+        isHiddenFolderUnlocked.value = true
+        return true
+    }
+
+    suspend fun verifyHiddenPassword(password: String): Boolean {
+        val ok = readerPreferences.verifyHiddenFolderPassword(password)
+        if (ok) {
+            isHiddenFolderUnlocked.value = true
+        }
+        return ok
+    }
+
+    fun lockHiddenFolder() {
+        isHiddenFolderUnlocked.value = false
+    }
+
+    fun unhideComics(comics: List<ComicEntity>) {
+        if (comics.isEmpty()) return
+        viewModelScope.launch {
+            comicRepository.setComicsHiddenState(comics.map { it.id }, isHidden = false)
+            snackbarMessage.value = "${comics.size} HQ(s) restaurada(s) para a estante."
+        }
+    }
+
+    fun deleteHiddenComicsFromAppAndFirebase(comics: List<ComicEntity>) {
+        if (comics.isEmpty()) return
+        viewModelScope.launch {
+            val count = comicRepository.deleteComicsFromAppAndFirebase(comics)
+            snackbarMessage.value = "$count HQ(s) oculta(s) apagada(s) do app e do Firebase (Google Drive intacto)."
         }
     }
 
@@ -750,6 +999,10 @@ class LibraryViewModel(
     }
 
     companion object {
+        internal fun isFromVisitedSite(comic: ComicEntity): Boolean =
+            comic.folderPath.startsWith(ComicRepository.SITE_DOWNLOADS_ROOT_FOLDER, ignoreCase = true) ||
+                comic.sourceLabel.startsWith("Site:", ignoreCase = true)
+
         internal fun hasUsableCover(comic: ComicEntity): Boolean {
             if (!comic.coverPath.isNullOrBlank()) return true
             val thumb = comic.thumbnailUrl?.trim().orEmpty()
@@ -763,10 +1016,20 @@ class LibraryViewModel(
         ): List<ComicFranchiseFolder> {
             if (subfolders.isEmpty()) return emptyList()
 
+            val siteSubfolders = subfolders.filter { folder ->
+                folder.comics.isNotEmpty() && folder.comics.all { isFromVisitedSite(it) }
+            }
+            val regularSubfolders = subfolders.filterNot { folder ->
+                folder.comics.isNotEmpty() && folder.comics.all { isFromVisitedSite(it) }
+            }
+
             val dynamicPrefixCounts = mutableMapOf<String, Int>()
-            subfolders.forEach { folder ->
+            val knownFranchiseCounts = mutableMapOf<String, Int>()
+            regularSubfolders.forEach { folder ->
                 val known = ComicMetadataParser.detectKnownFranchise(folder.folderName)
-                if (known == null) {
+                if (known != null) {
+                    knownFranchiseCounts[known.lowercase()] = (knownFranchiseCounts[known.lowercase()] ?: 0) + 1
+                } else {
                     val prefix = ComicMetadataParser.extractDynamicPrefix(folder.folderName)?.lowercase()
                     if (prefix != null) {
                         dynamicPrefixCounts[prefix] = (dynamicPrefixCounts[prefix] ?: 0) + 1
@@ -774,27 +1037,48 @@ class LibraryViewModel(
                 }
             }
 
-            val knownFranchiseCounts = mutableMapOf<String, Int>()
-            subfolders.forEach { folder ->
-                val known = ComicMetadataParser.detectKnownFranchise(folder.folderName)
-                if (known != null) {
-                    knownFranchiseCounts[known.lowercase()] = (knownFranchiseCounts[known.lowercase()] ?: 0) + 1
+            // Detect unknown folders where one folder name is a clean word-prefix of another (e.g. "Invencível" & "Invencível Especial")
+            val unknownFolderRoots = regularSubfolders
+                .map { it.folderName }
+                .filter { name ->
+                    val norm = name.lowercase().trim()
+                    val known = ComicMetadataParser.detectKnownFranchise(name)
+                    known == null && norm.length >= 4 && !norm.contains(':') && !norm.contains(" - ")
+                }
+                .distinctBy { it.lowercase() }
+                .sortedBy { it.length }
+
+            fun resolveUnknownRootMatch(folderName: String): String? {
+                val lower = folderName.lowercase().trim()
+                val matchedRoot = unknownFolderRoots.firstOrNull { root ->
+                    val rLower = root.lowercase().trim()
+                    lower == rLower || lower.startsWith("$rLower ")
+                }
+                if (matchedRoot != null) return matchedRoot
+                return null
+            }
+
+            val unknownRootCounts = mutableMapOf<String, Int>()
+            regularSubfolders.forEach { folder ->
+                if (ComicMetadataParser.detectKnownFranchise(folder.folderName) == null) {
+                    val rootMatch = resolveUnknownRootMatch(folder.folderName)
+                    if (rootMatch != null) {
+                        val key = rootMatch.lowercase()
+                        unknownRootCounts[key] = (unknownRootCounts[key] ?: 0) + 1
+                    }
                 }
             }
 
             val canonicalNames = mutableMapOf<String, String>()
-            val groupedByLowerKey = subfolders.groupBy { folder ->
+            val groupedByLowerKey = regularSubfolders.groupBy { folder ->
                 val known = ComicMetadataParser.detectKnownFranchise(folder.folderName)
+                val dynamicPrefix = ComicMetadataParser.extractDynamicPrefix(folder.folderName)
+                val rootMatch = resolveUnknownRootMatch(folder.folderName)
                 val rawName = when {
                     known != null && (knownFranchiseCounts[known.lowercase()] ?: 0) >= 2 -> known
-                    else -> {
-                        val dynamicPrefix = ComicMetadataParser.extractDynamicPrefix(folder.folderName)
-                        if (dynamicPrefix != null && (dynamicPrefixCounts[dynamicPrefix.lowercase()] ?: 0) >= 2) {
-                            dynamicPrefix
-                        } else {
-                            folder.folderName
-                        }
-                    }
+                    dynamicPrefix != null && (dynamicPrefixCounts[dynamicPrefix.lowercase()] ?: 0) >= 2 -> dynamicPrefix
+                    rootMatch != null && (unknownRootCounts[rootMatch.lowercase()] ?: 0) >= 2 -> rootMatch
+                    else -> folder.folderName
                 }.ifBlank { "Sem Pasta" }
 
                 val key = rawName.lowercase()
@@ -805,7 +1089,7 @@ class LibraryViewModel(
                 key
             }
 
-            return groupedByLowerKey.map { (lowerKey, rawChildren) ->
+            val builtFranchises = groupedByLowerKey.map { (lowerKey, rawChildren) ->
                 val franchiseName = canonicalNames[lowerKey] ?: rawChildren.first().folderName.ifBlank { "Sem Pasta" }
                 val children = rawChildren.distinctBy { it.folderName.lowercase() }
                 val orderedSubfolders = children.sortedWith(
@@ -858,6 +1142,38 @@ class LibraryViewModel(
                         }
                     }
                 }
+
+            return if (siteSubfolders.isNotEmpty()) {
+                val orderedSites = siteSubfolders.sortedWith { a, b ->
+                    ComicMetadataParser.naturalCompare(a.folderName, b.folderName)
+                }
+                val allSiteComics = orderedSites.flatMap { it.comics }
+                val previews = orderedSites.map { it.coverComic }.distinctBy { it.id }.take(3)
+                val firstCover = orderedSites.first().coverComic
+                val primaryCover = if (hasUsableCover(firstCover)) firstCover else {
+                    previews.firstOrNull { hasUsableCover(it) } ?: firstCover
+                }
+                val offline = allSiteComics.count { !it.isCloudOnly }
+                val completed = allSiteComics.count { it.isCompleted }
+                val avgProg = if (allSiteComics.isEmpty()) 0f else {
+                    allSiteComics.map { it.progressFraction }.average().toFloat().coerceIn(0f, 1f)
+                }
+                val dedicatedSiteFolder = ComicFranchiseFolder(
+                    franchiseName = ComicRepository.SITE_DOWNLOADS_ROOT_FOLDER,
+                    subfolders = orderedSites,
+                    allComics = allSiteComics,
+                    coverComic = primaryCover,
+                    previewCovers = previews,
+                    totalCount = allSiteComics.size,
+                    offlineCount = offline,
+                    cloudCount = allSiteComics.size - offline,
+                    completedCount = completed,
+                    averageProgress = avgProg
+                )
+                listOf(dedicatedSiteFolder) + builtFranchises
+            } else {
+                builtFranchises
+            }
         }
     }
 }

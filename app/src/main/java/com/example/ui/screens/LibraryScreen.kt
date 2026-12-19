@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
@@ -79,6 +81,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -87,6 +90,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.GridView
 import com.example.R
 import com.example.data.archive.ComicMetadataParser
@@ -94,8 +98,10 @@ import com.example.data.local.ComicEntity
 import com.example.data.local.ComicRepositorySource
 import com.example.data.local.LibraryViewMode
 import com.example.data.remote.AppUpdateInfo
+import com.example.data.repository.CoverEnrichmentProgress
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import com.example.ui.components.AccountSyncBottomSheet
 import com.example.ui.components.ActiveTransfersBanner
 import com.example.ui.components.AndroidPermissionsSheet
@@ -107,12 +113,18 @@ import com.example.ui.components.ComicFolderCard
 import com.example.ui.components.ComicFolderListRow
 import com.example.ui.components.ComicListRow
 import com.example.ui.components.CoverSearchBottomSheet
+import com.example.ui.components.DeleteFromAppAndFirebaseConfirmDialog
 import com.example.ui.components.FranchiseFolderCard
 import com.example.ui.components.FranchiseFolderListRow
+import com.example.ui.components.HiddenFolderPasswordDialog
+import com.example.ui.components.HiddenFolderSheetDialog
 import com.example.ui.components.InAppCatalogViewerDialog
+import com.example.ui.components.LibraryRightSideMenuOverlay
+import com.example.ui.components.LibrarySelectionBottomBar
 import com.example.ui.components.NextVolumesBottomSheet
 import com.example.ui.components.StorageCleanupBottomSheet
 import com.example.ui.viewmodel.LibraryFilter
+import com.example.ui.viewmodel.LibrarySelectionActionMode
 import com.example.ui.viewmodel.LibrarySort
 import com.example.ui.viewmodel.LibraryViewModel
 
@@ -137,16 +149,25 @@ fun LibraryScreen(
     onGoToDiscoverTab: (String?) -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val gridState = rememberLazyGridState()
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
     var showStorageSheet by remember { mutableStateOf(false) }
     var showPermissionsSheet by remember { mutableStateOf(false) }
     var showAccountSheet by remember { mutableStateOf(false) }
+    var showRightMenu by remember { mutableStateOf(false) }
+    var showDeleteConfirmDialog by remember { mutableStateOf(false) }
+    var showHiddenPasswordDialog by remember { mutableStateOf(false) }
+    var isChangingHiddenPassword by remember { mutableStateOf(false) }
     var inAppRepoViewer by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-    // Support system back gesture/button when browsing inside a franchise or subfolder
-    BackHandler(enabled = uiState.activeFranchiseFolder != null || uiState.activeFolderGroup != null) {
+    // Cancel in-place selection mode first on Back press; otherwise navigate folder backstack
+    BackHandler(enabled = uiState.selectionMode != null) {
+        viewModel.cancelSelectionMode()
+    }
+    BackHandler(enabled = uiState.selectionMode == null && (uiState.activeFranchiseFolder != null || uiState.activeFolderGroup != null)) {
         viewModel.navigateFolderBack()
     }
 
@@ -157,37 +178,39 @@ fun LibraryScreen(
         }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        floatingActionButton = {
-            if (uiState.allComics.isNotEmpty()) {
-                ExtendedFloatingActionButton(
-                    onClick = onPickComicFiles,
-                    icon = { Icon(Icons.Default.Add, contentDescription = null) },
-                    text = { Text("Importar HQ") },
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.testTag("library_fab_import")
-                )
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            floatingActionButton = {
+                if (uiState.allComics.isNotEmpty() && uiState.selectionMode == null) {
+                    ExtendedFloatingActionButton(
+                        onClick = onPickComicFiles,
+                        icon = { Icon(Icons.Default.Add, contentDescription = null) },
+                        text = { Text("Importar HQ") },
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.testTag("library_fab_import")
+                    )
+                }
             }
-        }
-    ) { innerPadding ->
-        val isListMode = uiState.viewMode == LibraryViewMode.LIST
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 156.dp),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 8.dp,
-                bottom = innerPadding.calculateBottomPadding() + 92.dp
-            ),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (isListMode) 8.dp else 14.dp),
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-        ) {
+        ) { innerPadding ->
+            val isListMode = uiState.viewMode == LibraryViewMode.LIST
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Adaptive(minSize = 156.dp),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 8.dp,
+                    bottom = innerPadding.calculateBottomPadding() + if (uiState.selectionMode != null) 144.dp else 92.dp
+                ),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isListMode) 8.dp else 14.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+            ) {
             // Editorial Header
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Row(
@@ -380,6 +403,17 @@ fun LibraryScreen(
                                 )
                             }
                         }
+
+                        IconButton(
+                            onClick = { showRightMenu = true },
+                            modifier = Modifier.testTag("library_right_menu_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Menu,
+                                contentDescription = "Abrir menu lateral direito",
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
             }
@@ -463,6 +497,13 @@ fun LibraryScreen(
             if (uiState.activeTransfers.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     ActiveTransfersBanner(transfers = uiState.activeTransfers)
+                }
+            }
+
+            // Live cover extraction/update progress bar
+            uiState.coverUpdateProgress?.let { coverProg ->
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LibraryCoverProgressBanner(progress = coverProg)
                 }
             }
 
@@ -669,6 +710,8 @@ fun LibraryScreen(
                         span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
                         contentType = { if (isListMode) "comic_list" else "comic_grid" }
                     ) { comic ->
+                        val isSelectionMode = uiState.selectionMode != null
+                        val isSelected = comic.id in uiState.selectedComicIds
                         if (isListMode) {
                             ComicListRow(
                                 comic = comic,
@@ -677,7 +720,10 @@ fun LibraryScreen(
                                 onSearchCover = { viewModel.openCoverSearch(comic) },
                                 onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
                                 onEditDetails = { viewModel.openEditComic(comic) },
-                                onDelete = { viewModel.deleteComic(comic) }
+                                onDelete = { viewModel.deleteComic(comic) },
+                                isSelectionMode = isSelectionMode,
+                                isSelected = isSelected,
+                                onToggleSelect = { viewModel.toggleComicSelection(comic.id) }
                             )
                         } else {
                             ComicCoverCard(
@@ -687,7 +733,10 @@ fun LibraryScreen(
                                 onSearchCover = { viewModel.openCoverSearch(comic) },
                                 onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
                                 onEditDetails = { viewModel.openEditComic(comic) },
-                                onDelete = { viewModel.deleteComic(comic) }
+                                onDelete = { viewModel.deleteComic(comic) },
+                                isSelectionMode = isSelectionMode,
+                                isSelected = isSelected,
+                                onToggleSelect = { viewModel.toggleComicSelection(comic.id) }
                             )
                         }
                     }
@@ -775,13 +824,19 @@ fun LibraryScreen(
                         span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
                         contentType = { if (isListMode) "sub_list" else "sub_grid" }
                     ) { subfolder ->
+                        val isSelectionMode = uiState.selectionMode != null
+                        val subComicIds = remember(subfolder.comics) { subfolder.comics.map { it.id } }
+                        val isSelected = isSelectionMode && subComicIds.isNotEmpty() && subComicIds.all { it in uiState.selectedComicIds }
                         if (isListMode) {
                             ComicFolderListRow(
                                 folder = subfolder,
                                 onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) },
                                 onDownloadFolderOffline = {
                                     onDownloadFolderOffline(subfolder.folderName, subfolder.comics)
-                                }
+                                },
+                                isSelectionMode = isSelectionMode,
+                                isSelected = isSelected,
+                                onToggleSelect = { viewModel.toggleFolderSelection(subComicIds) }
                             )
                         } else {
                             ComicFolderCard(
@@ -789,7 +844,10 @@ fun LibraryScreen(
                                 onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) },
                                 onDownloadFolderOffline = {
                                     onDownloadFolderOffline(subfolder.folderName, subfolder.comics)
-                                }
+                                },
+                                isSelectionMode = isSelectionMode,
+                                isSelected = isSelected,
+                                onToggleSelect = { viewModel.toggleFolderSelection(subComicIds) }
                             )
                         }
                     }
@@ -800,13 +858,19 @@ fun LibraryScreen(
                         span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
                         contentType = { if (isListMode) "franchise_list" else "franchise_grid" }
                     ) { franchise ->
+                        val isSelectionMode = uiState.selectionMode != null
+                        val franchiseComicIds = remember(franchise.allComics) { franchise.allComics.map { it.id } }
+                        val isSelected = isSelectionMode && franchiseComicIds.isNotEmpty() && franchiseComicIds.all { it in uiState.selectedComicIds }
                         if (isListMode) {
                             FranchiseFolderListRow(
                                 franchise = franchise,
                                 onOpenFranchise = { viewModel.openFranchiseFolder(franchise) },
                                 onDownloadFolderOffline = {
                                     onDownloadFolderOffline(franchise.franchiseName, franchise.allComics)
-                                }
+                                },
+                                isSelectionMode = isSelectionMode,
+                                isSelected = isSelected,
+                                onToggleSelect = { viewModel.toggleFolderSelection(franchiseComicIds) }
                             )
                         } else {
                             FranchiseFolderCard(
@@ -814,7 +878,10 @@ fun LibraryScreen(
                                 onOpenFranchise = { viewModel.openFranchiseFolder(franchise) },
                                 onDownloadFolderOffline = {
                                     onDownloadFolderOffline(franchise.franchiseName, franchise.allComics)
-                                }
+                                },
+                                isSelectionMode = isSelectionMode,
+                                isSelected = isSelected,
+                                onToggleSelect = { viewModel.toggleFolderSelection(franchiseComicIds) }
                             )
                         }
                     }
@@ -825,6 +892,8 @@ fun LibraryScreen(
                         span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
                         contentType = { if (isListMode) "comic_list" else "comic_grid" }
                     ) { comic ->
+                        val isSelectionMode = uiState.selectionMode != null
+                        val isSelected = comic.id in uiState.selectedComicIds
                         if (isListMode) {
                             ComicListRow(
                                 comic = comic,
@@ -833,7 +902,10 @@ fun LibraryScreen(
                                 onSearchCover = { viewModel.openCoverSearch(comic) },
                                 onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
                                 onEditDetails = { viewModel.openEditComic(comic) },
-                                onDelete = { viewModel.deleteComic(comic) }
+                                onDelete = { viewModel.deleteComic(comic) },
+                                isSelectionMode = isSelectionMode,
+                                isSelected = isSelected,
+                                onToggleSelect = { viewModel.toggleComicSelection(comic.id) }
                             )
                         } else {
                             ComicCoverCard(
@@ -843,7 +915,10 @@ fun LibraryScreen(
                                 onSearchCover = { viewModel.openCoverSearch(comic) },
                                 onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
                                 onEditDetails = { viewModel.openEditComic(comic) },
-                                onDelete = { viewModel.deleteComic(comic) }
+                                onDelete = { viewModel.deleteComic(comic) },
+                                isSelectionMode = isSelectionMode,
+                                isSelected = isSelected,
+                                onToggleSelect = { viewModel.toggleComicSelection(comic.id) }
                             )
                         }
                     }
@@ -865,6 +940,89 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+
+        // Floating In-Place Multi-Selection Confirmation Bar (anchored at bottom without shifting grid scroll)
+        uiState.selectionMode?.let { mode ->
+            LibrarySelectionBottomBar(
+                selectionMode = mode,
+                selectedCount = uiState.selectedComicIds.size,
+                onSwitchMode = viewModel::switchSelectionMode,
+                onSelectAll = viewModel::selectAllVisibleInCurrentView,
+                onCancel = viewModel::cancelSelectionMode,
+                onConfirm = {
+                    when (mode) {
+                        LibrarySelectionActionMode.DELETE -> showDeleteConfirmDialog = true
+                        LibrarySelectionActionMode.HIDE -> viewModel.confirmHideSelected()
+                    }
+                },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
+
+        // Right-Side Lateral Menu (Apagar / Ocultar / Pasta Oculta)
+        LibraryRightSideMenuOverlay(
+            visible = showRightMenu,
+            hiddenCount = uiState.hiddenComics.size,
+            hasHiddenPassword = uiState.hasHiddenPassword,
+            onStartDeleteMode = {
+                showRightMenu = false
+                viewModel.startSelectionMode(LibrarySelectionActionMode.DELETE)
+            },
+            onStartHideMode = {
+                showRightMenu = false
+                viewModel.startSelectionMode(LibrarySelectionActionMode.HIDE)
+            },
+            onOpenHiddenFolder = {
+                showRightMenu = false
+                if (!uiState.isHiddenFolderUnlocked) {
+                    isChangingHiddenPassword = false
+                    showHiddenPasswordDialog = true
+                }
+            },
+            onDismiss = { showRightMenu = false }
+        )
+    }
+
+    if (showDeleteConfirmDialog) {
+        DeleteFromAppAndFirebaseConfirmDialog(
+            count = uiState.selectedComicIds.size,
+            onConfirm = {
+                showDeleteConfirmDialog = false
+                viewModel.confirmDeleteSelectedFromAppAndFirebase()
+            },
+            onDismiss = { showDeleteConfirmDialog = false }
+        )
+    }
+
+    if (showHiddenPasswordDialog) {
+        HiddenFolderPasswordDialog(
+            hasPassword = uiState.hasHiddenPassword,
+            isChangePasswordMode = isChangingHiddenPassword,
+            onRegisterPassword = viewModel::registerHiddenPassword,
+            onVerifyPassword = viewModel::verifyHiddenPassword,
+            onDismiss = {
+                showHiddenPasswordDialog = false
+                isChangingHiddenPassword = false
+            }
+        )
+    }
+
+    if (uiState.isHiddenFolderUnlocked) {
+        HiddenFolderSheetDialog(
+            hiddenComics = uiState.hiddenComics,
+            onOpenComic = { comic ->
+                viewModel.lockHiddenFolder()
+                onOpenComic(comic)
+            },
+            onUnhideComics = viewModel::unhideComics,
+            onDeleteFromAppAndFirebase = viewModel::deleteHiddenComicsFromAppAndFirebase,
+            onChangePassword = {
+                isChangingHiddenPassword = true
+                showHiddenPasswordDialog = true
+            },
+            onCloseAndLock = viewModel::lockHiddenFolder
+        )
     }
 
     // Bottom Sheets for Cover Search, Next Volumes, and Metadata Editing
@@ -939,12 +1097,74 @@ fun LibraryScreen(
         InAppCatalogViewerDialog(
             title = repoName,
             initialUrl = repoUrl,
-            onInterceptArchiveUrl = { archiveUrl ->
-                inAppRepoViewer = null
-                viewModel.downloadDirectSafeUrl(archiveUrl, uiState.searchQuery.trim().takeIf { it.isNotBlank() })
+            onInterceptArchiveUrl = { request ->
+                viewModel.downloadFromVisitedSite(context, request)
             },
             onDismiss = { inAppRepoViewer = null }
         )
+    }
+}
+
+@Composable
+private fun LibraryCoverProgressBanner(progress: CoverEnrichmentProgress) {
+    val pct = (progress.fraction * 100f).toInt().coerceIn(0, 100)
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("library_cover_progress_banner")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "Atualizando capas (${progress.processedCount}/${progress.totalPendingCount})",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "$pct%",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                )
+            }
+            LinearProgressIndicator(
+                progress = { progress.fraction },
+                color = MaterialTheme.colorScheme.tertiary,
+                trackColor = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.16f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+            )
+            if (progress.currentTitle.isNotBlank()) {
+                Text(
+                    text = progress.currentTitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 

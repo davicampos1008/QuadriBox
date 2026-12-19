@@ -410,6 +410,45 @@ class FirestoreComicSyncRepository(
         }
     }
 
+    suspend fun deleteComicsFromCloudBatch(comics: List<ComicEntity>): Int {
+        val uid = currentUserId() ?: return 0
+        if (comics.isEmpty()) return 0
+        val collectionRef = firestore.collection("users")
+            .document(uid)
+            .collection("comics")
+        var deletedCount = 0
+        val docIds = comics.map { computeCloudDocId(it) }.distinct()
+        for (chunk in docIds.chunked(200)) {
+            val chunkOk = try {
+                val batch = firestore.batch()
+                for (docId in chunk) {
+                    batch.delete(collectionRef.document(docId))
+                }
+                batch.commit().await()
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Batch delete fallback for ${chunk.size} comics: ${e.message}")
+                false
+            }
+            if (chunkOk) {
+                deletedCount += chunk.size
+            } else {
+                for (docId in chunk) {
+                    try {
+                        collectionRef.document(docId).delete().await()
+                        deletedCount++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        return deletedCount
+    }
+
     companion object {
         private const val TAG = "FirestoreComicSync"
     }

@@ -25,7 +25,8 @@ data class DriveBrowseResult(
  */
 class DriveCatalogScanner(
     private val comicDao: ComicDao,
-    private val onComicCataloged: suspend (ComicEntity) -> Unit = {}
+    private val onComicCataloged: suspend (ComicEntity) -> Unit = {},
+    private val getDismissedDriveIds: suspend () -> Set<String> = { emptySet() }
 ) {
 
     suspend fun browseDriveFolder(
@@ -184,6 +185,7 @@ class DriveCatalogScanner(
                 )
             }
 
+            val dismissedIds = runCatching { getDismissedDriveIds() }.getOrDefault(emptySet())
             var addedCount = 0
             var skippedCount = 0
             discovered.forEachIndexed { idx, item ->
@@ -194,6 +196,11 @@ class DriveCatalogScanner(
                         "Catalogando online ${idx + 1}/${discovered.size} ($foldersScanned pastas) • 0 MB baixados",
                         pct
                     )
+                }
+
+                if (item.dto.id in dismissedIds) {
+                    skippedCount++
+                    return@forEachIndexed
                 }
 
                 val existing = comicDao.getComicByDriveFileId(item.dto.id)
@@ -373,6 +380,7 @@ class DriveCatalogScanner(
                 )
             }
 
+            val dismissedIds = runCatching { getDismissedDriveIds() }.getOrDefault(emptySet())
             var added = 0
             var skipped = 0
             val list = discoveredFiles.values.toList()
@@ -381,6 +389,11 @@ class DriveCatalogScanner(
                 val pct = (idx + 1).toFloat() / list.size.toFloat()
                 if (idx % 5 == 0 || idx == list.lastIndex) {
                     onProgress("Catalogando online ${idx + 1}/${list.size} ($foldersScanned pastas) • 0 MB baixados", pct)
+                }
+
+                if (item.id in dismissedIds) {
+                    skipped++
+                    return@forEachIndexed
                 }
 
                 val existing = comicDao.getComicByDriveFileId(item.id)

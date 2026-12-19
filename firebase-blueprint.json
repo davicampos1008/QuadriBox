@@ -23,6 +23,10 @@
           "format": "uri",
           "description": "Optional Google profile photo URL."
         },
+        "hiddenPasswordHash": {
+          "type": "string",
+          "description": "Optional salted SHA-256 hash of the user's Secret Folder password synced across devices."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -38,7 +42,7 @@
     },
     "CloudComic": {
       "title": "CloudComic",
-      "description": "Synced comic book metadata, link, cover URL, normalized folder name, and reading progress.",
+      "description": "Synced comic book metadata, link, cover URL, full nested folder path, hidden/locked state, and reading progress.",
       "type": "object",
       "properties": {
         "userId": {
@@ -51,7 +55,7 @@
         },
         "seriesName": {
           "type": "string",
-          "description": "Normalized series/folder title without issue number or #number."
+          "description": "Immediate containing folder name."
         },
         "folderName": {
           "type": "string",
@@ -59,7 +63,7 @@
         },
         "folderPath": {
           "type": "string",
-          "description": "Original source folder path if imported from Drive or folder tree."
+          "description": "Full nested source folder path (e.g. Marvel / Individual / Homem-Aranha)."
         },
         "author": {
           "type": "string",
@@ -117,6 +121,10 @@
         "favorite": {
           "type": "boolean",
           "description": "Whether the comic is favorited."
+        },
+        "hidden": {
+          "type": "boolean",
+          "description": "Whether the comic is locked inside the user's password-protected Secret Folder across all devices."
         },
         "bookmarks": {
           "type": "string",

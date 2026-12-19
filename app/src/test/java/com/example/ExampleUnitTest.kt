@@ -586,4 +586,88 @@ class ExampleUnitTest {
         val txtLinks = parsed.items.first { it.id == "1LinksTxtFile1234567" }
         assertEquals(DriveParsedItemKind.LINK_TEXT_FILE, txtLinks.kind)
     }
+
+    @Test
+    fun nestedFolderPathSegments_preservesAllHierarchyLevelsAndStripsVirtualRoots() {
+        assertEquals(
+            listOf("Marvel", "Individual", "Homem-Aranha"),
+            ComicMetadataParser.extractFolderPathSegments("Marvel / Individual / Homem-Aranha")
+        )
+        assertEquals(
+            listOf("Marvel", "Individual", "Cable"),
+            ComicMetadataParser.extractFolderPathSegments("Compartilhados comigo / Marvel / Individual / Cable")
+        )
+        assertEquals(
+            listOf("DC", "Batman", "Clássicos"),
+            ComicMetadataParser.extractFolderPathSegments("Meu Drive / DC / Batman / Clássicos")
+        )
+        assertEquals(
+            listOf("Watchmen"),
+            ComicMetadataParser.extractFolderPathSegments("Pasta do Drive", fallbackSeries = "Watchmen")
+        )
+    }
+
+    @Test
+    fun folderTreeBuilder_preservesArbitraryNestedDriveHierarchyAndSortsIssues() {
+        val spidey2 = ComicEntity(
+            id = 1L,
+            title = "Homem-Aranha 02",
+            seriesName = "Homem-Aranha",
+            volumeNumber = 2,
+            format = "CBZ",
+            filePath = "",
+            folderPath = "Marvel / Individual / Homem-Aranha"
+        )
+        val spidey1 = ComicEntity(
+            id = 2L,
+            title = "Homem-Aranha 01",
+            seriesName = "Homem-Aranha",
+            volumeNumber = 1,
+            format = "CBZ",
+            filePath = "",
+            folderPath = "marvel / individual / homem-aranha"
+        )
+        val civilWar = ComicEntity(
+            id = 3L,
+            title = "Guerra Civil #01",
+            seriesName = "Guerra Civil",
+            volumeNumber = 1,
+            format = "CBR",
+            filePath = "",
+            folderPath = "Marvel / Grandes Eventos / Guerra Civil"
+        )
+        val marvelSpecial = ComicEntity(
+            id = 4L,
+            title = "Marvel Especial #01",
+            seriesName = "Marvel",
+            volumeNumber = 1,
+            format = "PDF",
+            filePath = "",
+            folderPath = "Marvel"
+        )
+
+        val roots = LibraryViewModel.buildFolderTree(
+            comics = listOf(spidey2, spidey1, civilWar, marvelSpecial),
+            sort = LibrarySort.TITLE
+        )
+
+        assertEquals(1, roots.size)
+        val marvel = roots.first()
+        assertEquals("Marvel", marvel.name)
+        assertEquals(4, marvel.totalCount)
+        assertEquals(1, marvel.directComics.size)
+        assertEquals(2, marvel.subfolders.size)
+
+        val individual = marvel.subfolders.first { it.name == "Individual" }
+        assertEquals(listOf("Marvel", "Individual"), individual.pathSegments)
+        assertEquals(1, individual.subfolders.size)
+
+        val spideyFolder = individual.subfolders.first()
+        assertEquals("Homem-Aranha", spideyFolder.name)
+        assertEquals(listOf("Marvel", "Individual", "Homem-Aranha"), spideyFolder.pathSegments)
+        assertEquals(listOf(2L, 1L), spideyFolder.directComics.map { it.id })
+
+        val resolved = LibraryViewModel.resolveFolderNodeByPath(roots, listOf("marvel", "INDIVIDUAL", "homem-aranha"))
+        assertEquals(spideyFolder.fullPathKey, resolved?.fullPathKey)
+    }
 }

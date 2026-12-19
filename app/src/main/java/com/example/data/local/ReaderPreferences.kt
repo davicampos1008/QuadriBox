@@ -223,11 +223,28 @@ class ReaderPreferences(private val context: Context) {
         context.quadriBoxDataStore.edit { it[Keys.ADULT_CONTENT_UNLOCKED] = unlocked }
     }
 
-    suspend fun setHiddenFolderPassword(rawPassword: String) {
+    suspend fun setHiddenFolderPassword(rawPassword: String): String? {
         val clean = rawPassword.trim()
-        if (clean.length < 4) return
+        if (clean.length < 4) return null
         val hashed = createSaltedPasswordHash(clean)
         context.quadriBoxDataStore.edit { it[Keys.HIDDEN_FOLDER_PASSWORD_HASH] = hashed }
+        return hashed
+    }
+
+    suspend fun getHiddenFolderPasswordHash(): String? {
+        return context.quadriBoxDataStore.data.first()[Keys.HIDDEN_FOLDER_PASSWORD_HASH]
+            ?.trim()
+            ?.takeIf { it.contains(':') && it.length in 16..200 }
+    }
+
+    suspend fun applySyncedHiddenFolderPasswordHash(remoteHash: String) {
+        val clean = remoteHash.trim()
+        if (!clean.contains(':') || clean.length !in 16..200) return
+        context.quadriBoxDataStore.edit { prefs ->
+            if (prefs[Keys.HIDDEN_FOLDER_PASSWORD_HASH] != clean) {
+                prefs[Keys.HIDDEN_FOLDER_PASSWORD_HASH] = clean
+            }
+        }
     }
 
     suspend fun verifyHiddenFolderPassword(rawPassword: String): Boolean {

@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -572,19 +573,22 @@ fun HiddenFolderPasswordDialog(
         title = {
             Text(
                 text = when {
-                    isChangePasswordMode -> "Alterar Senha da Pasta Oculta"
-                    !hasPassword -> "Cadastrar Senha da Pasta Oculta"
-                    else -> "Pasta Oculta Protegida"
+                    isChangePasswordMode -> "Trocar Senha da Pasta Secreta"
+                    !hasPassword -> "Cadastrar Senha da Pasta Secreta"
+                    else -> "Pasta Secreta Protegida"
                 }
             )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = if (isRegistration) {
-                        "Crie uma senha (mínimo 4 caracteres) para proteger os quadrinhos ocultos."
-                    } else {
-                        "Digite a senha cadastrada para visualizar os quadrinhos ocultos."
+                    text = when {
+                        isChangePasswordMode ->
+                            "Defina a nova senha (mínimo 4 caracteres). Ela será atualizada automaticamente em todos os dispositivos logados nesta conta."
+                        !hasPassword ->
+                            "Crie uma senha (mínimo 4 caracteres) para proteger os quadrinhos ocultos em todos os dispositivos da sua conta."
+                        else ->
+                            "Digite a senha da sua conta para desbloquear os quadrinhos ocultos."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -686,7 +690,13 @@ fun HiddenFolderPasswordDialog(
                     .heightIn(min = 48.dp)
                     .testTag(if (isRegistration) "hidden_password_register_submit" else "hidden_password_verify_submit")
             ) {
-                Text(if (isRegistration) "Salvar e Abrir" else "Desbloquear")
+                Text(
+                    when {
+                        isChangePasswordMode -> "Salvar Nova Senha"
+                        isRegistration -> "Salvar e Abrir"
+                        else -> "Desbloquear"
+                    }
+                )
             }
         },
         dismissButton = {
@@ -706,11 +716,12 @@ fun HiddenFolderSheetDialog(
     onOpenComic: (ComicEntity) -> Unit,
     onUnhideComics: (List<ComicEntity>) -> Unit,
     onDeleteFromAppAndFirebase: (List<ComicEntity>) -> Unit,
-    onChangePassword: () -> Unit,
+    onChangePassword: suspend (String) -> Boolean,
     onCloseAndLock: () -> Unit
 ) {
     var selectedIds by remember(hiddenComics) { mutableStateOf<Set<Long>>(emptySet()) }
     var pendingDeleteTargets by remember { mutableStateOf<List<ComicEntity>>(emptyList()) }
+    var showChangePasswordDialog by remember { mutableStateOf(false) }
     var isGridView by remember { mutableStateOf(true) }
 
     val selectedComics = remember(hiddenComics, selectedIds) {
@@ -723,7 +734,11 @@ fun HiddenFolderSheetDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         BackHandler {
-            onCloseAndLock()
+            if (showChangePasswordDialog) {
+                showChangePasswordDialog = false
+            } else {
+                onCloseAndLock()
+            }
         }
 
         Surface(
@@ -743,86 +758,112 @@ fun HiddenFolderSheetDialog(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     tonalElevation = 4.dp
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        IconButton(
-                            onClick = onCloseAndLock,
-                            modifier = Modifier.testTag("hidden_folder_close_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Bloquear e voltar"
-                            )
-                        }
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.tertiary
-                        )
-                        Column(
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .padding(start = 4.dp)
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Text(
-                                text = "Pasta Secreta (${hiddenComics.size})",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (isGridView) "Grade • Toque para ler ou gerenciar" else "Lista • Toque para ler ou gerenciar",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        if (hiddenComics.isNotEmpty()) {
                             IconButton(
-                                onClick = { isGridView = !isGridView },
-                                modifier = Modifier.testTag("hidden_folder_toggle_view_mode")
+                                onClick = onCloseAndLock,
+                                modifier = Modifier.testTag("hidden_folder_close_button")
                             ) {
                                 Icon(
-                                    imageVector = if (isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
-                                    contentDescription = if (isGridView) "Visualizar em lista" else "Visualizar em grade"
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Bloquear e voltar"
                                 )
                             }
-                            IconButton(
-                                onClick = {
-                                    selectedIds = if (allSelected) emptySet() else hiddenComics.map { it.id }.toSet()
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(start = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Pasta Secreta (${hiddenComics.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Sincronizada em todos os seus dispositivos",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = onCloseAndLock,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("hidden_folder_lock_button")
+                            ) {
+                                Text("Bloquear")
+                            }
+                        }
+
+                        // Action strip accessible strictly after unlocking: Change Password + View Mode + Select All
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AssistChip(
+                                onClick = { showChangePasswordDialog = true },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Key,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
                                 },
-                                modifier = Modifier.testTag("hidden_folder_select_all_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.SelectAll,
-                                    contentDescription = if (allSelected) "Desmarcar tudo" else "Selecionar tudo",
-                                    tint = if (allSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        IconButton(
-                            onClick = onChangePassword,
-                            modifier = Modifier.testTag("hidden_folder_change_password_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Key,
-                                contentDescription = "Trocar senha da pasta secreta"
+                                label = { Text("Trocar senha") },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("hidden_folder_change_password_button")
                             )
-                        }
-                        TextButton(
-                            onClick = onCloseAndLock,
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("hidden_folder_lock_button")
-                        ) {
-                            Text("Bloquear")
+
+                            if (hiddenComics.isNotEmpty()) {
+                                AssistChip(
+                                    onClick = { isGridView = !isGridView },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    label = { Text(if (isGridView) "Lista" else "Grade") },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("hidden_folder_toggle_view_mode")
+                                )
+
+                                Spacer(modifier = Modifier.weight(1f))
+
+                                IconButton(
+                                    onClick = {
+                                        selectedIds = if (allSelected) emptySet() else hiddenComics.map { it.id }.toSet()
+                                    },
+                                    modifier = Modifier.testTag("hidden_folder_select_all_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.SelectAll,
+                                        contentDescription = if (allSelected) "Desmarcar tudo" else "Selecionar tudo",
+                                        tint = if (allSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1177,6 +1218,16 @@ fun HiddenFolderSheetDialog(
                 pendingDeleteTargets = emptyList()
             },
             onDismiss = { pendingDeleteTargets = emptyList() }
+        )
+    }
+
+    if (showChangePasswordDialog) {
+        HiddenFolderPasswordDialog(
+            hasPassword = true,
+            isChangePasswordMode = true,
+            onRegisterPassword = onChangePassword,
+            onVerifyPassword = { false },
+            onDismiss = { showChangePasswordDialog = false }
         )
     }
 }

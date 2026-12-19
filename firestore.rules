@@ -42,6 +42,7 @@ service cloud.firestore {
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
              isValidOptionalString(data, 'email', 200) &&
              isValidOptionalString(data, 'photoUrl', 500) &&
+             isValidOptionalString(data, 'hiddenPasswordHash', 200) &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -59,7 +60,7 @@ service cloud.firestore {
              data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
              data.seriesName is string && data.seriesName.size() >= 1 && data.seriesName.size() <= 200 &&
              data.folderName is string && data.folderName.size() >= 1 && data.folderName.size() <= 200 &&
-             data.folderPath is string && data.folderPath.size() <= 300 &&
+             data.folderPath is string && data.folderPath.size() <= 500 &&
              data.author is string && data.author.size() <= 200 &&
              isValidFormat(data.format) &&
              (!('volumeNumber' in data) || data.volumeNumber == null || (data.volumeNumber is int && data.volumeNumber >= 0 && data.volumeNumber <= 99999)) &&
@@ -74,6 +75,7 @@ service cloud.firestore {
              data.currentPage is int && data.currentPage >= 0 && data.currentPage <= 50000 &&
              data.completed is bool &&
              data.favorite is bool &&
+             (!('hidden' in data) || data.hidden is bool) &&
              data.bookmarks is string && data.bookmarks.size() <= 2000 &&
              isValidReadingMode(data.readingMode) &&
              data.lastReadAtMs is int && data.lastReadAtMs >= 0 &&
@@ -89,7 +91,7 @@ service cloud.firestore {
       allow create: if isOwner(userId) &&
                        isValidId(userId) &&
                        incoming().keys().hasAll(['userId', 'displayName', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'hiddenPasswordHash', 'createdAt', 'updatedAt']) &&
                        isValidUserProfile(incoming(), userId);
 
       allow update: if isOwner(userId) &&
@@ -97,7 +99,7 @@ service cloud.firestore {
                        isValidUserProfile(incoming(), userId) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'hiddenPasswordHash', 'updatedAt']);
 
       allow delete: if isOwner(userId) && isValidId(userId);
 
@@ -121,7 +123,7 @@ service cloud.firestore {
                            'author', 'format', 'volumeNumber', 'remoteUrl', 'thumbnailUrl',
                            'sourceLabel', 'driveAccountEmail', 'driveAuthRequired',
                            'compressedBundle', 'fileSizeBytes', 'totalPages',
-                           'currentPage', 'completed', 'favorite', 'bookmarks',
+                           'currentPage', 'completed', 'favorite', 'hidden', 'bookmarks',
                            'readingMode', 'lastReadAtMs', 'createdAt', 'updatedAt'
                          ]) &&
                          isValidCloudComic(incoming(), userId);
@@ -133,18 +135,18 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
                          (
-                           // Action: Progress & reading state sync
+                           // Action: Progress, favorites, & hidden lock state sync
                            incoming().diff(existing()).affectedKeys().hasOnly([
                              'currentPage', 'totalPages', 'completed', 'favorite',
-                             'bookmarks', 'readingMode', 'lastReadAtMs', 'updatedAt'
+                             'hidden', 'bookmarks', 'readingMode', 'lastReadAtMs', 'updatedAt'
                            ]) ||
-                           // Action: Metadata, cover, folder, or remote link sync
+                           // Action: Metadata, cover, folder, hidden state, or remote link sync
                            incoming().diff(existing()).affectedKeys().hasOnly([
                              'title', 'seriesName', 'folderName', 'folderPath', 'author',
                              'format', 'volumeNumber', 'remoteUrl', 'thumbnailUrl',
                              'sourceLabel', 'driveAccountEmail', 'driveAuthRequired',
                              'compressedBundle', 'fileSizeBytes', 'totalPages',
-                             'currentPage', 'completed', 'favorite', 'bookmarks',
+                             'currentPage', 'completed', 'favorite', 'hidden', 'bookmarks',
                              'readingMode', 'lastReadAtMs', 'updatedAt'
                            ])
                          );

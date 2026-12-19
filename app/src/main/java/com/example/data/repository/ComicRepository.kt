@@ -127,6 +127,7 @@ class ComicRepository(
         val dismissedDriveIds = runCatching { readerPreferences.getDismissedDriveFileIds() }.getOrDefault(emptySet())
         val toInsert = mutableListOf<ComicEntity>()
         val toUpdate = mutableListOf<ComicEntity>()
+        val legacyLocalHiddenToPush = mutableListOf<ComicEntity>()
         for (cloud in cloudComics) {
             val extractedDriveId = cloud.remoteUrl?.let { extractDriveFileId(it) }
             if (extractedDriveId != null && extractedDriveId in dismissedDriveIds) {
@@ -136,13 +137,14 @@ class ComicRepository(
                 ?: cloud.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { byRemoteUrl[it] }
                 ?: extractedDriveId?.let { byDriveId[it] }
 
-            val cloudFolderName = ComicMetadataParser.extractContainingFolderName(
+            val cloudFolderSegments = ComicMetadataParser.extractFolderPathSegments(
                 folderPath = cloud.folderPath.ifBlank { cloud.folderName },
                 fallbackSeries = cloud.seriesName.ifBlank {
                     ComicMetadataParser.extractCleanFolderName(cloud.title, cloud.folderName)
                 }
             )
-            val preservedFolderPath = cloud.folderPath.trim().ifBlank { cloudFolderName }
+            val cloudFolderName = cloudFolderSegments.lastOrNull() ?: "Avulsos"
+            val preservedFolderPath = cloudFolderSegments.joinToString(" / ")
             val resolvedCloudTitle = ComicMetadataParser.formatDisplayTitleForFolder(
                 folderName = cloudFolderName,
                 rawTitle = cloud.title.ifBlank { "Quadrinho Sem Título" }
@@ -174,7 +176,8 @@ class ComicRepository(
                     thumbnailUrl = cloud.thumbnailUrl,
                     driveAccountEmail = cloud.driveAccountEmail,
                     isDriveAuthRequired = cloud.driveAuthRequired,
-                    isCompressedBundle = cloud.compressedBundle
+                    isCompressedBundle = cloud.compressedBundle,
+                    isHidden = cloud.hidden == true
                 )
                 toInsert.add(entity)
                 byDocId[cloud.id] = entity
@@ -192,7 +195,16 @@ class ComicRepository(
                     .joinToString(",")
                 val mergedThumb = matchedLocal.thumbnailUrl?.takeIf { it.isNotBlank() } ?: cloud.thumbnailUrl
                 val mergedRemote = matchedLocal.remoteUrl?.takeIf { it.isNotBlank() } ?: cloud.remoteUrl
-                val mergedFolderPath = matchedLocal.folderPath.trim().ifBlank { preservedFolderPath }
+
+                val localSegments = ComicMetadataParser.extractFolderPathSegments(
+                    folderPath = matchedLocal.folderPath,
+                    fallbackSeries = matchedLocal.seriesName
+                )
+                val mergedFolderPath = when {
+                    matchedLocal.folderPath.isBlank() -> preservedFolderPath
+                    cloudFolderSegments.size > localSegments.size -> preservedFolderPath
+                    else -> localSegments.joinToString(" / ")
+                }
                 val mergedFolderName = ComicMetadataParser.extractContainingFolderName(
                     folderPath = mergedFolderPath,
                     fallbackSeries = matchedLocal.seriesName.ifBlank { cloudFolderName }
@@ -201,6 +213,12 @@ class ComicRepository(
                     folderName = mergedFolderName,
                     rawTitle = matchedLocal.title
                 )
+                // Cross-device lock/hide sync: cloud's explicit hidden state wins across all devices;
+                // if legacy cloud doc had hidden == null while local was hidden, migrate local hidden=true up to Firestore.
+                val mergedHidden = cloud.hidden ?: matchedLocal.isHidden
+                if (cloud.hidden == null && matchedLocal.isHidden) {
+                    legacyLocalHiddenToPush.add(matchedLocal)
+                }
 
                 val updated = matchedLocal.copy(
                     title = mergedTitle,
@@ -217,7 +235,8 @@ class ComicRepository(
                     lastReadAt = mergedLastRead,
                     thumbnailUrl = mergedThumb,
                     remoteUrl = mergedRemote,
-                    driveFileId = matchedLocal.driveFileId ?: extractedDriveId
+                    driveFileId = matchedLocal.driveFileId ?: extractedDriveId,
+                    isHidden = mergedHidden
                 )
                 if (updated != matchedLocal) {
                     toUpdate.add(updated)
@@ -229,6 +248,11 @@ class ComicRepository(
         }
         if (toUpdate.isNotEmpty()) {
             comicDao.updateComics(toUpdate)
+        }
+        if (legacyLocalHiddenToPush.isNotEmpty()) {
+            runCatching {
+                firestoreSyncRepository?.syncComicsHiddenStateToCloud(legacyLocalHiddenToPush, isHidden = true)
+            }
         }
         toInsert.size + toUpdate.size
     }
@@ -2746,15 +2770,34 @@ class ComicRepository(
     }
 
     /**
-     * Moves comics into or out of the protected Hidden Folder (`isHidden = true/false`)
-     * without deleting them from the app, Firebase, or Google Drive.
+     * Moves comics into or out of the protected Secret Folder (`isHidden = true/false`)
+     * AND syncs the lock state to Firebase Firestore so every device logged into the same
+     * Google account immediately reflects the exact same locked/unlocked state.
      */
     suspend fun setComicsHiddenState(comicIds: List<Long>, isHidden: Boolean) = withContext(Dispatchers.IO) {
         val cleanIds = comicIds.filter { it > 0L }.distinct()
         if (cleanIds.isEmpty()) return@withContext
+        val idSet = cleanIds.toSet()
         for (chunk in cleanIds.chunked(500)) {
             comicDao.updateHiddenForIds(chunk, isHidden)
         }
+        val affectedComics = comicDao.getAllComicsOnce().filter { it.id in idSet }
+        if (affectedComics.isNotEmpty()) {
+            runCatching {
+                firestoreSyncRepository?.syncComicsHiddenStateToCloud(affectedComics, isHidden)
+            }
+        }
+    }
+
+    suspend fun syncHiddenPasswordHashToCloud(passwordHash: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val syncRepo = firestoreSyncRepository ?: return@withContext Result.success(Unit)
+        syncRepo.syncHiddenPasswordHash(passwordHash)
+    }
+
+    suspend fun fetchCloudHiddenPasswordHashOnce(): String? = withContext(Dispatchers.IO) {
+        val syncRepo = firestoreSyncRepository ?: return@withContext null
+        val uid = syncRepo.currentUserId() ?: return@withContext null
+        syncRepo.fetchHiddenPasswordHashOnce(uid).getOrNull()
     }
 
     /**
@@ -2911,8 +2954,12 @@ class ComicRepository(
         }
 
         val parsed = ComicMetadataParser.parseFilename(originalFileName)
-        val explicitFolder = overrideSeries?.trim()?.takeIf { it.isNotBlank() }
-        val finalSeries = explicitFolder ?: parsed.seriesName
+        val explicitFolderRaw = overrideSeries?.trim()?.takeIf { it.isNotBlank() }
+        val explicitFolderSegments = explicitFolderRaw?.let {
+            ComicMetadataParser.extractFolderPathSegments(it, parsed.seriesName)
+        }.orEmpty()
+        val explicitLeafFolder = explicitFolderSegments.lastOrNull()
+        val finalSeries = explicitLeafFolder ?: parsed.seriesName
         val rawTitle = overrideTitle?.takeIf { it.isNotBlank() } ?: parsed.title
         val finalTitle = ComicMetadataParser.formatDisplayTitleForFolder(finalSeries, rawTitle)
 
@@ -3009,13 +3056,15 @@ class ComicRepository(
         val normalizedSeries = when {
             !dedicatedParentFolder.isNullOrBlank() ->
                 SmartFolderMatcher.sanitizeFolderName(finalSeries).ifBlank { SITE_DOWNLOADS_ROOT_FOLDER }
-            !explicitFolder.isNullOrBlank() -> explicitFolder
+            !explicitLeafFolder.isNullOrBlank() -> explicitLeafFolder
             else -> ComicMetadataParser.extractCleanFolderName(finalTitle, finalSeries)
         }
-        val entityFolderPath = if (!dedicatedParentFolder.isNullOrBlank()) {
-            "${SmartFolderMatcher.sanitizeFolderName(dedicatedParentFolder)} / $normalizedSeries"
-        } else {
-            normalizedSeries
+        val entityFolderPath = when {
+            !dedicatedParentFolder.isNullOrBlank() ->
+                "${SmartFolderMatcher.sanitizeFolderName(dedicatedParentFolder)} / $normalizedSeries"
+            explicitFolderSegments.size > 1 ->
+                explicitFolderSegments.joinToString(" / ")
+            else -> normalizedSeries
         }
         val entity = ComicEntity(
             title = finalTitle,
@@ -3095,10 +3144,11 @@ class ComicRepository(
                 val mime = cursor.getString(mimeIdx) ?: ""
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     onFolderEntered()
+                    val nestedPath = if (currentFolderName.isNullOrBlank()) name else "$currentFolderName / $name"
                     collectComicDocsFromTree(
                         treeUri = treeUri,
                         parentDocId = docId,
-                        currentFolderName = name,
+                        currentFolderName = nestedPath,
                         results = results,
                         maxDepth = maxDepth - 1,
                         onFolderEntered = onFolderEntered

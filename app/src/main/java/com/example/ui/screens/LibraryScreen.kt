@@ -114,8 +114,8 @@ import com.example.ui.components.ComicFolderListRow
 import com.example.ui.components.ComicListRow
 import com.example.ui.components.CoverSearchBottomSheet
 import com.example.ui.components.DeleteFromAppAndFirebaseConfirmDialog
-import com.example.ui.components.FranchiseFolderCard
-import com.example.ui.components.FranchiseFolderListRow
+import com.example.ui.components.FolderTreeCard
+import com.example.ui.components.FolderTreeListRow
 import com.example.ui.components.HiddenFolderPasswordDialog
 import com.example.ui.components.HiddenFolderSheetDialog
 import com.example.ui.components.InAppCatalogViewerDialog
@@ -160,14 +160,13 @@ fun LibraryScreen(
     var showRightMenu by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     var showHiddenPasswordDialog by remember { mutableStateOf(false) }
-    var isChangingHiddenPassword by remember { mutableStateOf(false) }
     var inAppRepoViewer by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     // Cancel in-place selection mode first on Back press; otherwise navigate folder backstack
     BackHandler(enabled = uiState.selectionMode != null) {
         viewModel.cancelSelectionMode()
     }
-    BackHandler(enabled = uiState.selectionMode == null && (uiState.activeFranchiseFolder != null || uiState.activeFolderGroup != null)) {
+    BackHandler(enabled = uiState.selectionMode == null && uiState.activeFolderNode != null) {
         viewModel.navigateFolderBack()
     }
 
@@ -597,7 +596,7 @@ fun LibraryScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                             },
-                            label = { Text("Pastas (${uiState.franchiseFolders.size})") },
+                            label = { Text("Pastas (${uiState.rootFolderNodes.size})") },
                             modifier = Modifier.testTag("library_group_series_chip")
                         )
                         LibraryFilter.entries.forEach { filter ->
@@ -612,22 +611,20 @@ fun LibraryScreen(
                 }
 
                 // Comics Grid:
-                // 1) Inside a Subfolder -> ordered issues (1st to last)
-                // 2) Inside a Franchise Folder (Batman, Vingadores, Homem-Aranha) -> Subfolder cards
-                // 3) Root Shelf (Pastas mode) -> Franchise Folder Cards
-                // 4) Flat All Comics mode -> All ComicCoverCards
-                val openedFranchise = uiState.activeFranchiseFolder
-                val openedSubfolder = uiState.activeFolderGroup
-                if (uiState.groupBySeries && openedSubfolder != null) {
-                    item(span = { GridItemSpan(maxLineSpan) }, key = "opened_subfolder_header") {
+                // 1) Inside any nested folder (Marvel -> Individual -> Homem-Aranha -> HQ) -> Breadcrumbs + Subfolders + Direct HQs
+                // 2) Root Shelf (Pastas mode) -> Root Folder Cards
+                // 3) Flat All Comics mode -> All ComicCoverCards
+                val openedNode = uiState.activeFolderNode
+                if (uiState.groupBySeries && openedNode != null) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "opened_tree_folder_header") {
                         Surface(
                             shape = MaterialTheme.shapes.large,
                             color = MaterialTheme.colorScheme.surfaceContainer,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .border(
-                                    1.dp,
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                    1.2.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
                                     MaterialTheme.shapes.large
                                 )
                                 .testTag("library_opened_folder_header")
@@ -638,6 +635,46 @@ fun LibraryScreen(
                                     .padding(horizontal = 8.dp, vertical = 10.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                // Clickable Breadcrumbs showing full Drive path (Estante › Marvel › Individual › Homem-Aranha)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    AssistChip(
+                                        onClick = { viewModel.navigateToFolderDepth(0) },
+                                        label = { Text("Estante") },
+                                        modifier = Modifier.testTag("folder_breadcrumb_root")
+                                    )
+                                    openedNode.pathSegments.forEachIndexed { idx, segment ->
+                                        val isCurrent = idx == openedNode.pathSegments.lastIndex
+                                        Text(
+                                            text = "›",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        FilterChip(
+                                            selected = isCurrent,
+                                            onClick = {
+                                                if (!isCurrent) {
+                                                    viewModel.navigateToFolderDepth(idx + 1)
+                                                }
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = segment,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("folder_breadcrumb_$idx")
+                                        )
+                                    }
+                                }
+
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -653,40 +690,43 @@ fun LibraryScreen(
                                         )
                                     }
                                     Icon(
-                                        imageVector = Icons.Default.Folder,
+                                        imageVector = if (openedNode.hasSubfolders) Icons.Default.FolderCopy else Icons.Default.Folder,
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.primary
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
-                                        if (openedFranchise != null && openedFranchise.hasMultipleSubfolders) {
-                                            Text(
-                                                text = "${openedFranchise.franchiseName} ›",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
                                         Text(
-                                            text = openedSubfolder.folderName,
+                                            text = openedNode.name,
                                             style = MaterialTheme.typography.titleLarge,
                                             fontWeight = FontWeight.Bold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                        val summaryText = buildString {
+                                            if (openedNode.hasSubfolders) {
+                                                append("${openedNode.subfolders.size} pasta(s)")
+                                                if (openedNode.directComics.isNotEmpty()) {
+                                                    append(" • ${openedNode.directComics.size} HQ(s) aqui")
+                                                }
+                                                append(" • ${openedNode.totalCount} no total")
+                                            } else {
+                                                append("${openedNode.totalCount} edição(ões) do 1º ao último • ${openedNode.offlineCount} offline • ${openedNode.cloudCount} nuvem")
+                                            }
+                                        }
                                         Text(
-                                            text = "${openedSubfolder.totalCount} edição(ões) do 1º ao último • ${openedSubfolder.offlineCount} offline • ${openedSubfolder.cloudCount} nuvem",
+                                            text = summaryText,
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                 }
 
-                                if (openedSubfolder.cloudCount > 0) {
+                                if (openedNode.cloudCount > 0) {
                                     Button(
                                         onClick = {
                                             onDownloadFolderOffline(
-                                                openedSubfolder.folderName,
-                                                openedSubfolder.comics
+                                                openedNode.name,
+                                                openedNode.allComics
                                             )
                                         },
                                         modifier = Modifier
@@ -697,191 +737,118 @@ fun LibraryScreen(
                                     ) {
                                         Icon(Icons.Outlined.CloudDownload, contentDescription = null)
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text("Baixar Pasta Toda (${openedSubfolder.cloudCount})")
+                                        Text("Baixar Pasta Toda (${openedNode.cloudCount})")
                                     }
                                 }
                             }
                         }
                     }
 
-                    items(
-                        items = openedSubfolder.comics,
-                        key = { it.id },
-                        span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
-                        contentType = { if (isListMode) "comic_list" else "comic_grid" }
-                    ) { comic ->
-                        val isSelectionMode = uiState.selectionMode != null
-                        val isSelected = comic.id in uiState.selectedComicIds
-                        if (isListMode) {
-                            ComicListRow(
-                                comic = comic,
-                                onOpenReader = { onOpenComic(comic) },
-                                onToggleFavorite = { viewModel.toggleFavorite(comic) },
-                                onSearchCover = { viewModel.openCoverSearch(comic) },
-                                onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
-                                onEditDetails = { viewModel.openEditComic(comic) },
-                                onDelete = { viewModel.deleteComic(comic) },
-                                isSelectionMode = isSelectionMode,
-                                isSelected = isSelected,
-                                onToggleSelect = { viewModel.toggleComicSelection(comic.id) }
-                            )
-                        } else {
-                            ComicCoverCard(
-                                comic = comic,
-                                onOpenReader = { onOpenComic(comic) },
-                                onToggleFavorite = { viewModel.toggleFavorite(comic) },
-                                onSearchCover = { viewModel.openCoverSearch(comic) },
-                                onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
-                                onEditDetails = { viewModel.openEditComic(comic) },
-                                onDelete = { viewModel.deleteComic(comic) },
-                                isSelectionMode = isSelectionMode,
-                                isSelected = isSelected,
-                                onToggleSelect = { viewModel.toggleComicSelection(comic.id) }
-                            )
-                        }
-                    }
-                } else if (uiState.groupBySeries && openedFranchise != null && openedFranchise.hasMultipleSubfolders) {
-                    item(span = { GridItemSpan(maxLineSpan) }, key = "opened_franchise_header") {
-                        Surface(
-                            shape = MaterialTheme.shapes.large,
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(
-                                    1.5.dp,
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
-                                    MaterialTheme.shapes.large
+                    if (openedNode.subfolders.isNotEmpty()) {
+                        items(
+                            items = openedNode.subfolders,
+                            key = { "tree_sub_${it.fullPathKey}" },
+                            span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
+                            contentType = { if (isListMode) "tree_sub_list" else "tree_sub_grid" }
+                        ) { childNode ->
+                            val isSelectionMode = uiState.selectionMode != null
+                            val childComicIds = remember(childNode.allComics) { childNode.allComics.map { it.id } }
+                            val isSelected = isSelectionMode && childComicIds.isNotEmpty() && childComicIds.all { it in uiState.selectedComicIds }
+                            if (isListMode) {
+                                FolderTreeListRow(
+                                    node = childNode,
+                                    onOpenFolder = { viewModel.openFolderNode(childNode) },
+                                    onDownloadFolderOffline = {
+                                        onDownloadFolderOffline(childNode.name, childNode.allComics)
+                                    },
+                                    isSelectionMode = isSelectionMode,
+                                    isSelected = isSelected,
+                                    onToggleSelect = { viewModel.toggleFolderSelection(childComicIds) }
                                 )
-                                .testTag("library_opened_franchise_header")
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 8.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    IconButton(
-                                        onClick = viewModel::navigateFolderBack,
-                                        modifier = Modifier.testTag("library_franchise_back_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                            contentDescription = "Voltar para estante"
-                                        )
-                                    }
-                                    Icon(
-                                        imageVector = Icons.Default.FolderCopy,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = openedFranchise.franchiseName,
-                                            style = MaterialTheme.typography.titleLarge,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = "${openedFranchise.subfolders.size} subpastas de títulos • ${openedFranchise.totalCount} HQs no total",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-
-                                if (openedFranchise.cloudCount > 0) {
-                                    Button(
-                                        onClick = {
-                                            onDownloadFolderOffline(
-                                                openedFranchise.franchiseName,
-                                                openedFranchise.allComics
-                                            )
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 6.dp)
-                                            .height(48.dp)
-                                            .testTag("library_download_franchise_button")
-                                    ) {
-                                        Icon(Icons.Outlined.CloudDownload, contentDescription = null)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text("Baixar Pasta Toda (${openedFranchise.cloudCount})")
-                                    }
-                                }
+                            } else {
+                                FolderTreeCard(
+                                    node = childNode,
+                                    onOpenFolder = { viewModel.openFolderNode(childNode) },
+                                    onDownloadFolderOffline = {
+                                        onDownloadFolderOffline(childNode.name, childNode.allComics)
+                                    },
+                                    isSelectionMode = isSelectionMode,
+                                    isSelected = isSelected,
+                                    onToggleSelect = { viewModel.toggleFolderSelection(childComicIds) }
+                                )
                             }
                         }
                     }
 
-                    items(
-                        items = openedFranchise.subfolders,
-                        key = { "sub_${it.folderName.lowercase()}" },
-                        span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
-                        contentType = { if (isListMode) "sub_list" else "sub_grid" }
-                    ) { subfolder ->
-                        val isSelectionMode = uiState.selectionMode != null
-                        val subComicIds = remember(subfolder.comics) { subfolder.comics.map { it.id } }
-                        val isSelected = isSelectionMode && subComicIds.isNotEmpty() && subComicIds.all { it in uiState.selectedComicIds }
-                        if (isListMode) {
-                            ComicFolderListRow(
-                                folder = subfolder,
-                                onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) },
-                                onDownloadFolderOffline = {
-                                    onDownloadFolderOffline(subfolder.folderName, subfolder.comics)
-                                },
-                                isSelectionMode = isSelectionMode,
-                                isSelected = isSelected,
-                                onToggleSelect = { viewModel.toggleFolderSelection(subComicIds) }
-                            )
-                        } else {
-                            ComicFolderCard(
-                                folder = subfolder,
-                                onOpenFolder = { viewModel.openSubfolder(subfolder.folderName) },
-                                onDownloadFolderOffline = {
-                                    onDownloadFolderOffline(subfolder.folderName, subfolder.comics)
-                                },
-                                isSelectionMode = isSelectionMode,
-                                isSelected = isSelected,
-                                onToggleSelect = { viewModel.toggleFolderSelection(subComicIds) }
-                            )
+                    if (openedNode.directComics.isNotEmpty()) {
+                        items(
+                            items = openedNode.directComics,
+                            key = { it.id },
+                            span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
+                            contentType = { if (isListMode) "comic_list" else "comic_grid" }
+                        ) { comic ->
+                            val isSelectionMode = uiState.selectionMode != null
+                            val isSelected = comic.id in uiState.selectedComicIds
+                            if (isListMode) {
+                                ComicListRow(
+                                    comic = comic,
+                                    onOpenReader = { onOpenComic(comic) },
+                                    onToggleFavorite = { viewModel.toggleFavorite(comic) },
+                                    onSearchCover = { viewModel.openCoverSearch(comic) },
+                                    onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
+                                    onEditDetails = { viewModel.openEditComic(comic) },
+                                    onDelete = { viewModel.deleteComic(comic) },
+                                    isSelectionMode = isSelectionMode,
+                                    isSelected = isSelected,
+                                    onToggleSelect = { viewModel.toggleComicSelection(comic.id) }
+                                )
+                            } else {
+                                ComicCoverCard(
+                                    comic = comic,
+                                    onOpenReader = { onOpenComic(comic) },
+                                    onToggleFavorite = { viewModel.toggleFavorite(comic) },
+                                    onSearchCover = { viewModel.openCoverSearch(comic) },
+                                    onSearchNextVolumes = { viewModel.openNextVolumesSearch(comic) },
+                                    onEditDetails = { viewModel.openEditComic(comic) },
+                                    onDelete = { viewModel.deleteComic(comic) },
+                                    isSelectionMode = isSelectionMode,
+                                    isSelected = isSelected,
+                                    onToggleSelect = { viewModel.toggleComicSelection(comic.id) }
+                                )
+                            }
                         }
                     }
-                } else if (uiState.groupBySeries && uiState.franchiseFolders.isNotEmpty()) {
+                } else if (uiState.groupBySeries && uiState.rootFolderNodes.isNotEmpty()) {
                     items(
-                        items = uiState.franchiseFolders,
-                        key = { "franchise_${it.franchiseName.lowercase()}" },
+                        items = uiState.rootFolderNodes,
+                        key = { "tree_root_${it.fullPathKey}" },
                         span = if (isListMode) { _ -> GridItemSpan(maxLineSpan) } else null,
-                        contentType = { if (isListMode) "franchise_list" else "franchise_grid" }
-                    ) { franchise ->
+                        contentType = { if (isListMode) "tree_root_list" else "tree_root_grid" }
+                    ) { rootNode ->
                         val isSelectionMode = uiState.selectionMode != null
-                        val franchiseComicIds = remember(franchise.allComics) { franchise.allComics.map { it.id } }
-                        val isSelected = isSelectionMode && franchiseComicIds.isNotEmpty() && franchiseComicIds.all { it in uiState.selectedComicIds }
+                        val rootComicIds = remember(rootNode.allComics) { rootNode.allComics.map { it.id } }
+                        val isSelected = isSelectionMode && rootComicIds.isNotEmpty() && rootComicIds.all { it in uiState.selectedComicIds }
                         if (isListMode) {
-                            FranchiseFolderListRow(
-                                franchise = franchise,
-                                onOpenFranchise = { viewModel.openFranchiseFolder(franchise) },
+                            FolderTreeListRow(
+                                node = rootNode,
+                                onOpenFolder = { viewModel.openFolderNode(rootNode) },
                                 onDownloadFolderOffline = {
-                                    onDownloadFolderOffline(franchise.franchiseName, franchise.allComics)
+                                    onDownloadFolderOffline(rootNode.name, rootNode.allComics)
                                 },
                                 isSelectionMode = isSelectionMode,
                                 isSelected = isSelected,
-                                onToggleSelect = { viewModel.toggleFolderSelection(franchiseComicIds) }
+                                onToggleSelect = { viewModel.toggleFolderSelection(rootComicIds) }
                             )
                         } else {
-                            FranchiseFolderCard(
-                                franchise = franchise,
-                                onOpenFranchise = { viewModel.openFranchiseFolder(franchise) },
+                            FolderTreeCard(
+                                node = rootNode,
+                                onOpenFolder = { viewModel.openFolderNode(rootNode) },
                                 onDownloadFolderOffline = {
-                                    onDownloadFolderOffline(franchise.franchiseName, franchise.allComics)
+                                    onDownloadFolderOffline(rootNode.name, rootNode.allComics)
                                 },
                                 isSelectionMode = isSelectionMode,
                                 isSelected = isSelected,
-                                onToggleSelect = { viewModel.toggleFolderSelection(franchiseComicIds) }
+                                onToggleSelect = { viewModel.toggleFolderSelection(rootComicIds) }
                             )
                         }
                     }
@@ -976,7 +943,7 @@ fun LibraryScreen(
             onOpenHiddenFolder = {
                 showRightMenu = false
                 if (!uiState.isHiddenFolderUnlocked) {
-                    isChangingHiddenPassword = false
+                    viewModel.refreshHiddenPasswordFromCloud()
                     showHiddenPasswordDialog = true
                 }
             },
@@ -998,13 +965,10 @@ fun LibraryScreen(
     if (showHiddenPasswordDialog) {
         HiddenFolderPasswordDialog(
             hasPassword = uiState.hasHiddenPassword,
-            isChangePasswordMode = isChangingHiddenPassword,
+            isChangePasswordMode = false,
             onRegisterPassword = viewModel::registerHiddenPassword,
             onVerifyPassword = viewModel::verifyHiddenPassword,
-            onDismiss = {
-                showHiddenPasswordDialog = false
-                isChangingHiddenPassword = false
-            }
+            onDismiss = { showHiddenPasswordDialog = false }
         )
     }
 
@@ -1017,10 +981,7 @@ fun LibraryScreen(
             },
             onUnhideComics = viewModel::unhideComics,
             onDeleteFromAppAndFirebase = viewModel::deleteHiddenComicsFromAppAndFirebase,
-            onChangePassword = {
-                isChangingHiddenPassword = true
-                showHiddenPasswordDialog = true
-            },
+            onChangePassword = viewModel::changeHiddenPassword,
             onCloseAndLock = viewModel::lockHiddenFolder
         )
     }

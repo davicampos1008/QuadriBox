@@ -58,8 +58,260 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.local.ComicEntity
 import com.example.ui.viewmodel.ComicFolderGroup
+import com.example.ui.viewmodel.ComicFolderNode
 import com.example.ui.viewmodel.ComicFranchiseFolder
 import java.io.File
+
+/**
+ * Arbitrary-depth Folder Card supporting nested hierarchies such as
+ * Marvel -> Individual -> Homem-Aranha -> HQ.
+ */
+@Composable
+fun FolderTreeCard(
+    node: ComicFolderNode,
+    onOpenFolder: () -> Unit,
+    onDownloadFolderOffline: (() -> Unit)? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val hasSubfolders = node.hasSubfolders
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = if (isSelectionMode && isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
+        tonalElevation = if (hasSubfolders) 4.dp else 2.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .border(
+                width = when {
+                    isSelectionMode && isSelected -> 2.5.dp
+                    hasSubfolders -> 1.5.dp
+                    else -> 1.dp
+                },
+                color = when {
+                    isSelectionMode && isSelected -> MaterialTheme.colorScheme.primary
+                    hasSubfolders -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    else -> MaterialTheme.colorScheme.outlineVariant
+                },
+                shape = MaterialTheme.shapes.large
+            )
+            .clip(MaterialTheme.shapes.large)
+            .clickable {
+                if (isSelectionMode) {
+                    onToggleSelect?.invoke()
+                } else {
+                    onOpenFolder()
+                }
+            }
+            .testTag("library_tree_folder_card_${node.fullPathKey}")
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        if (hasSubfolders) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.44f)
+                        }
+                    )
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = if (hasSubfolders) Icons.Default.FolderCopy else Icons.Default.Folder,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = when {
+                            hasSubfolders -> "${node.subfolders.size} pastas • ${node.totalCount} HQs"
+                            node.totalCount == 1 -> "1 HQ"
+                            else -> "${node.totalCount} HQs"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (node.cloudCount > 0) {
+                    Icon(
+                        imageVector = Icons.Default.CloudDone,
+                        contentDescription = "Sincronizado na nuvem",
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(0.78f)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            ) {
+                ComicCoverPreviewImage(
+                    comic = node.coverComic,
+                    contentDescription = "Pasta ${node.name}"
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(66.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, Color(0xD90D1017))
+                            )
+                        )
+                )
+
+                val statusLabel = when {
+                    hasSubfolders -> node.issueRangeLabel
+                    node.offlineCount == node.totalCount -> "Offline"
+                    node.offlineCount > 0 -> "${node.offlineCount} offline • ${node.cloudCount} nuvem"
+                    else -> "Nuvem (0 MB)"
+                }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color(0xBF12151E),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+
+                if (isSelectionMode) {
+                    IconButton(
+                        onClick = { onToggleSelect?.invoke() },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .testTag("tree_folder_select_${node.fullPathKey}")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primary else Color(0x990B0D14)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                contentDescription = if (isSelected) "Pasta selecionada" else "Selecionar pasta",
+                                tint = if (isSelected) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                } else if (node.cloudCount > 0 && onDownloadFolderOffline != null) {
+                    Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.testTag("tree_folder_download_menu_${node.fullPathKey}")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x990B0D14)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CloudDownload,
+                                    contentDescription = "Baixar pasta ${node.name}",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Baixar pasta toda (${node.cloudCount})") },
+                                leadingIcon = {
+                                    Icon(Icons.Outlined.CloudDownload, contentDescription = null)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDownloadFolderOffline()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = node.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+
+                val subtitle = when {
+                    hasSubfolders -> node.subfolders.take(2).joinToString(" • ") { it.name }
+                    node.issueRangeLabel.isNotBlank() -> node.issueRangeLabel
+                    node.completedCount > 0 -> "${node.completedCount}/${node.totalCount} lidas"
+                    else -> "Toque para abrir"
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (node.averageProgress > 0f) {
+                    LinearProgressIndicator(
+                        progress = { node.averageProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+    }
+}
 
 /**
  * Top-level Franchise / Universe Folder Card (e.g. "Batman", "Vingadores", "Homem-Aranha").

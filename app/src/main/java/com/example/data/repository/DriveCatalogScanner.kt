@@ -128,7 +128,16 @@ class DriveCatalogScanner(
             val discovered = linkedMapOf<String, FoundEntry>()
             val extraDirectUrls = linkedMapOf<String, Pair<String, String>>() // url -> (folderName, folderPath)
 
-            queue.add(FolderNode(folderId, resolvedRootName, resolvedRootName, 0, resourceKey))
+            val initialPath = if (isVirtualRoot ||
+                resolvedRootName.equals("Meu Drive", ignoreCase = true) ||
+                resolvedRootName.equals("Compartilhados comigo", ignoreCase = true) ||
+                resolvedRootName.equals("Pasta do Drive", ignoreCase = true)
+            ) {
+                ""
+            } else {
+                resolvedRootName
+            }
+            queue.add(FolderNode(folderId, resolvedRootName, initialPath, 0, resourceKey))
             visited.add(folderId)
 
             var foldersScanned = 0

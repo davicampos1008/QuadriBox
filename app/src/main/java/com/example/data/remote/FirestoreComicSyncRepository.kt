@@ -47,6 +47,7 @@ data class CloudComic(
     val currentPage: Int = 0,
     val completed: Boolean = false,
     val favorite: Boolean = false,
+    val hidden: Boolean? = null,
     val bookmarks: String = "",
     val readingMode: String = ReadingMode.LTR.name,
     val lastReadAtMs: Long = 0L,
@@ -129,6 +130,85 @@ class FirestoreComicSyncRepository(
     }
 
     /**
+     * Streams the user's salted Secret Folder password hash from `/users/{userId}` in real time
+     * so every device signed into the same Google account shares the exact same vault password.
+     */
+    fun observeUserHiddenPasswordHash(userId: String): Flow<String?> = callbackFlow {
+        val path = "users/$userId"
+        val docRef = firestore.collection("users").document(userId)
+        val registration = docRef.addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                Log.w(TAG, "Profile snapshot listener error on $path: ${error.code} - ${error.message}")
+                close(error)
+                return@addSnapshotListener
+            }
+            val hash = snapshot?.getString("hiddenPasswordHash")
+                ?.trim()
+                ?.takeIf { it.contains(':') && it.length in 16..200 }
+            trySend(hash)
+        }
+        awaitClose { registration.remove() }
+    }
+
+    suspend fun fetchHiddenPasswordHashOnce(userId: String): Result<String?> {
+        val path = "users/$userId"
+        return try {
+            val snap = firestore.collection("users").document(userId).get().await()
+            val hash = snap.getString("hiddenPasswordHash")
+                ?.trim()
+                ?.takeIf { it.contains(':') && it.length in 16..200 }
+            Result.success(hash)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed fetching hiddenPasswordHash at $path: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun syncHiddenPasswordHash(passwordHash: String): Result<Unit> {
+        val user = Firebase.auth.currentUser ?: return Result.success(Unit)
+        val cleanHash = passwordHash.trim()
+        if (!cleanHash.contains(':') || cleanHash.length !in 16..200) {
+            return Result.failure(IllegalArgumentException("Hash de senha inválido."))
+        }
+        val uid = user.uid
+        val path = "users/$uid"
+        return try {
+            val docRef = firestore.collection("users").document(uid)
+            val snap = docRef.get().await()
+            if (snap.exists()) {
+                docRef.update(
+                    mapOf(
+                        "hiddenPasswordHash" to cleanHash,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                val displayName = (user.displayName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: user.email?.substringBefore('@')?.takeIf { it.isNotBlank() }
+                    ?: "Leitor QuadriBox").take(120)
+                val createData = mapOf<String, Any?>(
+                    "userId" to uid,
+                    "displayName" to displayName,
+                    "email" to user.email?.trim()?.take(200),
+                    "photoUrl" to user.photoUrl?.toString()?.take(500),
+                    "hiddenPasswordHash" to cleanHash,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                docRef.set(createData).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed syncing hiddenPasswordHash at $path: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Streams all cloud comics for the authenticated user in real time.
      * Caller MUST only collect this flow when `userId` is authenticated (gated by `key(user.uid)`).
      */
@@ -183,7 +263,7 @@ class FirestoreComicSyncRepository(
         ).take(200).ifBlank { "Avulsos" }
         val safeTitle = comic.title.trim().take(300).ifBlank { "Quadrinho Sem Título" }
         val safeSeries = comic.seriesName.trim().take(200).ifBlank { containingFolder }
-        val safeFolderPath = comic.folderPath.trim().take(300).ifBlank { safeSeries }
+        val safeFolderPath = comic.folderPath.trim().take(500).ifBlank { safeSeries }
         val safeAuthor = comic.author.trim().take(200)
         val safeFormat = comic.format.trim().uppercase().let { if (it in supportedFormats) it else "CBZ" }
         val safeVolume = comic.volumeNumber?.coerceIn(0, 99999)
@@ -229,6 +309,7 @@ class FirestoreComicSyncRepository(
             "currentPage" to safeCurrentPage,
             "completed" to comic.isCompleted,
             "favorite" to comic.isFavorite,
+            "hidden" to comic.isHidden,
             "bookmarks" to safeBookmarks,
             "readingMode" to safeReadingMode,
             "lastReadAtMs" to safeLastRead,
@@ -446,6 +527,75 @@ class FirestoreComicSyncRepository(
             }
         }
         return deletedCount
+    }
+
+    /**
+     * Syncs locked/hidden state (`hidden = true/false`) for one or more comics across all devices
+     * signed into the same account. Uses chunked WriteBatches and falls back to full document upsert
+     * if any comic had not yet been uploaded to Firestore.
+     */
+    suspend fun syncComicsHiddenStateToCloud(
+        comics: List<ComicEntity>,
+        isHidden: Boolean
+    ): Result<Unit> {
+        val uid = currentUserId() ?: return Result.success(Unit)
+        if (comics.isEmpty()) return Result.success(Unit)
+        val collectionRef = firestore.collection("users")
+            .document(uid)
+            .collection("comics")
+
+        val uniqueComics = comics.distinctBy { computeCloudDocId(it) }
+        var lastError: Exception? = null
+
+        for (chunk in uniqueComics.chunked(200)) {
+            val batchOk = try {
+                val batch = firestore.batch()
+                val updatePayload = mapOf<String, Any>(
+                    "hidden" to isHidden,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                for (comic in chunk) {
+                    val docId = computeCloudDocId(comic)
+                    batch.update(collectionRef.document(docId), updatePayload)
+                }
+                batch.commit().await()
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Batch hidden update fallback for ${chunk.size} comics: ${e.message}")
+                false
+            }
+
+            if (!batchOk) {
+                for (comic in chunk) {
+                    val docId = computeCloudDocId(comic)
+                    val res = try {
+                        collectionRef.document(docId).update(
+                            mapOf<String, Any>(
+                                "hidden" to isHidden,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                        Result.success(Unit)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: FirebaseFirestoreException) {
+                        if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                            syncComicToCloud(comic.copy(isHidden = isHidden), preferDirectCreate = false)
+                        } else {
+                            Result.failure(e)
+                        }
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                    if (res.isFailure) {
+                        lastError = res.exceptionOrNull() as? Exception
+                    }
+                }
+            }
+        }
+        return if (lastError == null) Result.success(Unit) else Result.failure(lastError)
     }
 
     companion object {

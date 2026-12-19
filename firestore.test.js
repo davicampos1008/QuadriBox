@@ -272,3 +272,102 @@ test("Schema & Red Team bounds: rejects ghost fields, id field, future timestamp
       })
   );
 });
+
+test("Cross-device lock & password sync: owner can sync hiddenPasswordHash, hidden state, and deep nested folderPath; invalid types rejected", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const created = new Date(Date.now() - 5000);
+  const sampleHash =
+    "0123456789abcdef0123456789abcdef:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      hiddenPasswordHash: sampleHash,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Change password hash on user profile
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      hiddenPasswordHash:
+        "fedcba9876543210fedcba9876543210:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Bob cannot modify Alice's password hash
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).update({
+      hiddenPasswordHash: sampleHash,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Create comic with deep nested folderPath and hidden: false
+  await assertSucceeds(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("comics")
+      .doc("c_marvel_spidey_01")
+      .set(
+        validComicPayload(ALICE_UID, {
+          folderPath: "Marvel / Individual / Homem-Aranha",
+          hidden: false,
+          createdAt: created,
+          updatedAt: created,
+        })
+      )
+  );
+
+  // Partial update to lock (hidden: true) and unlock (hidden: false) across devices
+  await assertSucceeds(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("comics")
+      .doc("c_marvel_spidey_01")
+      .update({
+        hidden: true,
+        updatedAt: new Date(Date.now() - 800),
+      })
+  );
+
+  await assertSucceeds(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("comics")
+      .doc("c_marvel_spidey_01")
+      .update({
+        hidden: false,
+        updatedAt: new Date(Date.now() - 500),
+      })
+  );
+
+  // Reject non-boolean hidden value
+  await assertFails(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("comics")
+      .doc("c_marvel_spidey_01")
+      .update({
+        hidden: "true",
+        updatedAt: new Date(Date.now() - 400),
+      })
+  );
+
+  // Reject oversized hiddenPasswordHash (> 200 chars)
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      hiddenPasswordHash: "a".repeat(250),
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+});
+

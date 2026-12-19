@@ -203,6 +203,27 @@ fun QuadriBoxApp(
         launch(Dispatchers.IO) {
             runCatching { firestoreSyncRepository.upsertUserProfile(currentUser) }
         }
+        launch(Dispatchers.IO) {
+            try {
+                firestoreSyncRepository.observeUserHiddenPasswordHash(currentUser.uid)
+                    .catch { error ->
+                        if (error is CancellationException) throw error
+                    }
+                    .collect { remoteHash ->
+                        if (!remoteHash.isNullOrBlank()) {
+                            readerPreferences.applySyncedHiddenFolderPasswordHash(remoteHash)
+                        } else {
+                            val localHash = readerPreferences.getHiddenFolderPasswordHash()
+                            if (!localHash.isNullOrBlank()) {
+                                runCatching { firestoreSyncRepository.syncHiddenPasswordHash(localHash) }
+                            }
+                        }
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
+        }
         var didInitialMissingUpload = false
         try {
             firestoreSyncRepository.observeUserComics(currentUser.uid)

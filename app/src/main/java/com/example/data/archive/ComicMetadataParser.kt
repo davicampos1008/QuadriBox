@@ -663,35 +663,51 @@ object ComicMetadataParser {
     }
 
     /**
+     * Extracts ALL meaningful nested folder path segments from [folderPath]
+     * (e.g. "Marvel / Individual / Homem-Aranha" -> ["Marvel", "Individual", "Homem-Aranha"],
+     * stripping virtual Drive root labels like "Compartilhados comigo" or "Meu Drive").
+     */
+    fun extractFolderPathSegments(folderPath: String, fallbackSeries: String = ""): List<String> {
+        val rawSegments = folderPath
+            .replace('\\', '/')
+            .split('/')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+
+        val meaningfulFromPath = rawSegments.filter { seg ->
+            seg.lowercase() !in genericFolderNames &&
+                !seg.equals("compartilhados comigo", ignoreCase = true)
+        }
+        if (meaningfulFromPath.isNotEmpty()) {
+            return meaningfulFromPath
+        }
+
+        val fallbackSegments = fallbackSeries
+            .replace('\\', '/')
+            .split('/')
+            .map { it.trim() }
+            .filter { seg ->
+                seg.isNotBlank() &&
+                    seg.lowercase() !in genericFolderNames &&
+                    !seg.equals("compartilhados comigo", ignoreCase = true)
+            }
+        if (fallbackSegments.isNotEmpty()) {
+            return fallbackSegments
+        }
+
+        val leafAny = rawSegments.lastOrNull()
+            ?: fallbackSeries.trim().takeIf { it.isNotBlank() }
+            ?: "Avulsos"
+        return listOf(leafAny)
+    }
+
+    /**
      * Extracts the immediate containing folder name from [folderPath]
      * (e.g. "HQs / Marvel / Cable" -> "Cable", "Batman - Ano Um" -> "Batman - Ano Um"),
      * without franchise or title-based re-division.
      */
     fun extractContainingFolderName(folderPath: String, fallbackSeries: String = ""): String {
-        val pathSegments = folderPath
-            .replace('\\', '/')
-            .split('/')
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-
-        val leafFromPath = pathSegments.lastOrNull()
-        if (!leafFromPath.isNullOrBlank() && leafFromPath.lowercase() !in genericFolderNames) {
-            return leafFromPath
-        }
-
-        val cleanFallback = fallbackSeries
-            .replace('\\', '/')
-            .split('/')
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-            .lastOrNull()
-        if (!cleanFallback.isNullOrBlank() && cleanFallback.lowercase() !in genericFolderNames) {
-            return cleanFallback
-        }
-
-        return leafFromPath?.takeIf { it.isNotBlank() }
-            ?: cleanFallback?.takeIf { it.isNotBlank() }
-            ?: "Avulsos"
+        return extractFolderPathSegments(folderPath, fallbackSeries).lastOrNull() ?: "Avulsos"
     }
 
     /**

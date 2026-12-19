@@ -53,7 +53,192 @@ import androidx.compose.ui.unit.dp
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicEntity
 import com.example.ui.viewmodel.ComicFolderGroup
+import com.example.ui.viewmodel.ComicFolderNode
 import com.example.ui.viewmodel.ComicFranchiseFolder
+
+/**
+ * Compact list row for arbitrary-depth nested folders (e.g., Marvel -> Individual -> Homem-Aranha).
+ */
+@Composable
+fun FolderTreeListRow(
+    node: ComicFolderNode,
+    onOpenFolder: () -> Unit,
+    onDownloadFolderOffline: (() -> Unit)? = null,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val hasSubfolders = node.hasSubfolders
+    var menuExpanded by remember { mutableStateOf(false) }
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = if (isSelectionMode && isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
+        modifier = modifier
+            .fillMaxWidth()
+            .border(
+                width = if (isSelectionMode && isSelected) 2.dp else 1.dp,
+                color = when {
+                    isSelectionMode && isSelected -> MaterialTheme.colorScheme.primary
+                    hasSubfolders -> MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)
+                    else -> MaterialTheme.colorScheme.outlineVariant
+                },
+                shape = MaterialTheme.shapes.medium
+            )
+            .clip(MaterialTheme.shapes.medium)
+            .clickable {
+                if (isSelectionMode) {
+                    onToggleSelect?.invoke()
+                } else {
+                    onOpenFolder()
+                }
+            }
+            .testTag("library_tree_folder_list_row_${node.fullPathKey}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        if (hasSubfolders) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        }
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (hasSubfolders) Icons.Default.FolderCopy else Icons.Default.Folder,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = node.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (node.cloudCount > 0) {
+                        Icon(
+                            imageVector = Icons.Default.CloudDone,
+                            contentDescription = "Na nuvem",
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+
+                val subtitle = when {
+                    hasSubfolders -> "${node.subfolders.size} subpasta(s) • ${node.totalCount} HQs"
+                    node.issueRangeLabel.isNotBlank() -> "${node.totalCount} HQ(s) • ${node.issueRangeLabel}"
+                    else -> "${node.totalCount} HQ(s)"
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (node.averageProgress > 0f) {
+                    LinearProgressIndicator(
+                        progress = { node.averageProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+            ) {
+                Text(
+                    text = "${node.totalCount}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+
+            if (isSelectionMode) {
+                IconButton(onClick = { onToggleSelect?.invoke() }) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                        contentDescription = if (isSelected) "Selecionada" else "Selecionar pasta",
+                        tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                if (node.cloudCount > 0 && onDownloadFolderOffline != null) {
+                    Box {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.testTag("tree_folder_row_download_menu_${node.fullPathKey}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.CloudDownload,
+                                contentDescription = "Baixar pasta ${node.name}",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Baixar pasta toda (${node.cloudCount})") },
+                                leadingIcon = { Icon(Icons.Outlined.CloudDownload, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDownloadFolderOffline()
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Abrir pasta",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
 
 /**
  * Ultra-fast compact list row for top-level Franchise / Universe folders (e.g. Batman, Vingadores).

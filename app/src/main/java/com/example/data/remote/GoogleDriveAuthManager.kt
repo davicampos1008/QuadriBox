@@ -22,9 +22,9 @@ import java.security.MessageDigest
  */
 object GoogleDriveAuthManager {
 
+    // Least-privilege read-only scope: never requests write/delete permissions on the user's Google Drive
     val DRIVE_SCOPES: List<Scope> = listOf(
-        Scope("https://www.googleapis.com/auth/drive.readonly"),
-        Scope("https://www.googleapis.com/auth/drive.file")
+        Scope("https://www.googleapis.com/auth/drive.readonly")
     )
 
     /**
@@ -132,7 +132,9 @@ object GoogleDriveAuthManager {
                 }
             } catch (apiEx: ApiException) {
                 onNeedsBrowserFallback(
-                    "O Google Play Services bloqueou o login direto neste APK (código ${apiEx.statusCode} — SHA-1 não registrado no Google Cloud). Use a autorização pelo navegador abaixo que funciona na hora!",
+                    "O Google bloqueou o acesso direto para esta conta (código ${apiEx.statusCode}). " +
+                        "Sem precisar de verificação: toque em \"Abrir App do Google Drive\" (Compartilhar → QuadriBox) ou em \"Selecionar Arquivos\" abaixo — funciona com qualquer conta! " +
+                        "Para liberar login direto nesta conta, adicione o e-mail em Usuários de Teste no Google Cloud.",
                     pendingEmail
                 )
                 return
@@ -143,14 +145,14 @@ object GoogleDriveAuthManager {
 
         if (resultCode != Activity.RESULT_OK) {
             onNeedsBrowserFallback(
-                "A autorização direta do Play Services não foi concluída (comum em APKs gerados no GitHub). Autorize sua conta Google pelo navegador abaixo em 2 toques!",
+                "Se apareceu \"Erro 403: access_denied (em fase de testes)\", adicione esse e-mail em Usuários de Teste no Google Cloud OU use \"Abrir App do Google Drive\" (Compartilhar → QuadriBox) / \"Selecionar Arquivos\", que funcionam com qualquer conta sem verificação do Google!",
                 pendingEmail
             )
             return
         }
 
         onNeedsBrowserFallback(
-            "Autorização concluída sem token retornado. Use a opção pelo navegador abaixo.",
+            "Autorização não retornou token. Use \"Abrir App do Google Drive\" (Compartilhar → QuadriBox) ou \"Selecionar Arquivos\" abaixo — funciona com qualquer conta!",
             pendingEmail
         )
     }

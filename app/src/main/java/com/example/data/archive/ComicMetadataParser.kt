@@ -6,19 +6,44 @@ data class ParsedComicInfo(
     val volumeNumber: Int?
 )
 
+data class FolderAssignment(
+    val folderName: String,
+    val volumeNumber: Int?
+)
+
 object ComicMetadataParser {
-    private val bracketNoiseRegex = Regex("""[\[(]([^\])]*?(scan|digital|cbr|cbz|pdf|mobi|epub|azw3|hq|br|pt-br|hd|web|rip|empire|minutemen|zone)[^\])]*?)[\])]""", RegexOption.IGNORE_CASE)
-    private val hashNumberRegex = Regex("""(?i)\s*[#＃]\s*0*(\d{1,5})(?:\s*(?:de|of|/)\s*\d{1,5})?\b.*$""")
-    private val volumeExplicitRegex = Regex("""(?i)[\s\-–_:,\[]*\b(?:vol(?:ume)?\.?|v\.?|cap(?:[íi]tulo)?\.?|ed(?:i[çc][ãa]o)?\.?|n[º°o]\.?|num(?:ero)?\.?|tomo|tome|book|issue|parte|pt\.?)\s*#?\s*0*(\d{1,5})\b.*$""")
-    private val trailingRangeOrNumberRegex = Regex("""^(.*?)[\s\-–_:]+#?0*(\d{1,4})(?:\s*(?:de|of|/|-)\s*\d{1,4})?(?:\s*\(\d{4}\))?$""")
+    private val bracketNoiseRegex = Regex(
+        """(?iu)[\[(]([^\])]*?(scan|scans|digital|cbr|cbz|pdf|mobi|epub|azw3|hq|hqs|br|pt-br|ptbr|ingl[eê]s|english|eng|portugu[eê]s|traduzido|espanhol|raw|hd|web|rip|empire|minutemen|zone|completo|completa|remastered)[^\])]*?)[\])]"""
+    )
+    private val standaloneNoiseTagRegex = Regex(
+        """(?iu)(?:^|[\s\-–_:|/,(\[])\b(?:ingl[eê]s|english|eng|pt[\-\s]?br|ptbr|portugu[eê]s|traduzido|tradu[cç][aã]o|espanhol|spanish|scan|scans|digital|web[\-\s]?rip|hd|hq|hqs|cbr|cbz|pdf|completo|completa|remastered|raw)\b(?=[\s\-–_:|/,)\]]|$)"""
+    )
+    private val hashOrSymbolNumberRegex = Regex("""(?iu)\s*[#＃*@]+\s*0*(\d{1,5})[*#＃@]*(?:\s*(?:de|of|/)\s*\d{1,5})?\b.*$""")
+    private val volumeExplicitRegex = Regex("""(?iu)[\s\-–_:,\[]*\b(?:vol(?:ume)?\.?|v\.?|cap(?:[íi]tulo)?\.?|ed(?:i[çc][ãa]o)?\.?|n[º°o]\.?|num(?:ero)?\.?|tomo|tome|book|issue|parte|pt\.?)\s*[#＃*@]?\s*0*(\d{1,5})[*#＃@]?\b.*$""")
+    private val trailingRangeOrNumberRegex = Regex("""^(.*?)[\s\-–_:]+[#＃*@]*0*(\d{1,4})[*#＃@]*(?:\s*(?:de|of|/|-)\s*\d{1,4})?(?:\s*\(\d{4}\))?$""")
     private val yearRegex = Regex("""\s*\(\d{4}\)\s*""")
     private val multiSpaceRegex = Regex("""\s+""")
+    private val decorativeSymbolRegex = Regex("""[*#＃@~•·|№]""")
     private val genericFolderNames = setOf(
         "avulsos", "google drive", "meu drive", "pasta do drive",
         "pasta compartilhada", "link do drive", "links online", "dispositivo"
     )
-    private val preservedNumberTitles = setOf("mob psycho 100", "20th century boys", "300", "100 bullets")
+    private val issueKeywordTokens = setOf(
+        "vol", "volume", "v", "cap", "capitulo", "ed", "edicao",
+        "n", "no", "num", "numero", "tomo", "tome", "book", "issue",
+        "parte", "pt", "ch", "chapter", "ep", "episodio"
+    )
+    private val titleCaseSmallWords = setOf(
+        "de", "da", "do", "dos", "das", "e", "o", "a", "os", "as", "em", "no", "na",
+        "of", "the", "and", "in", "on", "to", "for", "of", "vs", "x"
+    )
+    private val preservedNumberTitles = setOf("mob psycho 100", "20th century boys", "300", "100 bullets", "100 balas")
     private val naturalTokenRegex = Regex("""(\d+|\D+)""")
+
+    private val numberTokenRegex = Regex(
+        """(?iu)^([#＃*@~•(\[\-–—+°º№]*)(?:(?:vol(?:ume)?|v|cap(?:[íi]tulo)?|ed(?:i[çc][ãa]o)?|n[º°o]?|num(?:ero)?|tomo|tome|book|issue|parte|pt)\.?\s*[#＃*@\-–—:]?\s*)?(\d{1,5})(?:(?:\s*(?:de|of|/|-)\s*\d{1,5}))?([#＃*@~•)\]\-–—°º.,:;!?]*)$"""
+    )
+    private val pureSymbolTokenRegex = Regex("""^[\s*#＃@~•·|\-–—_:/\\.,;!?+=\[\]()°º№]+$""")
 
     private data class FranchiseRule(
         val canonicalName: String,
@@ -95,12 +120,334 @@ object ComicMetadataParser {
 
     val COMPRESSED_BUNDLE_EXTENSIONS = setOf("zip", "rar")
 
+    private data class TitleToken(
+        val displayText: String,
+        val normalizedKey: String,
+        val isNumber: Boolean,
+        val numericValue: Int? = null,
+        val hadExplicitIssueMarker: Boolean = false
+    )
+
+    private data class TokenizedTitle(
+        val id: Long,
+        val rawTitle: String,
+        val tokens: List<TitleToken>,
+        val skeletonKey: String
+    )
+
     private fun normalizeAsciiLower(text: String): String {
         val decomposed = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
         return decomposed
             .replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
             .lowercase()
             .trim()
+    }
+
+    private fun normalizeFolderLookupKey(text: String): String {
+        return normalizeAsciiLower(text)
+            .replace(Regex("""[^a-z0-9]+"""), " ")
+            .replace(multiSpaceRegex, " ")
+            .trim()
+    }
+
+    private fun preprocessForTokenizing(raw: String): String {
+        val withoutExt = raw
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("""(?i)\.(cbz|cbr|pdf|mobi|prc|azw3?|epub|zip|rar)$"""), "")
+
+        return withoutExt
+            .replace('_', ' ')
+            .replace(Regex("""(?<=[\p{L}])([#＃*@]+)(?=\d)"""), " $1")
+            .replace(Regex("""(?<=\d)([#＃*@]+)(?=[\p{L}])"""), "$1 ")
+            .let { bracketNoiseRegex.replace(it, " ") }
+            .let { yearRegex.replace(it, " ") }
+            .let { standaloneNoiseTagRegex.replace(it, " ") }
+            .replace(Regex("""\s*\(\s*\)\s*|\s*\[\s*]\s*"""), " ")
+            .replace(multiSpaceRegex, " ")
+            .trim(' ', '-', '–', '—', ':', ',', '.', '*', '#', '＃', '@', '/', '|')
+    }
+
+    private fun tokenizeTitle(id: Long, rawTitle: String): TokenizedTitle {
+        val cleaned = preprocessForTokenizing(rawTitle)
+        val rawParts = cleaned.split(multiSpaceRegex).filter { it.isNotBlank() }
+        val result = mutableListOf<TitleToken>()
+
+        var i = 0
+        while (i < rawParts.size) {
+            val part = rawParts[i]
+            if (pureSymbolTokenRegex.matches(part)) {
+                i++
+                continue
+            }
+
+            // Check if this token is a standalone issue keyword ("Vol.", "Cap.", "Ed.", "Nº") followed by a number
+            val plainWordNorm = normalizeAsciiLower(part.trim('.', ':', '-', '*', '#', '＃', '@', 'º', '°'))
+            if (plainWordNorm in issueKeywordTokens && i + 1 < rawParts.size) {
+                val nextMatch = numberTokenRegex.matchEntire(rawParts[i + 1])
+                if (nextMatch != null) {
+                    val digits = nextMatch.groupValues[2]
+                    val numVal = digits.toIntOrNull()
+                    if (numVal != null) {
+                        result.add(
+                            TitleToken(
+                                displayText = digits,
+                                normalizedKey = "<N>",
+                                isNumber = true,
+                                numericValue = numVal,
+                                hadExplicitIssueMarker = true
+                            )
+                        )
+                        i += 2
+                        continue
+                    }
+                }
+            }
+
+            val numMatch = numberTokenRegex.matchEntire(part)
+            if (numMatch != null) {
+                val prefixSym = numMatch.groupValues[1]
+                val digits = numMatch.groupValues[2]
+                val suffixSym = numMatch.groupValues[3]
+                val numVal = digits.toIntOrNull()
+                if (numVal != null) {
+                    val hadSymbol = prefixSym.any { it in "#＃*@([°º№" } ||
+                        suffixSym.any { it in "#＃*@)]°º" } ||
+                        part.length > digits.length + prefixSym.length + suffixSym.length
+                    result.add(
+                        TitleToken(
+                            displayText = digits,
+                            normalizedKey = "<N>",
+                            isNumber = true,
+                            numericValue = numVal,
+                            hadExplicitIssueMarker = hadSymbol
+                        )
+                    )
+                    i++
+                    continue
+                }
+            }
+
+            // Regular word token: strip attached *, #, @, etc. while keeping internal hyphens (Homem-Aranha, X-Men)
+            val displayWord = decorativeSymbolRegex.replace(part, "")
+                .trim(' ', '(', ')', '[', ']', ',', ';', '/', '\\', '-', '–', '—', ':')
+            val normWord = normalizeAsciiLower(displayWord)
+                .replace(Regex("""[^a-z0-9\-]"""), "")
+                .trim('-')
+            if (displayWord.isNotBlank() && normWord.isNotBlank()) {
+                result.add(
+                    TitleToken(
+                        displayText = displayWord,
+                        normalizedKey = normWord,
+                        isNumber = false
+                    )
+                )
+            }
+            i++
+        }
+
+        val skeletonKey = result.joinToString("|") { if (it.isNumber) "<N>" else it.normalizedKey }
+        return TokenizedTitle(
+            id = id,
+            rawTitle = rawTitle,
+            tokens = result,
+            skeletonKey = skeletonKey
+        )
+    }
+
+    /**
+     * Analyzes the ENTIRE comic collection to group similar titles into clean folders by detecting
+     * which number positions alternate across volumes vs. which numbers are fixed parts of the title:
+     * - "Thunderbolts 037 INGLÊS", "Thunderbolts 038 INGLÊS", "Thunderbolts 040 INGLÊS" -> Folder "Thunderbolts", volumes 37, 38, 40
+     * - "Homem-Aranha 2099 #01", "Homem-Aranha 2099 #02" -> Folder "Homem-Aranha 2099" (2099 stays, #01 and #02 removed!), volumes 1, 2
+     * - "100 Balas *01*", "100 Balas @02" -> Folder "100 Balas" (100 stays, *01* and @02 removed!), volumes 1, 2
+     * - "Guerra Civil 01 Especial", "Guerra Civil 02 Especial" -> Folder "Guerra Civil Especial", volumes 1, 2
+     */
+    fun resolveCollectionFolderAssignments(items: List<Pair<Long, String>>): Map<Long, FolderAssignment> {
+        if (items.isEmpty()) return emptyMap()
+
+        val tokenized = items.map { (id, rawTitle) -> tokenizeTitle(id, rawTitle) }
+        val bySkeleton = tokenized.groupBy { it.skeletonKey }
+
+        val preliminary = HashMap<Long, FolderAssignment>(items.size)
+        val establishedFolderDisplayByKey = HashMap<String, String>()
+        val singletons = mutableListOf<TokenizedTitle>()
+
+        // Pass 1: Multi-item skeleton groups -> drop ONLY numeric slots whose values actually vary across volumes!
+        for ((skeleton, group) in bySkeleton) {
+            if (skeleton.isBlank() || group.size < 2) {
+                singletons.addAll(group)
+                continue
+            }
+
+            val tokenCount = group.first().tokens.size
+            val varyingSlotIndices = mutableSetOf<Int>()
+            for (idx in 0 until tokenCount) {
+                if (!group.first().tokens[idx].isNumber) continue
+                val distinctNums = group.mapNotNull { it.tokens.getOrNull(idx)?.numericValue }.toSet()
+                if (distinctNums.size >= 2) {
+                    varyingSlotIndices.add(idx)
+                }
+            }
+
+            // Pick a representative display name (preferring mixed-case over ALL CAPS)
+            val candidateDisplayNames = group.map { item ->
+                item.tokens
+                    .filterIndexed { idx, _ -> idx !in varyingSlotIndices }
+                    .joinToString(" ") { it.displayText }
+                    .let { finalizeDisplayFolderName(it) }
+            }.filter { it.isNotBlank() }
+
+            val chosenDisplay = pickBestDisplayName(candidateDisplayNames)
+                .ifBlank { extractCleanFolderName(group.first().rawTitle) }
+            val lookupKey = normalizeFolderLookupKey(chosenDisplay)
+            val canonicalDisplay = establishedFolderDisplayByKey.getOrPut(lookupKey) { chosenDisplay }
+
+            // Use the rightmost varying slot as the primary ascending issue/volume number (handles e.g. Vol 1..N)
+            val primaryVolSlot = varyingSlotIndices.maxOrNull()
+            for (item in group) {
+                val vol = primaryVolSlot?.let { item.tokens.getOrNull(it)?.numericValue }
+                    ?: extractFallbackIssueNumber(item)
+                preliminary[item.id] = FolderAssignment(
+                    folderName = canonicalDisplay,
+                    volumeNumber = vol
+                )
+            }
+        }
+
+        // Pass 2: Match singletons into existing multi-item folders OR group singletons sharing a clean prefix before an issue number
+        // (e.g., "Batman #01 - Ano Um" + "Batman #02 - O Retorno", or "Thunderbolts" alongside "Thunderbolts 001..040")
+        val unresolvedSingles = mutableListOf<TokenizedTitle>()
+        for (item in singletons) {
+            val fullText = item.tokens.joinToString(" ") { it.displayText }
+            val fullKey = normalizeFolderLookupKey(fullText)
+            val cleanText = extractCleanFolderName(item.rawTitle)
+            val cleanKey = normalizeFolderLookupKey(cleanText)
+
+            val matchedExisting = establishedFolderDisplayByKey[fullKey]
+                ?: establishedFolderDisplayByKey[cleanKey]
+                ?: findPrefixMatchInEstablished(item, establishedFolderDisplayByKey)
+
+            if (matchedExisting != null) {
+                preliminary[item.id] = FolderAssignment(
+                    folderName = matchedExisting,
+                    volumeNumber = extractFallbackIssueNumber(item)
+                )
+            } else {
+                unresolvedSingles.add(item)
+            }
+        }
+
+        // Check if 2+ remaining singletons share the same clean prefix before an explicit/numeric issue token
+        // (handles varying episode subtitles like "Spawn #01 - Origens" and "Spawn #02 - Maldição")
+        val prefixCandidates = HashMap<String, MutableList<Pair<TokenizedTitle, Int?>>>()
+        for (item in unresolvedSingles) {
+            val (prefix, issueNum) = extractPrefixBeforeIssueToken(item)
+            val prefixKey = normalizeFolderLookupKey(prefix)
+            if (prefixKey.length >= 2 && prefixKey !in genericFolderNames) {
+                prefixCandidates.getOrPut(prefixKey) { mutableListOf() }.add(item to issueNum)
+            }
+        }
+
+        val mergedByPrefixIds = HashSet<Long>()
+        for ((prefixKey, entries) in prefixCandidates) {
+            if (entries.size < 2) continue
+            val distinctNums = entries.mapNotNull { it.second }.toSet()
+            if (distinctNums.size < 2) continue
+
+            val displayCandidates = entries.map { (item, _) ->
+                finalizeDisplayFolderName(extractPrefixBeforeIssueToken(item).first)
+            }.filter { it.isNotBlank() }
+            val canonicalDisplay = establishedFolderDisplayByKey.getOrPut(prefixKey) {
+                pickBestDisplayName(displayCandidates)
+            }
+            for ((item, issueNum) in entries) {
+                preliminary[item.id] = FolderAssignment(
+                    folderName = canonicalDisplay,
+                    volumeNumber = issueNum ?: extractFallbackIssueNumber(item)
+                )
+                mergedByPrefixIds.add(item.id)
+            }
+        }
+
+        // Pass 3: Truly standalone single comics
+        for (item in unresolvedSingles) {
+            if (item.id in mergedByPrefixIds) continue
+            val cleaned = finalizeDisplayFolderName(extractCleanFolderName(item.rawTitle))
+                .ifBlank { "Avulsos" }
+            val key = normalizeFolderLookupKey(cleaned)
+            val canonical = establishedFolderDisplayByKey.getOrPut(key) { cleaned }
+            preliminary[item.id] = FolderAssignment(
+                folderName = canonical,
+                volumeNumber = extractFallbackIssueNumber(item)
+            )
+        }
+
+        return preliminary
+    }
+
+    private fun findPrefixMatchInEstablished(
+        item: TokenizedTitle,
+        established: Map<String, String>
+    ): String? {
+        val (prefix, _) = extractPrefixBeforeIssueToken(item)
+        if (prefix.isBlank()) return null
+        val key = normalizeFolderLookupKey(prefix)
+        return established[key]
+    }
+
+    private fun extractPrefixBeforeIssueToken(item: TokenizedTitle): Pair<String, Int?> {
+        // First prefer an explicit issue marker (#01, *02*, @03, Vol. 04)
+        val explicitIdx = item.tokens.indexOfFirst { it.isNumber && it.hadExplicitIssueMarker }
+        if (explicitIdx >= 1) {
+            val prefix = item.tokens.subList(0, explicitIdx).joinToString(" ") { it.displayText }
+            return prefix to item.tokens[explicitIdx].numericValue
+        }
+        // Otherwise look for a non-year number (< 1900) after at least 1 word token
+        val numIdx = item.tokens.indexOfLast { tok ->
+            tok.isNumber && (tok.numericValue ?: Int.MAX_VALUE) < 1900
+        }
+        if (numIdx >= 1) {
+            val prefix = item.tokens.subList(0, numIdx).joinToString(" ") { it.displayText }
+            return prefix to item.tokens[numIdx].numericValue
+        }
+        return "" to null
+    }
+
+    private fun extractFallbackIssueNumber(item: TokenizedTitle): Int? {
+        val explicit = item.tokens.lastOrNull { it.isNumber && it.hadExplicitIssueMarker }?.numericValue
+        if (explicit != null) return explicit
+        val nonYear = item.tokens.lastOrNull { it.isNumber && (it.numericValue ?: Int.MAX_VALUE) < 1900 }?.numericValue
+        if (nonYear != null) return nonYear
+        return parseFilename(item.rawTitle).volumeNumber
+    }
+
+    private fun finalizeDisplayFolderName(raw: String): String {
+        val cleaned = decorativeSymbolRegex.replace(raw, " ")
+            .replace(multiSpaceRegex, " ")
+            .trim(' ', '-', '–', '—', ':', ',', '.', '/', '|', '(', ')', '[', ']')
+        if (cleaned.isBlank()) return ""
+        val hasLower = cleaned.any { it.isLowerCase() }
+        val hasUpper = cleaned.any { it.isUpperCase() }
+        // Convert screaming ALL CAPS (e.g., "THUNDERBOLTS") to crisp Title Case
+        if (hasUpper && !hasLower && cleaned.length > 3) {
+            return cleaned.split(' ').mapIndexed { idx, word ->
+                val lower = word.lowercase()
+                if (idx > 0 && lower in titleCaseSmallWords) {
+                    lower
+                } else {
+                    lower.replaceFirstChar { ch -> ch.titlecase() }
+                }
+            }.joinToString(" ")
+        }
+        return cleaned
+    }
+
+    private fun pickBestDisplayName(candidates: List<String>): String {
+        if (candidates.isEmpty()) return ""
+        return candidates.firstOrNull { name ->
+            name.any { it.isUpperCase() } && name.any { it.isLowerCase() }
+        } ?: candidates.first()
     }
 
     /**
@@ -134,18 +481,19 @@ object ComicMetadataParser {
     }
 
     /**
-     * Resolves a numeric issue/volume number from an explicit volumeNumber OR inline `#12` / trailing `05`
-     * so comics inside any subfolder always sort strictly from first (#1) to last (#N).
+     * Resolves a numeric issue/volume number from an explicit volumeNumber OR inline `#12` / `*05*` / `000`
+     * so comics inside any subfolder always sort strictly from first (#0 / #1) to last (#N).
      */
     fun extractSortableIssueNumber(title: String, volumeNumber: Int?): Int {
         if (volumeNumber != null && volumeNumber >= 0) return volumeNumber
         val parsed = parseFilename(title)
         if (parsed.volumeNumber != null && parsed.volumeNumber >= 0) return parsed.volumeNumber
-        val anyHash = Regex("""[#＃]\s*0*(\d{1,5})""").find(title)?.groupValues?.get(1)?.toIntOrNull()
-        if (anyHash != null) return anyHash
-        val anyNum = Regex("""\b0*(\d{1,4})\b""").findAll(title)
+        val anySymbolNum = Regex("""[#＃*@]\s*0*(\d{1,5})""").find(title)?.groupValues?.get(1)?.toIntOrNull()
+        if (anySymbolNum != null) return anySymbolNum
+        val cleaned = preprocessForTokenizing(title)
+        val anyNum = Regex("""\b0*(\d{1,4})\b""").findAll(cleaned)
             .mapNotNull { it.groupValues[1].toIntOrNull() }
-            .firstOrNull { it < 1900 }
+            .lastOrNull { it < 1900 }
         return anyNum ?: Int.MAX_VALUE
     }
 
@@ -176,7 +524,6 @@ object ComicMetadataParser {
                 else -> ext.uppercase()
             }
         }
-        // Also handle names where extension appears before trailing Drive suffixes
         val regexExt = Regex("""\.(cbz|cbr|pdf|mobi|prc|azw3?|epub|zip|rar)\b""", RegexOption.IGNORE_CASE)
             .find(lowerName)?.groupValues?.get(1)?.lowercase()
         if (regexExt != null) {
@@ -204,8 +551,8 @@ object ComicMetadataParser {
     }
 
     /**
-     * Computes the clean subfolder/series name for any comic by removing issue numbers and `#number` suffixes
-     * (e.g. "Batman #01", "Batman #02", "Batman 03", "Batman - 04 (2020)" -> all resolve to "Batman").
+     * Computes the clean subfolder/series name for a single comic by removing issue numbers,
+     * language/scan noise tags ("INGLÊS", "PT-BR"), and attached symbols (*, #, @).
      */
     fun extractCleanFolderName(rawTitle: String, fallbackSeries: String = ""): String {
         val candidate = rawTitle.trim().ifBlank { fallbackSeries.trim() }
@@ -213,15 +560,15 @@ object ComicMetadataParser {
 
         val stripped = stripIssueNumberAndNoise(candidate)
         if (stripped.isNotBlank() && stripped.lowercase() !in genericFolderNames) {
-            return stripped
+            return finalizeDisplayFolderName(stripped).ifBlank { stripped }
         }
 
         val fallbackStripped = stripIssueNumberAndNoise(fallbackSeries.trim())
         if (fallbackStripped.isNotBlank() && fallbackStripped.lowercase() !in genericFolderNames) {
-            return fallbackStripped
+            return finalizeDisplayFolderName(fallbackStripped).ifBlank { fallbackStripped }
         }
 
-        return candidate.ifBlank { "Avulsos" }
+        return finalizeDisplayFolderName(candidate).ifBlank { "Avulsos" }
     }
 
     /**
@@ -240,44 +587,37 @@ object ComicMetadataParser {
 
     private fun stripIssueNumberAndNoise(input: String): String {
         if (input.isBlank()) return ""
-        val withoutExt = input
-            .substringAfterLast('/')
-            .substringAfterLast('\\')
-            .replace(Regex("""(?i)\.(cbz|cbr|pdf|mobi|prc|azw3?|epub|zip|rar)$"""), "")
-
-        val normalized = withoutExt
-            .replace('_', ' ')
-            .let { bracketNoiseRegex.replace(it, " ") }
-            .let { yearRegex.replace(it, " ") }
-            .replace(multiSpaceRegex, " ")
-            .trim(' ', '-', '–', ':', ',', '.')
+        val normalized = preprocessForTokenizing(input)
+        if (normalized.isBlank()) return ""
 
         if (normalized.lowercase() in preservedNumberTitles) {
             return normalized
         }
 
-        // 1. Strip `#number` or `＃number` (e.g. "Batman #01", "Homem-Aranha #12 - Saga")
-        val afterHash = hashNumberRegex.replace(normalized, "").trim(' ', '-', '–', ':', ',', '.')
-        if (afterHash.length >= 2 && afterHash != normalized) {
-            return stripTrailingNumberLoop(afterHash)
+        // 1. Strip `#number`, `*number*`, `@number` (e.g. "Batman #01", "X-Men *02*", "Homem-Aranha @12")
+        val afterSymbol = hashOrSymbolNumberRegex.replace(normalized, "").trim(' ', '-', '–', '—', ':', ',', '.', '*', '#', '@')
+        if (afterSymbol.length >= 2 && afterSymbol != normalized) {
+            return stripTrailingNumberLoop(afterSymbol)
         }
 
         // 2. Strip explicit volume/issue markers (e.g. "Invencível Vol. 02", "Naruto Cap. 15", "X-Men Nº 4")
-        val afterExplicit = volumeExplicitRegex.replace(normalized, "").trim(' ', '-', '–', ':', ',', '.')
+        val afterExplicit = volumeExplicitRegex.replace(normalized, "").trim(' ', '-', '–', '—', ':', ',', '.', '*', '#', '@')
         if (afterExplicit.length >= 2 && afterExplicit != normalized) {
             return stripTrailingNumberLoop(afterExplicit)
         }
 
-        // 3. Strip trailing issue numbers (e.g. "Watchmen 01", "Sandman - 04", "One Piece 104")
+        // 3. Strip trailing issue numbers (e.g. "Thunderbolts 040", "Watchmen 01", "Sandman - 04")
         return stripTrailingNumberLoop(normalized)
     }
 
     private fun stripTrailingNumberLoop(input: String): String {
-        var current = input.trim(' ', '-', '–', ':', ',', '.')
+        var current = decorativeSymbolRegex.replace(input, " ")
+            .replace(multiSpaceRegex, " ")
+            .trim(' ', '-', '–', '—', ':', ',', '.')
         repeat(2) {
             if (current.lowercase() in preservedNumberTitles) return current
             val match = trailingRangeOrNumberRegex.find(current) ?: return current
-            val prefix = match.groupValues[1].trim(' ', '-', '–', ':', ',', '.')
+            val prefix = match.groupValues[1].trim(' ', '-', '–', '—', ':', ',', '.')
             val num = match.groupValues[2].toIntOrNull()
             if (prefix.length >= 2 && num != null && num < 1900) {
                 current = prefix
@@ -302,10 +642,12 @@ object ComicMetadataParser {
             .trim()
             .ifBlank { "Quadrinho Sem Título" }
 
-        // Check `#number` first (e.g., "Batman #01", "Homem-Aranha #12")
-        val hashMatch = hashNumberRegex.find(normalized)
-        if (hashMatch != null) {
-            val volNum = hashMatch.groupValues[1].toIntOrNull()
+        val cleanedForNum = preprocessForTokenizing(normalized)
+
+        // Check `#number`, `*number*`, `@number` first
+        val symbolMatch = hashOrSymbolNumberRegex.find(cleanedForNum)
+        if (symbolMatch != null) {
+            val volNum = symbolMatch.groupValues[1].toIntOrNull()
             val cleanSeries = extractCleanFolderName(normalized)
             return ParsedComicInfo(
                 title = normalized,
@@ -315,7 +657,7 @@ object ComicMetadataParser {
         }
 
         // Check explicit volume/issue marker (Vol., v., Cap., Ed., Nº, Issue)
-        val explicitMatch = volumeExplicitRegex.find(normalized)
+        val explicitMatch = volumeExplicitRegex.find(cleanedForNum)
         if (explicitMatch != null) {
             val volNum = explicitMatch.groupValues[1].toIntOrNull()
             val cleanSeries = extractCleanFolderName(normalized)
@@ -326,14 +668,13 @@ object ComicMetadataParser {
             )
         }
 
-        // Check trailing issue number (e.g., "Watchmen 01" or "Sandman - 04 (1992)")
-        val trailingMatch = trailingRangeOrNumberRegex.find(normalized)
+        // Check trailing issue number after stripping language/scan tags (e.g. "Thunderbolts 040 INGLÊS" -> 40)
+        val trailingMatch = trailingRangeOrNumberRegex.find(cleanedForNum)
         if (trailingMatch != null) {
             val possibleSeries = trailingMatch.groupValues[1].trim(' ', '-', '–', ':')
             val volNum = trailingMatch.groupValues[2].toIntOrNull()
-            // Avoid mistaking a 4-digit year like 1986 or 2024 as a volume number
             if (possibleSeries.length >= 2 && volNum != null && volNum < 1900 &&
-                normalized.lowercase() !in preservedNumberTitles
+                cleanedForNum.lowercase() !in preservedNumberTitles
             ) {
                 return ParsedComicInfo(
                     title = normalized,

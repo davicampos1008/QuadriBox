@@ -16,11 +16,14 @@ import com.example.data.repository.CoverCandidate
 import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.NextVolumeResult
 import com.example.data.repository.OnlineDownloadableComic
+import com.example.ui.components.isLikelyBrokenDriveArchiveThumb
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -147,12 +150,22 @@ class LibraryViewModel(
                     list.count { comic -> comic.coverPath.isNullOrBlank() }
                 }
                 .distinctUntilChanged()
-                .debounce(2500L)
+                .debounce(1200L)
                 .flowOn(Dispatchers.Default)
-                .collect { missingCount ->
+                .collectLatest { missingCount ->
                     if (missingCount > 0) {
-                        runCatching {
-                            comicRepository.enrichMissingCoversAutomatically(discoveryRepository)
+                        // Process all unique folders in quiet background batches so every folder gets Volume 1's cover
+                        var passes = 0
+                        while (passes < 50) {
+                            val processed = runCatching {
+                                comicRepository.enrichMissingCoversAutomatically(
+                                    discoveryRepository = discoveryRepository,
+                                    maxSeriesPerPass = 12
+                                )
+                            }.getOrDefault(0)
+                            if (processed <= 0) break
+                            passes++
+                            delay(350L)
                         }
                     }
                 }
@@ -232,9 +245,29 @@ class LibraryViewModel(
         queryConfigFlow
     ) { comics, cfg ->
         val query = cfg.query.trim().lowercase()
+        // Analyze the ENTIRE collection together so varying issue numbers are removed while fixed title numbers stay!
+        val collectionAssignments = ComicMetadataParser.resolveCollectionFolderAssignments(
+            comics.map { it.id to it.title }
+        )
         val folderCache = HashMap<Long, String>(comics.size)
         fun cachedFolderName(comic: ComicEntity): String =
-            folderCache.getOrPut(comic.id) { resolveFolderName(comic) }
+            folderCache.getOrPut(comic.id) {
+                collectionAssignments[comic.id]?.folderName?.takeIf { it.isNotBlank() }
+                    ?: resolveFolderName(comic)
+            }
+
+        fun resolvedIssueNumber(comic: ComicEntity): Int {
+            val assigned = collectionAssignments[comic.id]?.volumeNumber
+            if (assigned != null && assigned >= 0) return assigned
+            return ComicMetadataParser.extractSortableIssueNumber(comic.title, comic.volumeNumber)
+        }
+
+        fun compareIssuesAscending(a: ComicEntity, b: ComicEntity): Int {
+            val numA = resolvedIssueNumber(a)
+            val numB = resolvedIssueNumber(b)
+            val cmpNum = numA.compareTo(numB)
+            return if (cmpNum != 0) cmpNum else ComicMetadataParser.naturalCompare(a.title, b.title)
+        }
 
         val filtered = comics
             .filter { comic ->
@@ -266,13 +299,13 @@ class LibraryViewModel(
                         Comparator { a, b ->
                             val cmpFolder = ComicMetadataParser.naturalCompare(cachedFolderName(a), cachedFolderName(b))
                             if (cmpFolder != 0) return@Comparator cmpFolder
-                            compareIssuesFirstToLast(a, b)
+                            compareIssuesAscending(a, b)
                         }
                     )
                 }
             }
 
-        // Level 2: Series subfolders (titles without number or #number, issues ordered strictly first -> last)
+        // Level 2: Series subfolders (varying numbers/symbols stripped, strictly ascending 0 -> 1 -> 2 -> N)
         val seriesSubfolders = filtered
             .groupBy { cachedFolderName(it).lowercase() }
             .values
@@ -282,18 +315,21 @@ class LibraryViewModel(
                     .firstOrNull { name -> name.any { it.isUpperCase() } }
                     ?: cachedFolderName(groupComics.first())
 
-                val orderedIssues = groupComics.sortedWith(::compareIssuesFirstToLast)
-                val coverCandidate = orderedIssues.firstOrNull { !it.coverPath.isNullOrBlank() }
-                    ?: orderedIssues.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }
-                    ?: orderedIssues.first()
+                val orderedIssues = groupComics.sortedWith(::compareIssuesAscending)
+                val firstVolume = orderedIssues.first()
+                // Always prioritize the FIRST volume's cover (Vol. 0 / Vol. 1) as the folder cover!
+                val coverCandidate = when {
+                    firstVolume.hasUsableCover() -> firstVolume
+                    else -> orderedIssues.firstOrNull { it.hasUsableCover() } ?: firstVolume
+                }
                 val offlineInFolder = orderedIssues.count { !it.isCloudOnly }
                 val completedInFolder = orderedIssues.count { it.isCompleted }
                 val avgProgress = if (orderedIssues.isEmpty()) 0f else {
                     orderedIssues.map { it.progressFraction }.average().toFloat().coerceIn(0f, 1f)
                 }
-                val issueNumbers = orderedIssues.map {
-                    ComicMetadataParser.extractSortableIssueNumber(it.title, it.volumeNumber)
-                }.filter { it != Int.MAX_VALUE }
+                val issueNumbers = orderedIssues
+                    .map { resolvedIssueNumber(it) }
+                    .filter { it != Int.MAX_VALUE }
                 val rangeLabel = when {
                     issueNumbers.size >= 2 -> "#${issueNumbers.first()} ao #${issueNumbers.last()}"
                     issueNumbers.size == 1 -> "#${issueNumbers.first()}"
@@ -462,9 +498,12 @@ class LibraryViewModel(
                 .map { it.coverComic }
                 .distinctBy { it.id }
                 .take(3)
-            val primaryCover = previewCovers.firstOrNull { !it.coverPath.isNullOrBlank() }
-                ?: previewCovers.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }
-                ?: allComicsInFranchise.first()
+            val firstSubCover = orderedSubfolders.first().coverComic
+            val primaryCover = if (firstSubCover.hasUsableCover()) {
+                firstSubCover
+            } else {
+                previewCovers.firstOrNull { it.hasUsableCover() } ?: firstSubCover
+            }
             val offlineCount = allComicsInFranchise.count { !it.isCloudOnly }
             val completedCount = allComicsInFranchise.count { it.isCompleted }
             val avgProgress = if (allComicsInFranchise.isEmpty()) 0f else {
@@ -494,11 +533,11 @@ class LibraryViewModel(
         }
     }
 
-    private fun compareIssuesFirstToLast(a: ComicEntity, b: ComicEntity): Int {
-        val numA = ComicMetadataParser.extractSortableIssueNumber(a.title, a.volumeNumber)
-        val numB = ComicMetadataParser.extractSortableIssueNumber(b.title, b.volumeNumber)
-        val cmpNum = numA.compareTo(numB)
-        return if (cmpNum != 0) cmpNum else ComicMetadataParser.naturalCompare(a.title, b.title)
+    private fun ComicEntity.hasUsableCover(): Boolean {
+        if (!coverPath.isNullOrBlank()) return true
+        val thumb = thumbnailUrl?.trim().orEmpty()
+        return thumb.startsWith("https://", ignoreCase = true) &&
+            !isLikelyBrokenDriveArchiveThumb(thumb, format)
     }
 
     private fun resolveFolderName(comic: ComicEntity): String {

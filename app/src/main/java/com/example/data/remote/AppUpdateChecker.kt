@@ -47,6 +47,23 @@ object AppUpdateChecker {
             .build()
     }
 
+    private val lightweightHttpClient: OkHttpClient by lazy {
+        NetworkModule.okHttpClient.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    private val cacheLock = Any()
+    private var cachedRepoSlug: String = ""
+    private var cachedEtag: String? = null
+    private var cachedLastModified: String? = null
+    private var cachedInfo: AppUpdateInfo? = null
+    private var cachedLocalSha256: String? = null
+
     fun resolveEffectiveRepo(savedRepo: String): String {
         val cleanSaved = sanitizeRepoSlug(savedRepo)
         if (cleanSaved.isNotBlank()) return cleanSaved
@@ -78,6 +95,96 @@ object AppUpdateChecker {
         val url = "https://github.com/$clean/releases/download/latest-apk/QuadriBox-Android.apk"
         return url.takeIf { NetworkModule.isSafeHttpsUrl(it) }
     }
+
+    /**
+     * Ultra-lightweight, silent version probe designed for frequent background polling (e.g., every 5s).
+     * - Queries ONLY the static GitHub Release CDN asset (`version.json`), avoiding GitHub REST API rate limits.
+     * - Uses HTTP `If-None-Match` (ETag) / `If-Modified-Since` so unchanged checks return `304 Not Modified`
+     *   with 0-byte payloads and zero JSON parsing.
+     * - Never throws and never touches the main thread.
+     */
+    suspend fun checkVersionLightweight(
+        context: Context,
+        repoSlugRaw: String
+    ): AppUpdateInfo? = withContext(Dispatchers.IO) {
+        val repoSlug = sanitizeRepoSlug(repoSlugRaw)
+        if (repoSlug.isBlank()) return@withContext null
+
+        val directVersionUrl = "https://github.com/$repoSlug/releases/download/latest-apk/version.json"
+        if (!NetworkModule.isSafeHttpsUrl(directVersionUrl)) return@withContext null
+
+        val (prevEtag, prevLastMod, prevInfo, localSha) = synchronized(cacheLock) {
+            if (cachedRepoSlug != repoSlug) {
+                cachedRepoSlug = repoSlug
+                cachedEtag = null
+                cachedLastModified = null
+                cachedInfo = null
+            }
+            if (cachedLocalSha256 == null) {
+                cachedLocalSha256 = GoogleDriveAuthManager.getAppSigningFingerprint(context, "SHA-256")?.uppercase()
+            }
+            Quad(cachedEtag, cachedLastModified, cachedInfo, cachedLocalSha256)
+        }
+
+        runCatching {
+            val reqBuilder = Request.Builder()
+                .url(directVersionUrl)
+                .header("Accept", "application/json")
+                .header("Cache-Control", "no-cache")
+                .header("User-Agent", "QuadriBox-Android/${BuildConfig.VERSION_NAME}")
+            prevEtag?.let { reqBuilder.header("If-None-Match", it) }
+            prevLastMod?.let { reqBuilder.header("If-Modified-Since", it) }
+
+            lightweightHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 304) {
+                    return@use prevInfo
+                }
+                if (!resp.isSuccessful) {
+                    return@use prevInfo
+                }
+                val body = resp.body?.string().orEmpty().trim()
+                if (!body.startsWith("{")) return@use prevInfo
+
+                val vJson = JSONObject(body)
+                val remoteCode = vJson.optInt("versionCode", -1).takeIf { it > 0 } ?: return@use prevInfo
+                val remoteName = vJson.optString("versionName").takeIf { it.isNotBlank() } ?: "Nova"
+                val remoteSha256 = vJson.optString("sha256").uppercase().takeIf { it.contains(":") && it.length >= 20 }
+                val defaultApkUrl = "https://github.com/$repoSlug/releases/download/latest-apk/QuadriBox-Android.apk"
+                val apkUrl = vJson.optString("apkUrl").takeIf { NetworkModule.isSafeHttpsUrl(it) } ?: defaultApkUrl
+                val sigMatches = if (localSha != null && remoteSha256 != null) {
+                    localSha.equals(remoteSha256, ignoreCase = true)
+                } else {
+                    null
+                }
+
+                val info = AppUpdateInfo(
+                    repoSlug = repoSlug,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    remoteVersionCode = remoteCode,
+                    remoteVersionName = remoteName,
+                    hasUpdate = remoteCode > BuildConfig.VERSION_CODE,
+                    releaseHtmlUrl = "https://github.com/$repoSlug/releases/tag/latest-apk",
+                    directApkUrl = apkUrl,
+                    remoteSha256 = remoteSha256,
+                    localSha256 = localSha,
+                    signatureMatches = sigMatches,
+                    releaseNotes = ""
+                )
+
+                synchronized(cacheLock) {
+                    if (cachedRepoSlug == repoSlug) {
+                        resp.header("ETag")?.takeIf { it.isNotBlank() }?.let { cachedEtag = it }
+                        resp.header("Last-Modified")?.takeIf { it.isNotBlank() }?.let { cachedLastModified = it }
+                        cachedInfo = info
+                    }
+                }
+                info
+            }
+        }.getOrDefault(prevInfo)
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     suspend fun checkForUpdate(
         context: Context,

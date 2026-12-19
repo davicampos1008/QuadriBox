@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -28,6 +29,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -271,4 +273,123 @@ fun UpdateCheckerSheet(
             Spacer(modifier = Modifier.height(6.dp))
         }
     }
+}
+
+/**
+ * Automatic Material 3 alert dialog triggered whenever the silent 5-second update checker detects
+ * a newer QuadriBox build published on GitHub Releases. Opens the direct APK / release URL in the
+ * system browser (Play-Policy compliant, zero in-app APK execution).
+ */
+@Composable
+fun UpdateAvailableAlertDialog(
+    updateInfo: AppUpdateInfo,
+    onUpdateNow: (String) -> Unit,
+    onDismissLater: () -> Unit
+) {
+    val targetUrl = updateInfo.directApkUrl?.takeIf { it.isNotBlank() } ?: updateInfo.releaseHtmlUrl
+
+    AlertDialog(
+        onDismissRequest = onDismissLater,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.SystemUpdate,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = {
+            Text(
+                text = "Nova atualização disponível!",
+                style = MaterialTheme.typography.headlineSmall
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "A versão v${updateInfo.remoteVersionName} (Build ${updateInfo.remoteVersionCode}) do QuadriBox já está disponível no GitHub.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    text = "Versão atual: v${updateInfo.currentVersionName} (Build ${updateInfo.currentVersionCode})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (updateInfo.signatureMatches == true) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Atualiza por cima mantendo suas HQs, contas e progresso.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+                } else if (updateInfo.signatureMatches == false) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Esta versão usa uma chave antiga diferente. Desinstale 1 única vez antes de instalar a nova.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onUpdateNow(targetUrl) },
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("update_alert_confirm_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Atualizar Agora")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismissLater,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("update_alert_dismiss_button")
+            ) {
+                Text("Mais tarde")
+            }
+        }
+    )
 }

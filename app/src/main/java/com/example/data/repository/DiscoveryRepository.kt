@@ -557,33 +557,61 @@ class DiscoveryRepository(
 
                 val openLibJob = async {
                     runCatching {
-                        val docsPrimary = openLibraryApi.searchWorks("$translatedQuery comic", limit = 10).docs
-                        val docsFallback = if (docsPrimary.none { it.coverId != null } && !franchiseHint.isNullOrBlank()) {
+                        val docsComic = openLibraryApi.searchWorks("$translatedQuery comic", limit = 10).docs
+                        val docsPlain = if (docsComic.count { it.coverId != null } < 2) {
+                            openLibraryApi.searchWorks(translatedQuery, limit = 10).docs
+                        } else emptyList()
+                        val combined = docsComic + docsPlain
+                        val docsFallback = if (combined.none { it.coverId != null } && !franchiseHint.isNullOrBlank()) {
                             openLibraryApi.searchWorks("$franchiseHint comic", limit = 8).docs
                         } else emptyList()
-                        (docsPrimary + docsFallback).mapNotNull { doc ->
-                            val cid = doc.coverId ?: return@mapNotNull null
-                            val url = "https://covers.openlibrary.org/b/id/$cid-L.jpg"
-                            CoverCandidate(
-                                id = "ol_$cid",
-                                title = doc.title.orEmpty(),
-                                subtitle = listOfNotNull(
-                                    doc.authorName?.firstOrNull(),
-                                    doc.firstPublishYear?.toString()
-                                ).joinToString(" • ").ifBlank { "Open Library" },
-                                imageUrl = url,
-                                source = "Open Library"
-                            )
-                        }
+
+                        val vol1Regex = Regex("""(?i)(?:\b(?:vol(?:ume)?\.?|book|tomo|tome|issue)\s*0*1\b|#\s*0*1\b|\b0*1\s*$)""")
+                        val normalizedSeries = translatedQuery.lowercase().trim()
+
+                        (combined + docsFallback)
+                            .distinctBy { it.coverId }
+                            .mapNotNull { doc ->
+                                val cid = doc.coverId ?: return@mapNotNull null
+                                val docTitle = doc.title.orEmpty()
+                                val docLower = docTitle.lowercase()
+                                val score = when {
+                                    docLower.contains(normalizedSeries) && vol1Regex.containsMatchIn(docTitle) -> 3
+                                    docLower == normalizedSeries -> 2
+                                    docLower.contains(normalizedSeries) -> 1
+                                    else -> 0
+                                }
+                                score to CoverCandidate(
+                                    id = "ol_$cid",
+                                    title = docTitle,
+                                    subtitle = listOfNotNull(
+                                        doc.authorName?.firstOrNull(),
+                                        doc.firstPublishYear?.toString()
+                                    ).joinToString(" • ").ifBlank { "Open Library" },
+                                    imageUrl = "https://covers.openlibrary.org/b/id/$cid-L.jpg",
+                                    source = "Open Library"
+                                )
+                            }
+                            .sortedByDescending { it.first }
+                            .map { it.second }
                     }.getOrDefault(emptyList())
                 }
 
                 val archiveJob = async {
                     runCatching {
-                        val docs = archiveApi.searchComics(
-                            query = "(${sanitizeSearchQuery(translatedQuery)}) AND mediatype:texts AND (collection:comics OR subject:comics)",
+                        val cleanTerm = sanitizeSearchQuery(translatedQuery)
+                        val primaryDocs = archiveApi.searchComics(
+                            query = "($cleanTerm) AND mediatype:texts AND (collection:comics OR subject:comics)",
                             rows = 6
                         ).response?.docs.orEmpty()
+                        val docs = if (primaryDocs.isNotEmpty()) {
+                            primaryDocs
+                        } else {
+                            archiveApi.searchComics(
+                                query = "title:($cleanTerm) AND mediatype:texts",
+                                rows = 5
+                            ).response?.docs.orEmpty()
+                        }
                         docs.mapNotNull { doc ->
                             val id = doc.identifier ?: return@mapNotNull null
                             CoverCandidate(
@@ -688,10 +716,14 @@ class DiscoveryRepository(
             "homem-aranha" to "spider-man",
             "homem aranha" to "spider-man",
             "homem de ferro" to "iron man",
+            "homem-formiga" to "ant-man",
+            "homem formiga" to "ant-man",
             "capitao america" to "captain america",
             "capitão américa" to "captain america",
             "quarteto fantastico" to "fantastic four",
             "quarteto fantástico" to "fantastic four",
+            "os 4 fantasticos" to "fantastic four",
+            "os 4 fantásticos" to "fantastic four",
             "vingadores" to "avengers",
             "guerras secretas" to "secret wars",
             "guerra civil" to "civil war",
@@ -699,6 +731,36 @@ class DiscoveryRepository(
             "mulher maravilha" to "wonder woman",
             "liga da justiça" to "justice league",
             "liga da justica" to "justice league",
+            "demolidor" to "daredevil",
+            "justiceiro" to "punisher",
+            "doutor estranho" to "doctor strange",
+            "pantera negra" to "black panther",
+            "lanterna verde" to "green lantern",
+            "arqueiro verde" to "green arrow",
+            "asa noturna" to "nightwing",
+            "coringa" to "joker",
+            "arlequina" to "harley quinn",
+            "jovens titãs" to "teen titans",
+            "jovens titas" to "teen titans",
+            "invencível" to "invincible",
+            "invencivel" to "invincible",
+            "guardiões da galáxia" to "guardians of the galaxy",
+            "guardioes da galaxia" to "guardians of the galaxy",
+            "motoqueiro fantasma" to "ghost rider",
+            "cavaleiro da lua" to "moon knight",
+            "cavaleiro das trevas" to "dark knight",
+            "velho logan" to "old man logan",
+            "surfista prateado" to "silver surfer",
+            "viúva negra" to "black widow",
+            "viuva negra" to "black widow",
+            "gavião arqueiro" to "hawkeye",
+            "gaviao arqueiro" to "hawkeye",
+            "feiticeira escarlate" to "scarlet witch",
+            "esquadrão suicida" to "suicide squad",
+            "esquadrao suicida" to "suicide squad",
+            "100 balas" to "100 bullets",
+            "tartarugas ninja" to "teenage mutant ninja turtles",
+            "juiz dredd" to "judge dredd",
             "super-herois" to "superhero",
             "super-heróis" to "superhero",
             "ficção científica" to "science fiction",

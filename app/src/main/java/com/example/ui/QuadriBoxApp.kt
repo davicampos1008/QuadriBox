@@ -40,9 +40,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -50,7 +52,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -71,6 +76,7 @@ import com.example.data.service.BackgroundImportService
 import com.example.data.service.BackgroundImportTask
 import com.example.ui.components.CloudComicActionSheet
 import com.example.ui.components.GlobalBackgroundImportBar
+import com.example.ui.components.UpdateAvailableAlertDialog
 import com.example.ui.components.UpdateCheckerSheet
 import com.example.ui.screens.ComicReaderScreen
 import com.example.ui.screens.DiscoverScreen
@@ -88,6 +94,7 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
@@ -226,7 +233,8 @@ fun QuadriBoxApp(
         }
     }
 
-    // GitHub Release Update Checker state
+    // GitHub Release Update Checker state + silent 5-second foreground polling
+    val lifecycleOwner = LocalLifecycleOwner.current
     val effectiveGithubRepo = remember(savedGithubRepo) {
         AppUpdateChecker.resolveEffectiveRepo(savedGithubRepo)
     }
@@ -234,6 +242,7 @@ fun QuadriBoxApp(
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var updateError by remember { mutableStateOf<String?>(null) }
+    var dismissedPromptVersionCode by rememberSaveable { mutableIntStateOf(0) }
 
     val runUpdateCheck: (String) -> Unit = { repo ->
         coroutineScope.launch {
@@ -250,11 +259,17 @@ fun QuadriBoxApp(
         }
     }
 
-    // Automatically check GitHub Releases on launch when repo is known (auto-embedded in GitHub APKs!)
-    LaunchedEffect(effectiveGithubRepo) {
-        if (effectiveGithubRepo.isNotBlank()) {
-            val res = AppUpdateChecker.checkForUpdate(context, effectiveGithubRepo)
-            res.onSuccess { info -> updateInfo = info }
+    // Ultra-lightweight silent check every 5s while app is in foreground (uses ETag 304 Not Modified — 0 bytes when unchanged)
+    LaunchedEffect(effectiveGithubRepo, lifecycleOwner) {
+        if (effectiveGithubRepo.isBlank()) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val fresh = AppUpdateChecker.checkVersionLightweight(context, effectiveGithubRepo)
+                if (fresh != null) {
+                    updateInfo = fresh
+                }
+                delay(5_000L)
+            }
         }
     }
 
@@ -312,9 +327,10 @@ fun QuadriBoxApp(
         }
     }
 
-    val notifyUseInstalledDriveApp: (String?) -> Unit = { _ ->
+    val notifyUseInstalledDriveApp: (String?) -> Unit = { reason ->
         driveViewModel.reportError(
-            "Dica: toque em \"Abrir App do Google Drive\" acima e use Compartilhar → QuadriBox em qualquer pasta ou HQ!"
+            reason?.takeIf { it.isNotBlank() }
+                ?: "Dica: toque em \"Abrir App do Google Drive\" acima e use Compartilhar → QuadriBox em qualquer pasta ou HQ!"
         )
     }
 
@@ -702,6 +718,29 @@ fun QuadriBoxApp(
                 }
             }
         }
+    }
+
+    // Automatic Update Alert Dialog whenever silent 5s poll detects a newer GitHub version (never interrupts reader)
+    val latestUpdate = updateInfo
+    if (latestUpdate != null &&
+        latestUpdate.hasUpdate &&
+        latestUpdate.remoteVersionCode > dismissedPromptVersionCode &&
+        !isReaderScreen &&
+        !showUpdateSheet
+    ) {
+        UpdateAvailableAlertDialog(
+            updateInfo = latestUpdate,
+            onUpdateNow = { targetUrl ->
+                dismissedPromptVersionCode = latestUpdate.remoteVersionCode
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))
+                runCatching { context.startActivity(intent) }.onFailure {
+                    Toast.makeText(context, "Não foi possível abrir o download no navegador.", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismissLater = {
+                dismissedPromptVersionCode = latestUpdate.remoteVersionCode
+            }
+        )
     }
 
     // GitHub Release Update Checker Sheet (Play-Policy compliant — opens GitHub Release in browser)

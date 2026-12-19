@@ -181,4 +181,77 @@ class ExampleUnitTest {
         assertTrue(ComicMetadataParser.isCompressedBundleName("Pack_Vingadores.rar"))
         assertFalse(ComicMetadataParser.isCompressedBundleName("Batman #01.cbz"))
     }
+
+    @Test
+    fun collectionFolderOrganizer_mergesLanguageTaggedAndSymbolVolumesAndPreservesTitleNumbers() {
+        val items = listOf(
+            // Language-tagged series from user screenshot
+            1L to "Thunderbolts 040 INGLÊS",
+            2L to "Thunderbolts 039 INGLÊS",
+            3L to "Thunderbolts 038 INGLÊS",
+            4L to "Thunderbolts 037 INGLÊS",
+            // Symbol-wrapped volumes starting from 0 (*, #, @, glued #)
+            5L to "Thunderbolts *000*",
+            6L to "Thunderbolts #001",
+            7L to "Thunderbolts @002",
+            8L to "Thunderbolts#003",
+            // Fixed number in title ("2099") must STAY while varying volume (#01/#02) is removed
+            9L to "Homem-Aranha 2099 #02",
+            10L to "Homem-Aranha 2099 #01",
+            // Fixed leading number ("100") must STAY while *01* / @02 are removed
+            11L to "100 Balas @02",
+            12L to "100 Balas *01*",
+            // Fixed middle number ("4") must STAY while 01 / 02 are removed
+            13L to "Os 4 Fantásticos 02",
+            14L to "Os 4 Fantásticos 01",
+            // Middle varying number removed cleanly
+            15L to "Guerra Civil 02 Especial",
+            16L to "Guerra Civil 01 Especial",
+            // Varying subtitles after issue number still group into one folder
+            17L to "Batman #02 - O Retorno",
+            18L to "Batman #01 - Ano Um"
+        )
+
+        val assignments = ComicMetadataParser.resolveCollectionFolderAssignments(items)
+
+        // All Thunderbolts variants merge into 1 clean folder "Thunderbolts" sorted 0, 1, 2, 3, 37, 38, 39, 40
+        val thunderboltsIds = (1L..8L).toList()
+        thunderboltsIds.forEach { id ->
+            assertEquals("Thunderbolts", assignments[id]?.folderName)
+        }
+        val sortedThunderboltsVols = thunderboltsIds
+            .map { assignments[it]!!.volumeNumber!! }
+            .sorted()
+        assertEquals(listOf(0, 1, 2, 3, 37, 38, 39, 40), sortedThunderboltsVols)
+
+        // Homem-Aranha 2099 keeps "2099" and strips #01/#02
+        assertEquals("Homem-Aranha 2099", assignments[9L]?.folderName)
+        assertEquals(2, assignments[9L]?.volumeNumber)
+        assertEquals("Homem-Aranha 2099", assignments[10L]?.folderName)
+        assertEquals(1, assignments[10L]?.volumeNumber)
+
+        // 100 Balas keeps "100" and strips *01*/@02
+        assertEquals("100 Balas", assignments[11L]?.folderName)
+        assertEquals(2, assignments[11L]?.volumeNumber)
+        assertEquals("100 Balas", assignments[12L]?.folderName)
+        assertEquals(1, assignments[12L]?.volumeNumber)
+
+        // Os 4 Fantásticos keeps "4" and strips 01/02
+        assertEquals("Os 4 Fantásticos", assignments[13L]?.folderName)
+        assertEquals(2, assignments[13L]?.volumeNumber)
+        assertEquals("Os 4 Fantásticos", assignments[14L]?.folderName)
+        assertEquals(1, assignments[14L]?.volumeNumber)
+
+        // Guerra Civil Especial strips only varying middle number 01/02
+        assertEquals("Guerra Civil Especial", assignments[15L]?.folderName)
+        assertEquals(2, assignments[15L]?.volumeNumber)
+        assertEquals("Guerra Civil Especial", assignments[16L]?.folderName)
+        assertEquals(1, assignments[16L]?.volumeNumber)
+
+        // Batman with varying subtitles merges into "Batman" with volumes 1, 2
+        assertEquals("Batman", assignments[17L]?.folderName)
+        assertEquals(2, assignments[17L]?.volumeNumber)
+        assertEquals("Batman", assignments[18L]?.folderName)
+        assertEquals(1, assignments[18L]?.volumeNumber)
+    }
 }

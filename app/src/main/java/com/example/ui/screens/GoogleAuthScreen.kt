@@ -36,9 +36,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,12 +55,17 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
 import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.AppUpdateInfo
 import com.example.data.remote.FirebaseAuthHelper
 import com.example.data.remote.GoogleSignInOutcome
+import com.example.ui.components.UpdateAvailableAlertDialog
 import com.example.ui.components.UpdateCheckerSheet
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -76,7 +83,8 @@ fun GoogleAuthScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var sha1CopiedFeedback by remember { mutableStateOf(false) }
 
-    // Allow checking GitHub releases directly from the auth screen
+    // Allow checking GitHub releases directly from the auth screen + silent 5-second auto-check
+    val lifecycleOwner = LocalLifecycleOwner.current
     var showUpdateSheet by remember { mutableStateOf(false) }
     var githubRepoInput by remember(savedGithubRepo) {
         mutableStateOf(AppUpdateChecker.resolveEffectiveRepo(savedGithubRepo))
@@ -84,6 +92,20 @@ fun GoogleAuthScreen(
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var updateError by remember { mutableStateOf<String?>(null) }
+    var dismissedPromptVersionCode by rememberSaveable { mutableIntStateOf(0) }
+
+    LaunchedEffect(githubRepoInput, lifecycleOwner) {
+        if (githubRepoInput.isBlank()) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val fresh = AppUpdateChecker.checkVersionLightweight(context, githubRepoInput)
+                if (fresh != null) {
+                    updateInfo = fresh
+                }
+                delay(5_000L)
+            }
+        }
+    }
 
     // Silent auto sign-in for returning users
     LaunchedEffect(firebaseReady) {
@@ -326,6 +348,24 @@ fun GoogleAuthScreen(
                 )
             }
         }
+    }
+
+    val latestUpdate = updateInfo
+    if (latestUpdate != null &&
+        latestUpdate.hasUpdate &&
+        latestUpdate.remoteVersionCode > dismissedPromptVersionCode &&
+        !showUpdateSheet
+    ) {
+        UpdateAvailableAlertDialog(
+            updateInfo = latestUpdate,
+            onUpdateNow = { targetUrl ->
+                dismissedPromptVersionCode = latestUpdate.remoteVersionCode
+                com.example.ui.components.openSafeHttpsInBrowser(context, targetUrl)
+            },
+            onDismissLater = {
+                dismissedPromptVersionCode = latestUpdate.remoteVersionCode
+            }
+        )
     }
 
     if (showUpdateSheet) {

@@ -24,9 +24,14 @@ object NetworkModule {
             .followRedirects(true)
             .followSslRedirects(true)
             .addInterceptor { chain ->
-                val request = chain.request().newBuilder()
-                    .header("User-Agent", "QuadriBox-Android/1.0")
-                    .build()
+                val original = chain.request()
+                val request = if (original.header("User-Agent").isNullOrBlank()) {
+                    original.newBuilder()
+                        .header("User-Agent", "QuadriBox-Android/1.0")
+                        .build()
+                } else {
+                    original
+                }
                 chain.proceed(request)
             }
             .build()

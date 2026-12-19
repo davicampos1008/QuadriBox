@@ -1,12 +1,15 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -69,6 +72,7 @@ import com.example.data.notifications.DownloadNotificationHelper
 import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.AppUpdateInfo
 import com.example.data.remote.FirestoreComicSyncRepository
+import com.example.data.remote.GoogleDriveAuthManager
 import com.example.data.remote.NetworkModule
 import com.example.data.repository.ComicRepository
 import com.example.data.service.BackgroundImportService
@@ -356,6 +360,49 @@ fun QuadriBoxApp(
         }
     }
 
+    val driveAuthConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        val activity = context.findHostActivity()
+        if (activity == null) {
+            driveViewModel.onDriveAuthorizationError("Não foi possível concluir a autorização do Drive.")
+            return@rememberLauncherForActivityResult
+        }
+        if (activityResult.resultCode == Activity.RESULT_OK) {
+            GoogleDriveAuthManager.handleAuthorizationResult(
+                activity = activity,
+                data = activityResult.data,
+                onAccessToken = { token -> driveViewModel.onDriveAccessTokenGranted(token) },
+                onError = { msg -> driveViewModel.onDriveAuthorizationError(msg) }
+            )
+        } else {
+            driveViewModel.onDriveAuthorizationError("Permissão do Google Drive cancelada.")
+        }
+    }
+
+    val connectGoogleDriveInApp: () -> Unit = {
+        val activity = context.findHostActivity()
+        if (activity == null) {
+            driveViewModel.onDriveAuthorizationError("Tela indisponível para solicitar permissão do Google Drive.")
+        } else {
+            driveViewModel.setAuthorizingDrive(true)
+            GoogleDriveAuthManager.requestDriveAuthorization(
+                activity = activity,
+                onAccessToken = { token -> driveViewModel.onDriveAccessTokenGranted(token) },
+                onNeedsUserConsent = { intentSender ->
+                    runCatching {
+                        driveAuthConsentLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+                    }.onFailure { err ->
+                        driveViewModel.onDriveAuthorizationError(
+                            err.localizedMessage ?: "Erro ao abrir tela de permissão do Google Drive."
+                        )
+                    }
+                },
+                onError = { msg -> driveViewModel.onDriveAuthorizationError(msg) }
+            )
+        }
+    }
+
     // SAF Multi-document picker (runs in BackgroundImportService with automatic ZIP/RAR unpacking!)
     val comicFilesPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -620,6 +667,7 @@ fun QuadriBoxApp(
                             composable(QuadriBoxRoutes.ROUTE_DRIVE) {
                                 DriveHubScreen(
                                     viewModel = driveViewModel,
+                                    onConnectGoogleDrive = connectGoogleDriveInApp,
                                     onOpenInstalledDriveApp = openInstalledGoogleDriveApp,
                                     onPickFromDriveDocuments = launchComicPicker,
                                     onPickFolderTree = { folderTreePicker.launch(null) },
@@ -817,4 +865,10 @@ fun QuadriBoxApp(
             onDismiss = { selectedCloudComic = null }
         )
     }
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
 }

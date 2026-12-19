@@ -1,18 +1,79 @@
 package com.example.data.remote
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.os.Build
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
 import java.security.MessageDigest
 
 /**
- * Utility for reading the installed APK's signing certificate fingerprint (SHA-256 / SHA-1)
- * so the GitHub update checker can verify signature compatibility across releases.
- * Note: Google Drive OAuth authorization was intentionally removed so users never hit
- * Google Cloud verification blocks (Error 403) — users simply open Drive to copy a folder link
- * or pick files via Android's built-in file picker.
+ * Handles in-app Google Drive OAuth2 authorization (via Google Play Services Identity AuthorizationClient)
+ * so users can authorize Drive directly inside QuadriBox to browse "Meu Drive" and "Compartilhados comigo"
+ * (folders & links shared by friends), plus reads the installed APK's signing fingerprint for update verification.
  */
 object GoogleDriveAuthManager {
+
+    private const val SCOPE_DRIVE_READONLY = "https://www.googleapis.com/auth/drive.readonly"
+
+    fun requestDriveAuthorization(
+        activity: Activity,
+        onAccessToken: (accessToken: String) -> Unit,
+        onNeedsUserConsent: (IntentSender) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val request = AuthorizationRequest.builder()
+            .setRequestedScopes(listOf(Scope(SCOPE_DRIVE_READONLY)))
+            .build()
+
+        Identity.getAuthorizationClient(activity)
+            .authorize(request)
+            .addOnSuccessListener { result ->
+                if (result.hasResolution()) {
+                    val pendingIntent = result.pendingIntent
+                    if (pendingIntent != null) {
+                        onNeedsUserConsent(pendingIntent.intentSender)
+                    } else {
+                        onError("Não foi possível abrir a tela de permissão do Google Drive.")
+                    }
+                } else {
+                    val token = result.accessToken
+                    if (!token.isNullOrBlank()) {
+                        onAccessToken(token)
+                    } else {
+                        onError("O Google não retornou o token de acesso do Drive. Tente novamente.")
+                    }
+                }
+            }
+            .addOnFailureListener { err ->
+                val detail = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Erro ao conectar ao Google Drive."
+                onError(detail)
+            }
+    }
+
+    fun handleAuthorizationResult(
+        activity: Activity,
+        data: Intent?,
+        onAccessToken: (accessToken: String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        runCatching {
+            val result = Identity.getAuthorizationClient(activity)
+                .getAuthorizationResultFromIntent(data)
+            val token = result.accessToken
+            if (!token.isNullOrBlank()) {
+                onAccessToken(token)
+            } else {
+                onError("Permissão do Google Drive não foi concluída.")
+            }
+        }.onFailure { err ->
+            onError(err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Permissão do Google Drive cancelada ou recusada.")
+        }
+    }
 
     /**
      * Reads the current installed APK's signing certificate fingerprint (SHA-1 or SHA-256).

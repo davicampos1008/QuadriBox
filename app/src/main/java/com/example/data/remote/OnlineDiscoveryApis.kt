@@ -166,32 +166,35 @@ interface GoogleDriveApi {
     suspend fun listComicFiles(
         @Header("Authorization") authorization: String,
         @Query("q") query: String,
-        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType,size,modifiedTime,thumbnailLink,parents)",
+        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType,size,modifiedTime,thumbnailLink,parents,resourceKey,shortcutDetails(targetId,targetMimeType,targetResourceKey))",
         @Query("orderBy") orderBy: String = "folder,name",
         @Query("pageSize") pageSize: Int = 200,
         @Query("pageToken") pageToken: String? = null,
         @Query("supportsAllDrives") supportsAllDrives: Boolean = true,
-        @Query("includeItemsFromAllDrives") includeItemsFromAllDrives: Boolean = true
+        @Query("includeItemsFromAllDrives") includeItemsFromAllDrives: Boolean = true,
+        @Header("X-Goog-Drive-Resource-Keys") resourceKeys: String? = null
     ): DriveFilesResponse
 
     @GET("drive/v3/files")
     suspend fun listFolders(
         @Header("Authorization") authorization: String,
         @Query("q") query: String,
-        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType,parents)",
+        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType,parents,resourceKey,shortcutDetails(targetId,targetMimeType,targetResourceKey))",
         @Query("orderBy") orderBy: String = "name",
         @Query("pageSize") pageSize: Int = 200,
         @Query("pageToken") pageToken: String? = null,
         @Query("supportsAllDrives") supportsAllDrives: Boolean = true,
-        @Query("includeItemsFromAllDrives") includeItemsFromAllDrives: Boolean = true
+        @Query("includeItemsFromAllDrives") includeItemsFromAllDrives: Boolean = true,
+        @Header("X-Goog-Drive-Resource-Keys") resourceKeys: String? = null
     ): DriveFilesResponse
 
     @GET("drive/v3/files/{fileId}")
     suspend fun getFileMetadata(
         @Header("Authorization") authorization: String,
         @Path("fileId") fileId: String,
-        @Query("fields") fields: String = "id,name,mimeType,size,modifiedTime,thumbnailLink,parents",
-        @Query("supportsAllDrives") supportsAllDrives: Boolean = true
+        @Query("fields") fields: String = "id,name,mimeType,size,modifiedTime,thumbnailLink,parents,resourceKey,shortcutDetails(targetId,targetMimeType,targetResourceKey)",
+        @Query("supportsAllDrives") supportsAllDrives: Boolean = true,
+        @Header("X-Goog-Drive-Resource-Keys") resourceKeys: String? = null
     ): DriveFileDto
 
     @retrofit2.http.POST("drive/v3/files")
@@ -228,6 +231,12 @@ data class DriveFilesResponse(
     val nextPageToken: String? = null
 )
 
+data class DriveShortcutDetailsDto(
+    val targetId: String? = null,
+    val targetMimeType: String? = null,
+    val targetResourceKey: String? = null
+)
+
 data class DriveFileDto(
     val id: String = "",
     val name: String = "",
@@ -235,13 +244,27 @@ data class DriveFileDto(
     val size: String? = null,
     val modifiedTime: String? = null,
     val thumbnailLink: String? = null,
-    val parents: List<String>? = null
+    val parents: List<String>? = null,
+    val resourceKey: String? = null,
+    val shortcutDetails: DriveShortcutDetailsDto? = null
 ) {
     val sizeBytes: Long
         get() = size?.toLongOrNull() ?: 0L
 
     val isFolder: Boolean
         get() = mimeType.equals("application/vnd.google-apps.folder", ignoreCase = true)
+
+    val isShortcut: Boolean
+        get() = mimeType.equals("application/vnd.google-apps.shortcut", ignoreCase = true)
+
+    val resolvedTargetId: String
+        get() = shortcutDetails?.targetId?.takeIf { it.isNotBlank() } ?: id
+
+    val resolvedMimeType: String?
+        get() = if (isShortcut) shortcutDetails?.targetMimeType ?: mimeType else mimeType
+
+    val isFolderOrFolderShortcut: Boolean
+        get() = isFolder || (isShortcut && shortcutDetails?.targetMimeType.equals("application/vnd.google-apps.folder", ignoreCase = true))
 }
 
 // --- Wikipedia MediaWiki API (PT-BR & EN for live Comic Campaign / Storyline Reading Orders) ---

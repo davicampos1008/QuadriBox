@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,6 +28,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,9 +38,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
@@ -242,7 +248,7 @@ fun LibraryRightSideMenuOverlay(
                                 )
                                 Text(
                                     text = if (hasHiddenPassword) {
-                                        "Protegida por senha • $hiddenCount oculto(s)"
+                                        "Protegida por senha • Acesso restrito"
                                     } else {
                                         "Cadastrar senha de acesso"
                                     },
@@ -705,10 +711,12 @@ fun HiddenFolderSheetDialog(
 ) {
     var selectedIds by remember(hiddenComics) { mutableStateOf<Set<Long>>(emptySet()) }
     var pendingDeleteTargets by remember { mutableStateOf<List<ComicEntity>>(emptyList()) }
+    var isGridView by remember { mutableStateOf(true) }
 
     val selectedComics = remember(hiddenComics, selectedIds) {
         hiddenComics.filter { it.id in selectedIds }
     }
+    val allSelected = hiddenComics.isNotEmpty() && selectedIds.size == hiddenComics.size
 
     Dialog(
         onDismissRequest = onCloseAndLock,
@@ -740,7 +748,7 @@ fun HiddenFolderSheetDialog(
                             .fillMaxWidth()
                             .padding(horizontal = 8.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         IconButton(
                             onClick = onCloseAndLock,
@@ -756,21 +764,48 @@ fun HiddenFolderSheetDialog(
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.tertiary
                         )
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = 4.dp)
+                        ) {
                             Text(
-                                text = "Pasta Oculta (${hiddenComics.size})",
+                                text = "Pasta Secreta (${hiddenComics.size})",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "Toque em uma HQ para ler ou marque para gerenciar",
+                                text = if (isGridView) "Grade • Toque para ler ou gerenciar" else "Lista • Toque para ler ou gerenciar",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                        }
+                        if (hiddenComics.isNotEmpty()) {
+                            IconButton(
+                                onClick = { isGridView = !isGridView },
+                                modifier = Modifier.testTag("hidden_folder_toggle_view_mode")
+                            ) {
+                                Icon(
+                                    imageVector = if (isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                                    contentDescription = if (isGridView) "Visualizar em lista" else "Visualizar em grade"
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    selectedIds = if (allSelected) emptySet() else hiddenComics.map { it.id }.toSet()
+                                },
+                                modifier = Modifier.testTag("hidden_folder_select_all_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SelectAll,
+                                    contentDescription = if (allSelected) "Desmarcar tudo" else "Selecionar tudo",
+                                    tint = if (allSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                         IconButton(
                             onClick = onChangePassword,
@@ -778,7 +813,7 @@ fun HiddenFolderSheetDialog(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Key,
-                                contentDescription = "Trocar senha da pasta oculta"
+                                contentDescription = "Trocar senha da pasta secreta"
                             )
                         }
                         TextButton(
@@ -823,100 +858,262 @@ fun HiddenFolderSheetDialog(
                         }
                     }
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(hiddenComics, key = { it.id }) { comic ->
-                            val isSelected = comic.id in selectedIds
-                            Surface(
-                                shape = MaterialTheme.shapes.medium,
-                                color = if (isSelected) {
-                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainer
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(
-                                        width = if (isSelected) 2.dp else 1.dp,
-                                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                                        shape = MaterialTheme.shapes.medium
-                                    )
-                                    .clip(MaterialTheme.shapes.medium)
-                                    .clickable { onOpenComic(comic) }
-                                    .testTag("hidden_comic_row_${comic.id}")
-                            ) {
-                                Row(
+                    if (isGridView) {
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(minSize = 152.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("hidden_folder_grid"),
+                            contentPadding = PaddingValues(16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            gridItems(hiddenComics, key = { it.id }) { comic ->
+                                val isSelected = comic.id in selectedIds
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainer
+                                    },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(start = 8.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        .border(
+                                            width = if (isSelected) 2.dp else 1.dp,
+                                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                            shape = MaterialTheme.shapes.medium
+                                        )
+                                        .clip(MaterialTheme.shapes.medium)
+                                        .clickable { onOpenComic(comic) }
+                                        .testTag("hidden_comic_grid_card_${comic.id}")
                                 ) {
-                                    IconButton(
-                                        onClick = {
-                                            selectedIds = if (isSelected) {
-                                                selectedIds - comic.id
-                                            } else {
-                                                selectedIds + comic.id
-                                            }
-                                        },
-                                        modifier = Modifier.testTag("hidden_comic_select_${comic.id}")
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                                            contentDescription = if (isSelected) "Desmarcar" else "Marcar",
-                                            tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = comic.title,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = buildString {
-                                                append(comic.format.uppercase())
-                                                if (!comic.isCloudOnly && comic.fileSizeBytes > 0L) {
-                                                    append(" • ")
-                                                    append(ComicMetadataParser.formatFileSize(comic.fileSizeBytes))
-                                                } else if (comic.isCloudOnly) {
-                                                    append(" • Nuvem")
+                                    Column {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .aspectRatio(0.68f)
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                        ) {
+                                            ComicArtworkCover(
+                                                comic = comic,
+                                                contentDescription = comic.title,
+                                                compact = true,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                            IconButton(
+                                                onClick = {
+                                                    selectedIds = if (isSelected) selectedIds - comic.id else selectedIds + comic.id
+                                                },
+                                                modifier = Modifier
+                                                    .align(Alignment.TopStart)
+                                                    .testTag("hidden_comic_select_${comic.id}")
+                                            ) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(50),
+                                                    color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.65f)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                                        contentDescription = if (isSelected) "Desmarcar" else "Marcar",
+                                                        tint = if (isSelected) MaterialTheme.colorScheme.primary else Color.White,
+                                                        modifier = Modifier.padding(4.dp).size(20.dp)
+                                                    )
                                                 }
-                                                if (comic.folderPath.isNotBlank()) {
-                                                    append(" • ")
-                                                    append(comic.folderPath)
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.9f),
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = comic.format.uppercase(),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = comic.title,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (comic.folderPath.isNotBlank()) {
+                                                Text(
+                                                    text = comic.folderPath,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 4.dp),
+                                            horizontalArrangement = Arrangement.SpaceEvenly,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            IconButton(
+                                                onClick = { onUnhideComics(listOf(comic)) },
+                                                modifier = Modifier.testTag("hidden_comic_unhide_${comic.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Visibility,
+                                                    contentDescription = "Desocultar ${comic.title}",
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { pendingDeleteTargets = listOf(comic) },
+                                                modifier = Modifier.testTag("hidden_comic_delete_${comic.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.DeleteForever,
+                                                    contentDescription = "Apagar ${comic.title}",
+                                                    tint = MaterialTheme.colorScheme.error
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("hidden_folder_list"),
+                            contentPadding = PaddingValues(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(hiddenComics, key = { it.id }) { comic ->
+                                val isSelected = comic.id in selectedIds
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainer
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(
+                                            width = if (isSelected) 2.dp else 1.dp,
+                                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                            shape = MaterialTheme.shapes.medium
+                                        )
+                                        .clip(MaterialTheme.shapes.medium)
+                                        .clickable { onOpenComic(comic) }
+                                        .testTag("hidden_comic_row_${comic.id}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 4.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        IconButton(
+                                            onClick = {
+                                                selectedIds = if (isSelected) {
+                                                    selectedIds - comic.id
+                                                } else {
+                                                    selectedIds + comic.id
                                                 }
                                             },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
+                                            modifier = Modifier.testTag("hidden_comic_select_${comic.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                                contentDescription = if (isSelected) "Desmarcar" else "Marcar",
+                                                tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
 
-                                    IconButton(
-                                        onClick = { onUnhideComics(listOf(comic)) },
-                                        modifier = Modifier.testTag("hidden_comic_unhide_${comic.id}")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Visibility,
-                                            contentDescription = "Restaurar para estante",
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .width(48.dp)
+                                                .height(68.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                        ) {
+                                            ComicArtworkCover(
+                                                comic = comic,
+                                                contentDescription = comic.title,
+                                                compact = true,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
+
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = comic.title,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = buildString {
+                                                    append(comic.format.uppercase())
+                                                    if (!comic.isCloudOnly && comic.fileSizeBytes > 0L) {
+                                                        append(" • ")
+                                                        append(ComicMetadataParser.formatFileSize(comic.fileSizeBytes))
+                                                    } else if (comic.isCloudOnly) {
+                                                        append(" • Nuvem")
+                                                    }
+                                                    if (comic.folderPath.isNotBlank()) {
+                                                        append(" • ")
+                                                        append(comic.folderPath)
+                                                    }
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+
+                                        IconButton(
+                                            onClick = { onUnhideComics(listOf(comic)) },
+                                            modifier = Modifier.testTag("hidden_comic_unhide_${comic.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Visibility,
+                                                contentDescription = "Desocultar ${comic.title}",
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+
+                                        IconButton(
+                                            onClick = { pendingDeleteTargets = listOf(comic) },
+                                            modifier = Modifier.testTag("hidden_comic_delete_${comic.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.DeleteForever,
+                                                contentDescription = "Apagar ${comic.title}",
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Batch action footer inside Hidden Folder
+                    // Batch action footer inside Secret Folder
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         tonalElevation = 6.dp

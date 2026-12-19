@@ -15,6 +15,8 @@ import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.NetworkModule
 import com.example.data.remote.ReleaseCandidate
 import com.example.data.repository.DiscoveryRepository
+import com.example.data.repository.DriveLinkAndHtmlParser
+import com.example.data.repository.DriveParsedItemKind
 import com.example.data.repository.TrailDiscoveryRepository
 import com.example.ui.components.isLikelyBrokenDriveArchiveThumb
 import com.example.ui.viewmodel.ComicFolderGroup
@@ -467,5 +469,121 @@ class ExampleUnitTest {
             campaignHint = "Guerras Secretas Marvel"
         )
         assertEquals(20L, matched?.id)
+    }
+
+    @Test
+    fun driveLinkParser_extractsAllFolderFileOpenAndDocVariantsWithResourceKeys() {
+        val mixedText = """
+            Pasta principal: https://drive.google.com/drive/u/0/folders/1AbCdEfGhIjKlMnOpQrSt?resourcekey=0-RkAbC123&usp=sharing
+            Pasta mobile: https://drive.google.com/drive/mobile/folders/1ZyXwVuTsRqPoNmLkJiHg
+            FolderView: https://drive.google.com/folderview?id=1MnOpQrStUvWxYz123456&usp=sharing
+            Open link: https://drive.google.com/open?id=1OpenIdAbCdEfGhIjKlMnO
+            Arquivo: https://drive.google.com/file/d/1FileIdAbCdEfGhIjKlMnO/view?usp=sharing
+            Lista de links: https://docs.google.com/document/d/1DocIdAbCdEfGhIjKlMnOp/edit
+            Direct HQ: https://example.com/hqs/Batman_01.cbz
+        """.trimIndent()
+
+        val bundle = DriveLinkAndHtmlParser.extractLinksFromText(mixedText)
+        assertEquals(3, bundle.driveFolders.size)
+        assertEquals("1AbCdEfGhIjKlMnOpQrSt", bundle.driveFolders[0].id)
+        assertEquals("0-RkAbC123", bundle.driveFolders[0].resourceKey)
+        assertEquals(1, bundle.driveOpenIds.size)
+        assertEquals("1OpenIdAbCdEfGhIjKlMnO", bundle.driveOpenIds[0].id)
+        assertEquals(1, bundle.driveFiles.size)
+        assertEquals("1FileIdAbCdEfGhIjKlMnO", bundle.driveFiles[0].id)
+        assertEquals(1, bundle.googleDocIds.size)
+        assertEquals(1, bundle.directComicUrls.size)
+    }
+
+    @Test
+    fun driveHtmlParser_decodesDriveIvdJsonWithFoldersFilesShortcutsAndLinkDocs() {
+        val rawJson = """
+            [[
+              ["1SubFolderId12345678",["1RootFolderId1234567"],"Cable","application/vnd.google-apps.folder",null,null,null,null,null,null,null,null,null,0],
+              ["1ComicFileId12345678",["1RootFolderId1234567"],"01.cbr","application/x-cbr",null,null,null,null,null,null,null,null,null,15400000],
+              ["1NoExtFileId12345678",["1RootFolderId1234567"],"02","application/octet-stream",null,null,null,null,null,null,null,null,null,12000000],
+              ["1ShortcutEntryId1234",["1RootFolderId1234567"],"Atalho Vingadores","application/vnd.google-apps.shortcut",null,null,null,null,null,null,null,null,null,0,["1TargetFolderId12345","application/vnd.google-apps.folder"]],
+              ["1LinksDocId123456789",["1RootFolderId1234567"],"Links Extras","application/vnd.google-apps.document",null,null,null,null,null,null,null,null,null,0]
+            ]]
+        """.trimIndent()
+        val escaped = rawJson
+            .replace("\"", "\\x22")
+            .replace("[", "\\x5b")
+            .replace("]", "\\x5d")
+            .replace("/", "\\x2f")
+        val html = """
+            <html><head><title>Minha Coleção - Google Drive</title></head>
+            <body><script>window['_DRIVE_ivd'] = '$escaped';</script></body></html>
+        """.trimIndent()
+
+        val parsed = DriveLinkAndHtmlParser.parseDriveFolderPageHtml(html, "1RootFolderId1234567")
+        assertTrue(parsed.usedStructuredJson)
+        assertEquals("Minha Coleção", parsed.folderTitle)
+        assertEquals(5, parsed.items.size)
+
+        val folder = parsed.items.first { it.id == "1SubFolderId12345678" }
+        assertEquals(DriveParsedItemKind.FOLDER, folder.kind)
+        assertEquals("Cable", folder.name)
+
+        val comicCbr = parsed.items.first { it.id == "1ComicFileId12345678" }
+        assertEquals(DriveParsedItemKind.FILE, comicCbr.kind)
+        assertEquals("CBR", comicCbr.format)
+
+        val comicNoExt = parsed.items.first { it.id == "1NoExtFileId12345678" }
+        assertEquals(DriveParsedItemKind.FILE, comicNoExt.kind)
+
+        val shortcutFolder = parsed.items.first { it.id == "1TargetFolderId12345" }
+        assertEquals(DriveParsedItemKind.FOLDER, shortcutFolder.kind)
+        assertEquals("Atalho Vingadores", shortcutFolder.name)
+
+        val linkDoc = parsed.items.first { it.id == "1LinksDocId123456789" }
+        assertEquals(DriveParsedItemKind.LINK_DOC, linkDoc.kind)
+    }
+
+    @Test
+    fun driveHtmlParser_parsesEmbeddedFolderViewWithOpenLinksNoExtensionFilesAndDocs() {
+        val html = """
+            <html><head><title>HQs Marvel - Google Drive</title></head><body>
+              <div id="entry-1FolderSubId12345678" class="flip-entry">
+                <a href="https://drive.google.com/drive/u/0/folders/1FolderSubId12345678?resourcekey=0-Rk99&amp;usp=drive_web">
+                  <div class="flip-entry-title">X-Men</div>
+                </a>
+              </div>
+              <div class="flip-entry" id="entry-1FileNoExtId12345678">
+                <a href="https://drive.google.com/file/d/1FileNoExtId12345678/view?usp=drive_web">
+                  <img src="https://ssl.gstatic.com/docs/doclist/images/icon_10_pdf_list.png" />
+                  <div class="flip-entry-title">01</div>
+                </a>
+              </div>
+              <div class="flip-entry" id="entry-1ShortcutOpen1234567">
+                <a href="https://drive.google.com/open?id=1ShortcutOpen1234567">
+                  <div class="flip-entry-title">Link Pasta DC</div>
+                </a>
+              </div>
+              <div class="flip-entry" id="entry-1LinksTxtFile1234567">
+                <a href="https://drive.google.com/file/d/1LinksTxtFile1234567/view">
+                  <div class="flip-entry-title">links_hqs.txt</div>
+                </a>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        val parsed = DriveLinkAndHtmlParser.parseEmbeddedFolderViewHtml(html, "1RootFolderId1234567")
+        assertEquals("HQs Marvel", parsed.folderTitle)
+        assertEquals(4, parsed.items.size)
+
+        val subFolder = parsed.items.first { it.id == "1FolderSubId12345678" }
+        assertEquals(DriveParsedItemKind.FOLDER, subFolder.kind)
+        assertEquals("0-Rk99", subFolder.resourceKey)
+
+        val pdfNoExt = parsed.items.first { it.id == "1FileNoExtId12345678" }
+        assertEquals(DriveParsedItemKind.FILE, pdfNoExt.kind)
+        assertEquals("PDF", pdfNoExt.format)
+
+        val openShortcut = parsed.items.first { it.id == "1ShortcutOpen1234567" }
+        assertEquals(DriveParsedItemKind.UNKNOWN_DRIVE_ID, openShortcut.kind)
+
+        val txtLinks = parsed.items.first { it.id == "1LinksTxtFile1234567" }
+        assertEquals(DriveParsedItemKind.LINK_TEXT_FILE, txtLinks.kind)
     }
 }

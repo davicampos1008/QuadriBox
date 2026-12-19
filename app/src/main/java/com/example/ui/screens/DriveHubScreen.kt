@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -78,11 +79,13 @@ import com.example.data.local.SaveDestination
 import com.example.ui.components.ActiveTransfersBanner
 import com.example.ui.components.ComicArtworkCover
 import com.example.ui.components.DownsampledDrawableBanner
+import com.example.ui.components.DriveInAppBrowserCard
 import com.example.ui.viewmodel.DriveViewModel
 
 @Composable
 fun DriveHubScreen(
     viewModel: DriveViewModel,
+    onConnectGoogleDrive: () -> Unit = {},
     onOpenInstalledDriveApp: () -> Unit = {},
     onPickFromDriveDocuments: () -> Unit,
     onPickFolderTree: () -> Unit,
@@ -185,14 +188,18 @@ fun DriveHubScreen(
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Text(
-                                        text = "GOOGLE DRIVE • SEM VERIFICAÇÃO BLOQUEADA",
+                                        text = "GOOGLE DRIVE • MEU DRIVE + COMPARTILHADOS COMIGO",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.secondary,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
                                 Text(
-                                    text = "Abra o Drive e copie o link da pasta",
+                                    text = if (uiState.isDriveConnected) {
+                                        "Drive conectado direto no app"
+                                    } else {
+                                        "Permita acesso ao Drive para puxar links de amigos"
+                                    },
                                     style = MaterialTheme.typography.titleLarge,
                                     color = Color.White
                                 )
@@ -201,31 +208,57 @@ fun DriveHubScreen(
 
                         Column(
                             modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "Sem pedir permissões sensíveis nem dar Erro 403 do Google! Toque abaixo para abrir o Google Drive, deixe a pasta em \"Qualquer pessoa com o link\" e toque em Copiar link (ou Compartilhar → QuadriBox). Depois cole o link logo abaixo para puxar todas as HQs automaticamente.",
+                                text = if (uiState.isDriveConnected) {
+                                    "Conta autorizada (${uiState.connectedDriveEmail ?: "Google Drive"}). Pastas de amigos em \"Compartilhados comigo\", atalhos e links privados colados abaixo agora funcionam automaticamente!"
+                                } else {
+                                    "Autorize sua conta Google Drive direto aqui para acessar pastas compartilhadas por amigos (\"Compartilhados comigo\"), atalhos e links privados sem erro de pasta vazia."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
-                            Button(
+                            if (!uiState.isDriveConnected) {
+                                Button(
+                                    onClick = onConnectGoogleDrive,
+                                    enabled = !uiState.isAuthorizingDrive,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(52.dp)
+                                        .testTag("drive_authorize_in_app_button")
+                                ) {
+                                    if (uiState.isAuthorizingDrive) {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Conectando Google Drive…", fontWeight = FontWeight.Bold)
+                                    } else {
+                                        Icon(Icons.Default.VerifiedUser, contentDescription = null)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Conectar e Permitir Google Drive", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+
+                            OutlinedButton(
                                 onClick = onOpenInstalledDriveApp,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.secondary,
-                                    contentColor = MaterialTheme.colorScheme.onSecondary
-                                ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(52.dp)
+                                    .height(48.dp)
                                     .testTag("drive_open_installed_app_button")
                             ) {
-                                Icon(Icons.Default.AddToDrive, contentDescription = null)
+                                Icon(Icons.Default.AddToDrive, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Abrir App do Google Drive",
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Text("Abrir App do Google Drive")
                             }
 
                             OutlinedButton(
@@ -245,6 +278,24 @@ fun DriveHubScreen(
                             }
                         }
                     }
+                }
+            }
+
+            if (uiState.isDriveConnected) {
+                item {
+                    DriveInAppBrowserCard(
+                        uiState = uiState,
+                        onSwitchRootTab = viewModel::switchDriveRootTab,
+                        onOpenFolder = viewModel::openDriveBrowserFolder,
+                        onNavigateUp = viewModel::navigateDriveBrowserUp,
+                        onNavigateBreadcrumb = viewModel::navigateDriveBreadcrumb,
+                        onSearchQueryChange = viewModel::onDriveSearchQueryChange,
+                        onRunSearch = viewModel::searchDriveBrowser,
+                        onRefresh = viewModel::refreshDriveBrowser,
+                        onCatalogFolder = viewModel::catalogDriveFolderInBackground,
+                        onCatalogFile = viewModel::catalogSingleDriveFileInBackground,
+                        onDisconnect = viewModel::disconnectDriveAccount
+                    )
                 }
             }
 

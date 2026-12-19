@@ -166,7 +166,7 @@ class LibraryViewModel(
         viewModelScope.launch {
             comicRepository.allComicsFlow
                 .map { list ->
-                    list.count { comic -> comic.coverPath.isNullOrBlank() }
+                    list.count { comic -> !comic.isHidden && comic.coverPath.isNullOrBlank() }
                 }
                 .distinctUntilChanged()
                 .debounce(1800L)
@@ -303,7 +303,13 @@ class LibraryViewModel(
     private val collectionBaseFlow = comicRepository.allComicsFlow
         .distinctUntilChanged()
         .map { rawComics ->
-            val hiddenComics = rawComics.filter { it.isHidden }
+            val hiddenComics = rawComics
+                .filter { it.isHidden }
+                .map { rawComic ->
+                    val folder = resolveFolderName(rawComic)
+                    val formatted = ComicMetadataParser.formatDisplayTitleForFolder(folder, rawComic.title)
+                    if (formatted != rawComic.title) rawComic.copy(title = formatted) else rawComic
+                }
             val visibleRawComics = rawComics.filter { !it.isHidden }
             val normalizedComics = ArrayList<ComicEntity>(visibleRawComics.size)
             val folderById = HashMap<Long, String>(visibleRawComics.size)
@@ -702,7 +708,7 @@ class LibraryViewModel(
             val res = comicRepository.importFromUriWithUnpack(uri, sourceLabel = "Arquivo Externo")
             res.onSuccess { count ->
                 val latest = comicRepository.allComicsFlow.first()
-                    .filter { !it.isCloudOnly }
+                    .filter { !it.isHidden && !it.isCloudOnly }
                     .maxByOrNull { it.addedAt }
                 if (latest != null) {
                     snackbarMessage.value = if (count > 1) {

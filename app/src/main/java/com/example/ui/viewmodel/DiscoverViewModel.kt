@@ -91,6 +91,7 @@ class DiscoverViewModel(
         comicRepository.driveAccessToken
     ) { state, offlineComics, transfers, settings, driveToken ->
         val idMap = offlineComics
+            .filter { !it.isHidden }
             .mapNotNull { comic -> comic.driveFileId?.let { it to comic.id } }
             .toMap()
         val downloadSites = BuiltInRepositories.downloadableSites + settings.customRepositories

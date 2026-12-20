@@ -391,6 +391,20 @@ class ReaderPreferences(private val context: Context) {
         context.quadriBoxDataStore.edit { it[Keys.LAST_READ_COMIC_ID] = comicId }
     }
 
+    suspend fun clearOrReplaceLastReadComicIdIfMatches(hiddenIds: Set<Long>, fallbackNonHiddenId: Long?) {
+        if (hiddenIds.isEmpty()) return
+        context.quadriBoxDataStore.edit { prefs ->
+            val current = prefs[Keys.LAST_READ_COMIC_ID]
+            if (current != null && current in hiddenIds) {
+                if (fallbackNonHiddenId != null && fallbackNonHiddenId > 0L) {
+                    prefs[Keys.LAST_READ_COMIC_ID] = fallbackNonHiddenId
+                } else {
+                    prefs.remove(Keys.LAST_READ_COMIC_ID)
+                }
+            }
+        }
+    }
+
     suspend fun markHomeShortcutPromptShown() {
         context.quadriBoxDataStore.edit { it[Keys.HOME_SHORTCUT_PROMPT_SHOWN] = true }
     }

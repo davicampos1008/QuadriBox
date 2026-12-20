@@ -7,12 +7,16 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -27,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.IntentCompat
@@ -63,6 +69,8 @@ class MainActivity : ComponentActivity() {
     private var incomingUri by mutableStateOf<Uri?>(null)
     private var incomingSharedLink by mutableStateOf<String?>(null)
     private var incomingOpenComicId by mutableStateOf<Long?>(null)
+    private var isWindowFocused by mutableStateOf(true)
+    private var isActivityPaused by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -151,50 +159,74 @@ class MainActivity : ComponentActivity() {
             }
 
             QuadriBoxTheme(darkTheme = settings.darkTheme) {
+                var isPrivateVaultActive by remember { mutableStateOf(false) }
+                LaunchedEffect(isPrivateVaultActive) {
+                    if (isPrivateVaultActive) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                }
+                val showPrivacyBlackout = isPrivateVaultActive && (!isWindowFocused || isActivityPaused)
                 val signedInUser = currentUser
                 val effectiveSettings = loadedSettings ?: initialSettings ?: ReaderSettings()
-                if (signedInUser == null) {
-                    GoogleAuthScreen(
-                        savedGithubRepo = effectiveSettings.githubUpdateRepo,
-                        onSaveGithubRepo = { repo ->
-                            scope.launch { readerPreferences.setGithubUpdateRepo(repo) }
-                        },
-                        onSignedIn = {
-                            currentUser = FirebaseAuthHelper.currentUserOrNull(applicationContext)
-                        }
-                    )
-                } else {
-                    key(signedInUser.uid) {
-                        QuadriBoxApp(
-                            currentUser = signedInUser,
-                            firestoreSyncRepository = app.firestoreSyncRepositoryOrNull,
-                            comicRepository = comicRepository,
-                            libraryViewModel = libraryViewModel,
-                            trailsViewModel = trailsViewModel,
-                            driveViewModel = driveViewModel,
-                            discoverViewModel = discoverViewModel,
-                            readerViewModel = readerViewModel,
-                            readerPreferences = readerPreferences,
-                            initialTabRoute = effectiveSettings.lastActiveTabRoute,
-                            darkTheme = effectiveSettings.darkTheme,
-                            androidExportFolderLabel = effectiveSettings.androidExportFolderLabel,
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (signedInUser == null) {
+                        GoogleAuthScreen(
                             savedGithubRepo = effectiveSettings.githubUpdateRepo,
-                            onToggleTheme = {
-                                scope.launch {
-                                    readerPreferences.setDarkTheme(!effectiveSettings.darkTheme)
-                                }
+                            onSaveGithubRepo = { repo ->
+                                scope.launch { readerPreferences.setGithubUpdateRepo(repo) }
                             },
-                            onSignOut = {
-                                scope.launch {
-                                    FirebaseAuthHelper.signOutSafely(this@MainActivity)
+                            onSignedIn = {
+                                currentUser = FirebaseAuthHelper.currentUserOrNull(applicationContext)
+                            }
+                        )
+                    } else {
+                        key(signedInUser.uid) {
+                            QuadriBoxApp(
+                                currentUser = signedInUser,
+                                firestoreSyncRepository = app.firestoreSyncRepositoryOrNull,
+                                comicRepository = comicRepository,
+                                libraryViewModel = libraryViewModel,
+                                trailsViewModel = trailsViewModel,
+                                driveViewModel = driveViewModel,
+                                discoverViewModel = discoverViewModel,
+                                readerViewModel = readerViewModel,
+                                readerPreferences = readerPreferences,
+                                initialTabRoute = effectiveSettings.lastActiveTabRoute,
+                                darkTheme = effectiveSettings.darkTheme,
+                                androidExportFolderLabel = effectiveSettings.androidExportFolderLabel,
+                                savedGithubRepo = effectiveSettings.githubUpdateRepo,
+                                onToggleTheme = {
+                                    scope.launch {
+                                        readerPreferences.setDarkTheme(!effectiveSettings.darkTheme)
+                                    }
+                                },
+                                onSignOut = {
+                                    scope.launch {
+                                        FirebaseAuthHelper.signOutSafely(this@MainActivity)
+                                    }
+                                },
+                                incomingFileUri = incomingUri,
+                                onConsumedIncomingUri = { incomingUri = null },
+                                incomingSharedLink = incomingSharedLink,
+                                onConsumedIncomingLink = { incomingSharedLink = null },
+                                incomingOpenComicId = incomingOpenComicId,
+                                onConsumedOpenComicId = { incomingOpenComicId = null },
+                                showPrivacyBlackout = showPrivacyBlackout,
+                                onPrivateVaultActiveChanged = { active ->
+                                    isPrivateVaultActive = active
                                 }
-                            },
-                            incomingFileUri = incomingUri,
-                            onConsumedIncomingUri = { incomingUri = null },
-                            incomingSharedLink = incomingSharedLink,
-                            onConsumedIncomingLink = { incomingSharedLink = null },
-                            incomingOpenComicId = incomingOpenComicId,
-                            onConsumedOpenComicId = { incomingOpenComicId = null }
+                            )
+                        }
+                    }
+
+                    if (showPrivacyBlackout) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black)
+                                .testTag("privacy_recents_blackout")
                         )
                     }
                 }
@@ -268,6 +300,21 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onPause() {
+        isActivityPaused = true
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isActivityPaused = false
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        isWindowFocused = hasFocus
     }
 
     override fun onNewIntent(intent: Intent) {

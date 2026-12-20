@@ -144,12 +144,68 @@ object LastSectionSnapshotStore {
     @Volatile
     private var inMemorySnapshot: LastSectionSnapshot? = null
 
+    @Volatile
+    private var warmUpStarted = false
+
     fun snapshotFile(context: Context): File = File(context.filesDir, SNAPSHOT_FILE_NAME)
+
+    /**
+     * Starts loading the compact (<25 KB) offline snapshot on a background IO thread immediately
+     * during Application.onCreate() so it is already in memory when MainActivity builds Frame 1.
+     */
+    fun warmUpAsync(context: Context) {
+        if (inMemorySnapshot != null || warmUpStarted) return
+        warmUpStarted = true
+        val appCtx = context.applicationContext
+        Thread(
+            {
+                runCatching { readCachedOrLoad(appCtx) }
+            },
+            "quadribox-snapshot-warmup"
+        ).apply {
+            priority = Thread.MAX_PRIORITY
+            isDaemon = true
+            start()
+        }
+    }
 
     /**
      * Zero-IO in-memory lookup safe to call on the Main Thread during Activity creation.
      */
     fun peekInMemory(): LastSectionSnapshot? = inMemorySnapshot
+
+    /**
+     * Immediately removes any newly hidden comic IDs from both the in-memory snapshot and the
+     * persisted offline snapshot file so hidden titles can never flash on next launch.
+     */
+    fun purgeHiddenIds(context: Context?, hiddenIds: Set<Long>) {
+        if (hiddenIds.isEmpty()) return
+        val current = inMemorySnapshot
+        if (current != null) {
+            val cleanedComics = current.comics.filterNot { it.id in hiddenIds }
+            val nextContinue = current.continueReadingComicId?.takeIf { it !in hiddenIds }
+            val updated = current.copy(
+                savedAtMs = System.currentTimeMillis(),
+                continueReadingComicId = nextContinue,
+                comics = cleanedComics,
+                totalCatalogCount = (current.totalCatalogCount - (current.comics.size - cleanedComics.size)).coerceAtLeast(cleanedComics.size)
+            )
+            inMemorySnapshot = updated
+            if (context != null) {
+                writeAtomic(context.applicationContext, updated)
+            }
+        } else if (context != null) {
+            val loaded = readCachedOrLoad(context.applicationContext) ?: return
+            val cleanedComics = loaded.comics.filterNot { it.id in hiddenIds }
+            val nextContinue = loaded.continueReadingComicId?.takeIf { it !in hiddenIds }
+            val updated = loaded.copy(
+                savedAtMs = System.currentTimeMillis(),
+                continueReadingComicId = nextContinue,
+                comics = cleanedComics
+            )
+            writeAtomic(context.applicationContext, updated)
+        }
+    }
 
     fun readCachedOrLoad(context: Context): LastSectionSnapshot? {
         inMemorySnapshot?.let { return it }
@@ -186,8 +242,8 @@ object LastSectionSnapshotStore {
     }
 
     /**
-     * Picks the smallest high-value subset of comics needed to render the user's last opened
-     * shelf section immediately offline without serializing thousands of off-screen rows.
+     * Picks the smallest high-value subset of NON-HIDDEN comics needed to render the user's last
+     * opened shelf section immediately offline without serializing thousands of off-screen rows.
      */
     fun selectCompactSnapshotComics(
         allComics: List<ComicEntity>,
@@ -195,14 +251,15 @@ object LastSectionSnapshotStore {
         continueReadingComic: ComicEntity?,
         maxCount: Int = LastSectionSnapshot.MAX_SNAPSHOT_COMICS
     ): List<SnapshotComicItem> {
-        if (allComics.isEmpty() || maxCount <= 0) return emptyList()
-        if (allComics.size <= maxCount) {
-            return allComics.map { SnapshotComicItem.fromComicEntity(it) }
+        val visibleComics = allComics.filterNot { it.isHidden }
+        if (visibleComics.isEmpty() || maxCount <= 0) return emptyList()
+        if (visibleComics.size <= maxCount) {
+            return visibleComics.map { SnapshotComicItem.fromComicEntity(it) }
         }
 
         val picked = LinkedHashMap<Long, ComicEntity>(maxCount)
         fun addIfRoom(comic: ComicEntity?) {
-            if (comic != null && picked.size < maxCount) {
+            if (comic != null && !comic.isHidden && picked.size < maxCount) {
                 picked.putIfAbsent(comic.id, comic)
             }
         }
@@ -214,14 +271,14 @@ object LastSectionSnapshotStore {
         }
         // Prioritize offline downloaded comics so offline reading works instantly on cold start
         if (picked.size < maxCount) {
-            for (comic in allComics) {
+            for (comic in visibleComics) {
                 if (picked.size >= maxCount) break
                 if (!comic.isCloudOnly) addIfRoom(comic)
             }
         }
         // Fill remaining slots with most recently read or added items
         if (picked.size < maxCount) {
-            for (comic in allComics) {
+            for (comic in visibleComics) {
                 if (picked.size >= maxCount) break
                 addIfRoom(comic)
             }

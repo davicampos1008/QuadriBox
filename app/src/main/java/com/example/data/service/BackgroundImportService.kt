@@ -34,14 +34,17 @@ data class BackgroundJobProgress(
     val statusText: String,
     val progress: Float, // 0f..1f or -1f indeterminate
     val isActive: Boolean = true,
-    val queuedCount: Int = 0
+    val queuedCount: Int = 0,
+    val isPrivate: Boolean = false,
+    val comicId: Long? = null
 )
 
 data class BackgroundJobOutcome(
     val message: String,
     val isError: Boolean,
     val readyComicId: Long? = null,
-    val readyComicTitle: String? = null
+    val readyComicTitle: String? = null,
+    val isPrivate: Boolean = false
 )
 
 sealed interface BackgroundImportTask {
@@ -75,7 +78,8 @@ sealed interface BackgroundImportTask {
         val comicId: Long,
         val comicTitle: String,
         val openWhenReady: Boolean = true,
-        override val label: String = "Preparando \"$comicTitle\""
+        val isPrivate: Boolean = false,
+        override val label: String = if (isPrivate) "QuadriBox" else "Preparando \"$comicTitle\""
     ) : BackgroundImportTask
 
     data class DownloadVisitedSiteUrl(
@@ -144,14 +148,20 @@ class BackgroundImportService : Service() {
             while (true) {
                 val task = pendingQueue.poll() ?: break
                 val jobId = "bg_${System.currentTimeMillis()}"
+                val taskIsPrivate = task is BackgroundImportTask.DownloadOrUnpackCloudComic && task.isPrivate
+                val taskComicId = (task as? BackgroundImportTask.DownloadOrUnpackCloudComic)?.comicId
                 val updateStatus: (String, String, Float) -> Unit = { title, status, pct ->
+                    val safeTitle = if (taskIsPrivate) "QuadriBox" else title
+                    val safeStatus = if (taskIsPrivate) "Sincronizando dados…" else status
                     val state = BackgroundJobProgress(
                         jobId = jobId,
-                        title = title,
-                        statusText = status,
+                        title = safeTitle,
+                        statusText = safeStatus,
                         progress = pct,
                         isActive = true,
-                        queuedCount = pendingQueue.size
+                        queuedCount = pendingQueue.size,
+                        isPrivate = taskIsPrivate,
+                        comicId = taskComicId
                     )
                     _progress.value = state
                     val now = System.currentTimeMillis()
@@ -272,34 +282,44 @@ class BackgroundImportService : Service() {
                             }
 
                             is BackgroundImportTask.DownloadOrUnpackCloudComic -> {
+                                val isHiddenNow = task.isPrivate || (repo.getComic(task.comicId)?.isHidden == true)
                                 val res = repo.materializeCloudComicOnDemand(
                                     comicId = task.comicId,
                                     onProgress = { status, pct ->
-                                        updateStatus(task.comicTitle, status, pct)
+                                        if (isHiddenNow) {
+                                            updateStatus("QuadriBox", "Sincronizando dados…", pct)
+                                        } else {
+                                            updateStatus(task.comicTitle, status, pct)
+                                        }
                                     }
                                 )
+                                val stillHidden = isHiddenNow || (repo.getComic(task.comicId)?.isHidden == true)
                                 res.onSuccess { materialized ->
-                                    emitOutcome(
-                                        message = materialized.summary,
-                                        isError = false,
-                                        readyComicId = materialized.primaryComicId,
-                                        readyComicTitle = task.comicTitle
-                                    )
-                                    DownloadNotificationHelper.notifyComicDownloaded(
-                                        context = applicationContext,
-                                        title = task.comicTitle,
-                                        folderSummary = materialized.summary,
-                                        comicId = materialized.primaryComicId
-                                    )
+                                    if (!stillHidden) {
+                                        emitOutcome(
+                                            message = materialized.summary,
+                                            isError = false,
+                                            readyComicId = materialized.primaryComicId,
+                                            readyComicTitle = task.comicTitle
+                                        )
+                                        DownloadNotificationHelper.notifyComicDownloaded(
+                                            context = applicationContext,
+                                            title = task.comicTitle,
+                                            folderSummary = materialized.summary,
+                                            comicId = materialized.primaryComicId
+                                        )
+                                    }
                                 }.onFailure { err ->
-                                    val msg = err.message ?: "Erro ao baixar ou descompactar esta HQ."
-                                    emitOutcome(msg, isError = true)
-                                    DownloadNotificationHelper.notifyImportCompleted(
-                                        applicationContext,
-                                        "Erro ao preparar HQ",
-                                        msg,
-                                        isError = true
-                                    )
+                                    if (!stillHidden) {
+                                        val msg = err.message ?: "Erro ao baixar ou descompactar esta HQ."
+                                        emitOutcome(msg, isError = true)
+                                        DownloadNotificationHelper.notifyImportCompleted(
+                                            applicationContext,
+                                            "Erro ao preparar HQ",
+                                            msg,
+                                            isError = true
+                                        )
+                                    }
                                 }
                             }
 
@@ -509,18 +529,36 @@ class BackgroundImportService : Service() {
                                 )
                             }
                             is BackgroundImportTask.DownloadOrUnpackCloudComic -> {
+                                val isHiddenNow = task.isPrivate || (repo.getComic(task.comicId)?.isHidden == true)
                                 repo.materializeCloudComicOnDemand(task.comicId) { status, pct ->
-                                    _progress.value = BackgroundJobProgress(jobId, task.comicTitle, status, pct, true, pendingQueue.size)
-                                }.onSuccess {
-                                    _outcomes.tryEmit(
-                                        BackgroundJobOutcome(
-                                            message = it.summary,
-                                            isError = false,
-                                            readyComicId = it.primaryComicId,
-                                            readyComicTitle = task.comicTitle
-                                        )
+                                    _progress.value = BackgroundJobProgress(
+                                        jobId = jobId,
+                                        title = if (isHiddenNow) "QuadriBox" else task.comicTitle,
+                                        statusText = if (isHiddenNow) "Sincronizando dados…" else status,
+                                        progress = pct,
+                                        isActive = true,
+                                        queuedCount = pendingQueue.size,
+                                        isPrivate = isHiddenNow,
+                                        comicId = task.comicId
                                     )
-                                }.onFailure { _outcomes.tryEmit(BackgroundJobOutcome(it.message ?: "Erro ao preparar HQ.", true)) }
+                                }.onSuccess {
+                                    val stillHidden = isHiddenNow || (repo.getComic(task.comicId)?.isHidden == true)
+                                    if (!stillHidden) {
+                                        _outcomes.tryEmit(
+                                            BackgroundJobOutcome(
+                                                message = it.summary,
+                                                isError = false,
+                                                readyComicId = it.primaryComicId,
+                                                readyComicTitle = task.comicTitle,
+                                                isPrivate = false
+                                            )
+                                        )
+                                    }
+                                }.onFailure {
+                                    if (!isHiddenNow) {
+                                        _outcomes.tryEmit(BackgroundJobOutcome(it.message ?: "Erro ao preparar HQ.", true))
+                                    }
+                                }
                             }
                             is BackgroundImportTask.DownloadVisitedSiteUrl -> {
                                 repo.downloadFromVisitedSite(task.request) { status, pct ->
@@ -556,19 +594,23 @@ class BackgroundImportService : Service() {
             if (tasks.isEmpty()) return
             pendingQueue.addAll(tasks)
             val first = tasks.first()
+            val isPrivateTask = first is BackgroundImportTask.DownloadOrUnpackCloudComic && first.isPrivate
+            val comicId = (first as? BackgroundImportTask.DownloadOrUnpackCloudComic)?.comicId
             val currentProgress = _progress.value
             if (currentProgress == null) {
                 _progress.value = BackgroundJobProgress(
                     jobId = "queued_${System.currentTimeMillis()}",
-                    title = first.label,
-                    statusText = if (tasks.size > 1) {
-                        "Preparando download (${tasks.size} HQs na fila)…"
-                    } else {
-                        "Preparando importação em segundo plano…"
+                    title = if (isPrivateTask) "QuadriBox" else first.label,
+                    statusText = when {
+                        isPrivateTask -> "Sincronizando dados…"
+                        tasks.size > 1 -> "Preparando download (${tasks.size} HQs na fila)…"
+                        else -> "Preparando importação em segundo plano…"
                     },
                     progress = -1f,
                     isActive = true,
-                    queuedCount = (pendingQueue.size - 1).coerceAtLeast(0)
+                    queuedCount = (pendingQueue.size - 1).coerceAtLeast(0),
+                    isPrivate = isPrivateTask,
+                    comicId = comicId
                 )
             } else {
                 _progress.value = currentProgress.copy(queuedCount = pendingQueue.size)
@@ -579,6 +621,25 @@ class BackgroundImportService : Service() {
             }.onFailure {
                 runCatching { context.applicationContext.startService(intent) }
                     .onFailure { runQueueInFallbackScope(context) }
+            }
+        }
+
+        /**
+         * Immediately masks any active foreground progress banner/notification referencing a newly
+         * hidden comic ID and clears any completed download notifications from Android's shade.
+         */
+        fun dismissHiddenTraces(context: Context?, hiddenIds: Set<Long>) {
+            if (hiddenIds.isEmpty()) return
+            val current = _progress.value
+            if (current != null && current.comicId != null && current.comicId in hiddenIds) {
+                _progress.value = current.copy(
+                    title = "QuadriBox",
+                    statusText = "Sincronizando dados…",
+                    isPrivate = true
+                )
+            }
+            if (context != null) {
+                DownloadNotificationHelper.cancelAllDownloadNotifications(context)
             }
         }
 

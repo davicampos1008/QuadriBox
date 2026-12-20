@@ -147,7 +147,8 @@ fun LibraryScreen(
     onDownloadFolderOffline: (folderName: String, comics: List<ComicEntity>) -> Unit = { _, _ -> },
     onPickComicFiles: () -> Unit,
     onGoToDriveTab: () -> Unit,
-    onGoToDiscoverTab: (String?) -> Unit
+    onGoToDiscoverTab: (String?) -> Unit,
+    showPrivacyBlackout: Boolean = false
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -1023,9 +1024,11 @@ fun LibraryScreen(
         HiddenFolderSheetDialog(
             hiddenComics = uiState.hiddenComics,
             hiddenFolderNodes = uiState.hiddenFolderNodes,
+            lastReadHiddenComicOverride = uiState.hiddenContinueReadingComic,
+            showPrivacyBlackout = showPrivacyBlackout,
             onOpenComic = { comic ->
-                viewModel.lockHiddenFolder()
                 onOpenComic(comic)
+                viewModel.lockHiddenFolder()
             },
             onUnhideComics = viewModel::unhideComics,
             onDeleteFromAppAndFirebase = viewModel::deleteHiddenComicsFromAppAndFirebase,

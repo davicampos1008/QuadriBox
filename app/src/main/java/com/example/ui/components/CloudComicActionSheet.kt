@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,14 +32,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogWindowProvider
 import coil.compose.AsyncImage
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicEntity
@@ -52,6 +57,7 @@ import com.example.data.local.ComicEntity
 @Composable
 fun CloudComicActionSheet(
     comic: ComicEntity,
+    showPrivacyBlackout: Boolean = false,
     onReadOnlineNow: () -> Unit,
     onDownloadAndOpen: () -> Unit,
     onDismiss: () -> Unit
@@ -65,8 +71,27 @@ fun CloudComicActionSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface
+        containerColor = if (comic.isHidden && showPrivacyBlackout) Color.Black else MaterialTheme.colorScheme.surface
     ) {
+        if (comic.isHidden) {
+            val view = LocalView.current
+            DisposableEffect(view) {
+                val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+                dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                onDispose {
+                    dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
+        if (comic.isHidden && showPrivacyBlackout) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(320.dp)
+                    .background(Color.Black)
+            )
+            return@ModalBottomSheet
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()

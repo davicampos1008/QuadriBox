@@ -176,4 +176,23 @@ object DownloadNotificationHelper {
             notificationId = DOWNLOAD_COMPLETED_NOTIFICATION_ID
         )
     }
+
+    /**
+     * Immediately removes all QuadriBox download/import completion notifications from the Android
+     * notification shade so hiding a comic or folder leaves zero visible traces.
+     */
+    fun cancelAllDownloadNotifications(context: Context) {
+        runCatching {
+            val nmCompat = NotificationManagerCompat.from(context)
+            nmCompat.cancel(DOWNLOAD_COMPLETED_NOTIFICATION_ID)
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (manager != null) {
+                for (active in manager.activeNotifications) {
+                    if (active.id != FOREGROUND_IMPORT_NOTIFICATION_ID) {
+                        manager.cancel(active.tag, active.id)
+                    }
+                }
+            }
+        }
+    }
 }

@@ -40,12 +40,14 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -56,6 +58,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -94,6 +97,7 @@ import com.example.ui.viewmodel.DiscoverViewModel
 import com.example.ui.viewmodel.DriveViewModel
 import com.example.ui.viewmodel.LibraryViewModel
 import com.example.ui.viewmodel.OnlineStreamRequest
+import com.example.ui.viewmodel.ReaderLoadState
 import com.example.ui.viewmodel.ReaderViewModel
 import com.example.ui.viewmodel.TrailsViewModel
 import com.google.firebase.auth.FirebaseUser
@@ -104,6 +108,8 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 object QuadriBoxRoutes {
@@ -179,7 +185,9 @@ fun QuadriBoxApp(
     incomingSharedLink: String?,
     onConsumedIncomingLink: () -> Unit,
     incomingOpenComicId: Long? = null,
-    onConsumedOpenComicId: () -> Unit = {}
+    onConsumedOpenComicId: () -> Unit = {},
+    showPrivacyBlackout: Boolean = false,
+    onPrivateVaultActiveChanged: (Boolean) -> Unit = {}
 ) {
     val resolvedStartDestination = remember {
         initialTabRoute.takeIf { route -> topDestinations.any { it.route == route } }
@@ -200,10 +208,50 @@ fun QuadriBoxApp(
     }
 
     val backgroundProgress by BackgroundImportService.progress.collectAsStateWithLifecycle()
+    val isHiddenFolderUnlocked by remember(libraryViewModel) {
+        libraryViewModel.uiState.map { it.isHiddenFolderUnlocked }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val hiddenComicIds by remember(libraryViewModel) {
+        libraryViewModel.uiState.map { state -> state.hiddenComics.map { it.id }.toSet() }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = emptySet())
+    val readerState by readerViewModel.state.collectAsStateWithLifecycle()
 
     var pendingDiscoverQuery by remember { mutableStateOf<String?>(null) }
     var selectedCloudComic by remember { mutableStateOf<ComicEntity?>(null) }
     var completedDownloadPrompt by remember { mutableStateOf<DownloadCompletedPrompt?>(null) }
+    var openingHiddenComic by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isReaderScreen) {
+        if (!isReaderScreen) {
+            openingHiddenComic = false
+        }
+    }
+
+    // Immediately wipe any in-app banners or open sheets if their comic was just moved to the hidden folder
+    LaunchedEffect(hiddenComicIds) {
+        if (hiddenComicIds.isNotEmpty()) {
+            val promptId = completedDownloadPrompt?.comicId
+            if (promptId != null && promptId in hiddenComicIds) {
+                completedDownloadPrompt = null
+            }
+            val cloudId = selectedCloudComic?.id
+            if (cloudId != null && cloudId in hiddenComicIds && !isHiddenFolderUnlocked && !openingHiddenComic) {
+                selectedCloudComic = null
+            }
+        }
+    }
+
+    val isReadingHiddenComic = isReaderScreen && (
+        openingHiddenComic ||
+            ((readerState as? ReaderLoadState.Ready)?.isPrivateHiddenComic == true)
+        )
+    val isPrivateVaultActive = isHiddenFolderUnlocked ||
+        selectedCloudComic?.isHidden == true ||
+        isReadingHiddenComic
+
+    LaunchedEffect(isPrivateVaultActive) {
+        onPrivateVaultActiveChanged(isPrivateVaultActive)
+    }
 
     // Real-time, silent Firebase Firestore bidirectional sync (runs strictly while authenticated via key(uid))
     // 1. Pulls any comics present in Firebase that are missing locally on every launch & in real time (silently, zero UI lag).
@@ -213,8 +261,8 @@ fun QuadriBoxApp(
             libraryViewModel.setCloudSyncStatus("Modo offline • sincronização indisponível")
             return@LaunchedEffect
         }
-        // Let Frame 1 render from local snapshot / Room before background cloud work begins
-        delay(600L)
+        // Let the home screen render instantaneously from the compact offline snapshot + Room before background cloud work begins
+        delay(1_800L)
         launch(Dispatchers.IO) {
             runCatching { firestoreSyncRepository.upsertUserProfile(currentUser) }
         }
@@ -407,11 +455,52 @@ fun QuadriBoxApp(
         }
     }
 
-    // Listen to background completions: NEVER auto-open the reader; show top Abrir/Não prompt instead
+    // Auto-lock and return cleanly to the Home screen (Estante) when leaving the app strictly while
+    // inside the Hidden Folder or reading a hidden comic. All other screens remain untouched.
+    val latestIsPrivateVaultActive by rememberUpdatedState(isPrivateVaultActive)
+    val latestIsReaderScreen by rememberUpdatedState(isReaderScreen)
+    val latestCurrentRoute by rememberUpdatedState(currentRoute)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && latestIsPrivateVaultActive) {
+                libraryViewModel.lockHiddenFolder()
+                if (selectedCloudComic?.isHidden == true) {
+                    selectedCloudComic = null
+                }
+                if (latestIsReaderScreen) {
+                    readerViewModel.clearActiveComicForPrivacy()
+                }
+                openingHiddenComic = false
+                if (latestCurrentRoute != QuadriBoxRoutes.ROUTE_LIBRARY) {
+                    val popped = navController.popBackStack(
+                        route = QuadriBoxRoutes.ROUTE_LIBRARY,
+                        inclusive = false
+                    )
+                    if (!popped) {
+                        navController.navigate(QuadriBoxRoutes.ROUTE_LIBRARY) {
+                            popUpTo(navController.graph.findStartDestination().id) {
+                                inclusive = true
+                            }
+                            launchSingleTop = true
+                        }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Listen to background completions: NEVER auto-open the reader; NEVER leak private/hidden comic downloads
     LaunchedEffect(Unit) {
         BackgroundImportService.outcomes.collect { outcome ->
+            if (outcome.isPrivate) return@collect
             val readyId = outcome.readyComicId
             if (readyId != null && !outcome.isError) {
+                val comic = runCatching { comicRepository.getComic(readyId) }.getOrNull()
+                if (comic?.isHidden == true) return@collect
                 val title = outcome.readyComicTitle?.takeIf { it.isNotBlank() } ?: "HQ pronta para ler"
                 completedDownloadPrompt = DownloadCompletedPrompt(
                     comicId = readyId,
@@ -429,11 +518,15 @@ fun QuadriBoxApp(
     }
 
     // Only open a downloaded comic automatically if the user explicitly tapped "Abrir" in Android notification
+    // AND the comic is NOT hidden behind the password-protected vault.
     LaunchedEffect(incomingOpenComicId) {
         val targetId = incomingOpenComicId ?: return@LaunchedEffect
         if (targetId > 0L) {
-            completedDownloadPrompt = null
-            navController.navigate(QuadriBoxRoutes.readerRoute(targetId))
+            val comic = runCatching { comicRepository.getComic(targetId) }.getOrNull()
+            if (comic != null && !comic.isHidden) {
+                completedDownloadPrompt = null
+                navController.navigate(QuadriBoxRoutes.readerRoute(targetId))
+            }
         }
         onConsumedOpenComicId()
     }
@@ -565,6 +658,7 @@ fun QuadriBoxApp(
                 Toast.LENGTH_LONG
             ).show()
         } else {
+            openingHiddenComic = request.isPrivateHidden
             readerViewModel.openOnlineStream(request, autoStartBackgroundDownload = autoBgDownload)
             navController.navigate(QuadriBoxRoutes.ROUTE_ONLINE_READER)
         }
@@ -573,11 +667,17 @@ fun QuadriBoxApp(
     // Unified handler for tapping ANY comic (offline opens directly even without internet; cloud-only requires connection)
     val openComicOrCloud: (ComicEntity) -> Unit = { comic ->
         if (!comic.isCloudOnly) {
+            openingHiddenComic = comic.isHidden
             navController.navigate(QuadriBoxRoutes.readerRoute(comic.id))
         } else if (!isDeviceOnline(context)) {
+            val offlineMsg = if (comic.isHidden) {
+                "Sem internet no momento. Conecte-se para ler ou baixar este item."
+            } else {
+                "Sem internet no momento. Os HQs baixados offline abrem normalmente; conecte-se para ler ou baixar \"${comic.title}\"."
+            }
             Toast.makeText(
                 context,
-                "Sem internet no momento. Os HQs baixados offline abrem normalmente; conecte-se para ler ou baixar \"${comic.title}\".",
+                offlineMsg,
                 Toast.LENGTH_LONG
             ).show()
         } else {
@@ -658,10 +758,10 @@ fun QuadriBoxApp(
                     .fillMaxSize()
                     .padding(bottom = if (!isReaderScreen && !useNavigationRail) innerPadding.calculateBottomPadding() else 0.dp)
             ) {
-                // Global Top Background Progress Bar (visible across all tabs while importing/scanning/unpacking)
+                // Global Top Background Progress Bar (strictly hides private/hidden downloads so zero traces leak)
                 if (!isReaderScreen) {
                     GlobalBackgroundImportBar(
-                        progress = backgroundProgress,
+                        progress = backgroundProgress?.takeUnless { it.isPrivate },
                         onCancel = { BackgroundImportService.cancelAll(context) }
                     )
                 }
@@ -746,7 +846,8 @@ fun QuadriBoxApp(
                                                 BackgroundImportTask.DownloadOrUnpackCloudComic(
                                                     comicId = comic.id,
                                                     comicTitle = comic.title,
-                                                    openWhenReady = false
+                                                    openWhenReady = false,
+                                                    isPrivate = comic.isHidden
                                                 )
                                             }
                                             BackgroundImportService.enqueueBatch(context, tasks)
@@ -760,7 +861,8 @@ fun QuadriBoxApp(
                                     onGoToDiscoverTab = { query ->
                                         pendingDiscoverQuery = query
                                         navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
-                                    }
+                                    },
+                                    showPrivacyBlackout = showPrivacyBlackout
                                 )
                             }
 
@@ -937,6 +1039,7 @@ fun QuadriBoxApp(
     selectedCloudComic?.let { cloudComic ->
         CloudComicActionSheet(
             comic = cloudComic,
+            showPrivacyBlackout = showPrivacyBlackout,
             onReadOnlineNow = {
                 val url = cloudComic.remoteUrl?.takeIf { it.isNotBlank() }
                     ?: cloudComic.driveFileId?.let { id ->
@@ -956,7 +1059,8 @@ fun QuadriBoxApp(
                             useDriveAuth = cloudComic.isDriveAuthRequired,
                             driveAccountEmail = cloudComic.driveAccountEmail,
                             seriesTitle = cloudComic.seriesName.ifBlank { null },
-                            comicId = cloudComic.id
+                            comicId = cloudComic.id,
+                            isPrivateHidden = cloudComic.isHidden
                         ),
                         false
                     )
@@ -969,14 +1073,17 @@ fun QuadriBoxApp(
                     BackgroundImportTask.DownloadOrUnpackCloudComic(
                         comicId = cloudComic.id,
                         comicTitle = cloudComic.title,
-                        openWhenReady = false
+                        openWhenReady = false,
+                        isPrivate = cloudComic.isHidden
                     )
                 )
-                Toast.makeText(
-                    context,
-                    "Baixando \"${cloudComic.title}\" em 2º plano…",
-                    Toast.LENGTH_SHORT
-                ).show()
+                if (!cloudComic.isHidden) {
+                    Toast.makeText(
+                        context,
+                        "Baixando \"${cloudComic.title}\" em 2º plano…",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             },
             onDismiss = { selectedCloudComic = null }
         )

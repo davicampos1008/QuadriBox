@@ -1626,8 +1626,11 @@ class ComicRepository(
             ?: return@withContext Result.failure(ComicArchiveException("Link de origem indisponível para esta HQ."))
 
         val transferKey = "cloud_dl_${comic.id}"
-        onProgress("Baixando \"${comic.title}\"…", 0f)
-        updateTransfer(transferKey, comic.title, 0f, "Baixando sob demanda…")
+        val isPrivateHidden = comic.isHidden
+        onProgress(if (isPrivateHidden) "Sincronizando dados…" else "Baixando \"${comic.title}\"…", 0f)
+        if (!isPrivateHidden) {
+            updateTransfer(transferKey, comic.title, 0f, "Baixando sob demanda…")
+        }
 
         val tempFile = File(archiveEngine.comicsDir, "cloud_${UUID.randomUUID()}.tmp")
         try {
@@ -1645,23 +1648,27 @@ class ComicRepository(
                     } else {
                         "Baixado ${ComicMetadataParser.formatFileSize(downloaded)}…"
                     }
-                    onProgress(label, pct)
-                    updateTransfer(transferKey, comic.title, pct, label)
+                    onProgress(if (isPrivateHidden) "Sincronizando dados…" else label, pct)
+                    if (!isPrivateHidden) {
+                        updateTransfer(transferKey, comic.title, pct, label)
+                    }
                 }
             )
 
             // Detect magic bytes & check if this is a compressed folder bundle (.ZIP / .RAR with nested HQs)
             val detected = archiveEngine.detectArchiveFormat(tempFile)
             if (ComicUnpacker.isCompressedComicBundle(tempFile, detected)) {
-                onProgress("Descompactando pasta compactada…", -1f)
-                updateTransfer(transferKey, comic.title, -1f, "Descompactando HQs internas…")
+                onProgress(if (isPrivateHidden) "Sincronizando dados…" else "Descompactando pasta compactada…", -1f)
+                if (!isPrivateHidden) {
+                    updateTransfer(transferKey, comic.title, -1f, "Descompactando HQs internas…")
+                }
                 val unpacked = ComicUnpacker.unpackBundle(
                     archiveFile = tempFile,
                     detectedFormat = detected,
                     stagingRoot = archiveEngine.unpackStagingDir,
                     parentSeriesHint = comic.seriesName.ifBlank { comic.title },
                     onProgress = { count, entryName ->
-                        onProgress("Descompactado #$count: $entryName", -1f)
+                        onProgress(if (isPrivateHidden) "Sincronizando dados…" else "Descompactado #$count: $entryName", -1f)
                     }
                 )
                 tempFile.delete()
@@ -3237,7 +3244,28 @@ class ComicRepository(
         for (chunk in cleanIds.chunked(500)) {
             comicDao.updateHiddenForIds(chunk, isHidden)
         }
-        val affectedComics = comicDao.getAllComicsOnce().filter { it.id in idSet }
+        val allComicsAfter = comicDao.getAllComicsOnce()
+        if (isHidden) {
+            // Immediately wipe all visible traces: active transfer cards, Android notifications, and public last-read pointer
+            _activeTransfers.update { current ->
+                current.filterKeys { key ->
+                    val dlId = key.removePrefix("cloud_dl_").toLongOrNull()
+                    dlId == null || dlId !in idSet
+                }
+            }
+            DownloadNotificationHelper.cancelAllDownloadNotifications(context)
+            val fallbackNonHiddenRead = allComicsAfter
+                .filter { !it.isHidden && it.lastReadAt != null }
+                .sortedWith(compareByDescending<ComicEntity> { !it.isCompleted }.thenByDescending { it.lastReadAt ?: 0L })
+                .firstOrNull()
+            runCatching {
+                readerPreferences.clearOrReplaceLastReadComicIdIfMatches(
+                    hiddenIds = idSet,
+                    fallbackNonHiddenId = fallbackNonHiddenRead?.id
+                )
+            }
+        }
+        val affectedComics = allComicsAfter.filter { it.id in idSet }
         if (affectedComics.isNotEmpty()) {
             runCatching {
                 firestoreSyncRepository?.syncComicsHiddenStateToCloud(affectedComics, isHidden)
@@ -3511,7 +3539,7 @@ class ComicRepository(
         val savedEntity = entity.copy(id = insertedId)
         runCatching { firestoreSyncRepository?.syncComicToCloud(savedEntity, preferDirectCreate = true) }
         val folderSummary = summaryParts.joinToString(" • ")
-        if (applyExternalDestinationSync) {
+        if (applyExternalDestinationSync && !isHidden) {
             DownloadNotificationHelper.notifyComicDownloaded(
                 context = context,
                 title = finalTitle,

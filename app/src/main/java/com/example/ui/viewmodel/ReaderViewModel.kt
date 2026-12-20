@@ -45,7 +45,8 @@ data class OnlineStreamRequest(
     val directPageUrls: List<String>? = null,
     val mangaDexChapterId: String? = null,
     val seriesTitle: String? = null,
-    val comicId: Long? = null
+    val comicId: Long? = null,
+    val isPrivateHidden: Boolean = false
 )
 
 sealed interface ReaderLoadState {
@@ -58,6 +59,7 @@ sealed interface ReaderLoadState {
         val readingMode: ReadingMode,
         val bookmarkedPages: Set<Int>,
         val isOnlineStream: Boolean,
+        val isPrivateHiddenComic: Boolean = false,
         val isBackgroundDownloading: Boolean = false,
         val backgroundSavedMessage: String? = null,
         val canSaveOffline: Boolean = false,
@@ -120,6 +122,7 @@ class ReaderViewModel(
                     readingMode = mode,
                     bookmarkedPages = comic.bookmarkedPages,
                     isOnlineStream = false,
+                    isPrivateHiddenComic = comic.isHidden,
                     comic = comic.copy(totalPages = indexed.pageEntries.size),
                     nextTrailStep = nextStep
                 )
@@ -229,6 +232,7 @@ class ReaderViewModel(
                     readingMode = defaultMode,
                     bookmarkedPages = linkedComic?.bookmarkedPages ?: emptySet(),
                     isOnlineStream = true,
+                    isPrivateHiddenComic = (linkedComic?.isHidden == true) || request.isPrivateHidden,
                     canSaveOffline = request.downloadableComic != null ||
                         !resolvedPageUrls.isNullOrEmpty() ||
                         request.archiveUrl.isNotBlank() ||
@@ -366,6 +370,22 @@ class ReaderViewModel(
     fun flushCurrentProgress() {
         val ready = _state.value as? ReaderLoadState.Ready ?: return
         persistProgressAsync(ready)
+    }
+
+    /**
+     * Immediately flushes the hidden comic's reading progress and wipes active reader state &
+     * cached stream buffers when auto-locking on app exit so nothing leaks.
+     */
+    fun clearActiveComicForPrivacy() {
+        flushCurrentProgress()
+        activeComicFile = null
+        activeArchive = null
+        activeOnlineIndex = null
+        activeStreamRequest = null
+        activeResolvedPageUrls = null
+        onlineStreamer.clearCache()
+        comicRepository.archiveEngine.clearOnlineStreamCache()
+        _state.value = ReaderLoadState.Loading
     }
 
     private fun persistProgressAsync(ready: ReaderLoadState.Ready) {

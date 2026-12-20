@@ -1118,6 +1118,96 @@ class ExampleUnitTest {
         )
         assertTrue(true404Msg.contains("HTTP 404"))
     }
+
+    @Test
+    fun hiddenPrivacyRules_isolateContinueReadingSnapshotsAndPrivateDownloadLabels() {
+        val publicOlder = ComicEntity(
+            id = 10L,
+            title = "Batman #01",
+            seriesName = "Batman",
+            format = "CBZ",
+            filePath = "/tmp/batman1.cbz",
+            isDownloaded = true,
+            isHidden = false,
+            currentPage = 8,
+            totalPages = 24,
+            lastReadAt = 1_000L,
+            isCompleted = false
+        )
+        val publicCompletedNewer = ComicEntity(
+            id = 11L,
+            title = "Batman #02",
+            seriesName = "Batman",
+            format = "CBZ",
+            filePath = "/tmp/batman2.cbz",
+            isDownloaded = true,
+            isHidden = false,
+            currentPage = 23,
+            totalPages = 24,
+            lastReadAt = 2_000L,
+            isCompleted = true
+        )
+        val hiddenNewest = ComicEntity(
+            id = 20L,
+            title = "Segredo #01",
+            seriesName = "Segredo",
+            format = "CBZ",
+            filePath = "/tmp/segredo1.cbz",
+            isDownloaded = true,
+            isHidden = true,
+            currentPage = 12,
+            totalPages = 30,
+            lastReadAt = 9_999L,
+            isCompleted = false
+        )
+        val hiddenOlder = ComicEntity(
+            id = 21L,
+            title = "Segredo #02",
+            seriesName = "Segredo",
+            format = "CBZ",
+            filePath = "/tmp/segredo2.cbz",
+            isDownloaded = true,
+            isHidden = true,
+            currentPage = 29,
+            totalPages = 30,
+            lastReadAt = 5_000L,
+            isCompleted = true
+        )
+
+        // Public continue-reading MUST ignore hiddenNewest even though its timestamp is highest
+        val publicContinue = LibraryViewModel.selectPublicContinueReadingComic(
+            visibleComics = listOf(publicOlder, publicCompletedNewer, hiddenNewest)
+        )
+        assertEquals(publicOlder.id, publicContinue?.id)
+
+        // If publicOlder is also hidden, public continue-reading falls back to latest read non-hidden comic
+        val publicContinueAfterHide = LibraryViewModel.selectPublicContinueReadingComic(
+            visibleComics = listOf(publicOlder.copy(isHidden = true), publicCompletedNewer, hiddenNewest)
+        )
+        assertEquals(publicCompletedNewer.id, publicContinueAfterHide?.id)
+
+        // Hidden vault continue-reading ONLY selects from hidden comics
+        val hiddenContinue = LibraryViewModel.selectHiddenContinueReadingComic(
+            hiddenComics = listOf(publicOlder, hiddenOlder, hiddenNewest)
+        )
+        assertEquals(hiddenNewest.id, hiddenContinue?.id)
+
+        // Offline snapshot MUST NEVER include any hidden comic even if passed in prioritized/continueReading
+        val snapItems = LastSectionSnapshotStore.selectCompactSnapshotComics(
+            allComics = listOf(publicOlder, publicCompletedNewer, hiddenNewest, hiddenOlder),
+            prioritizedComics = listOf(hiddenNewest, publicOlder),
+            continueReadingComic = hiddenNewest
+        )
+        assertEquals(2, snapItems.size)
+        assertTrue(snapItems.none { it.id == hiddenNewest.id || it.id == hiddenOlder.id })
+
+        // Private background download task MUST NOT expose comic title in its label
+        val privateTask = com.example.data.service.BackgroundImportTask.DownloadOrUnpackCloudComic(
+            comicId = hiddenNewest.id,
+            comicTitle = hiddenNewest.title,
+            openWhenReady = false,
+            isPrivate = true
+        )
+        assertFalse(privateTask.label.contains("Segredo"))
+    }
 }
-
-

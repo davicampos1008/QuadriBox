@@ -65,7 +65,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import android.view.WindowManager
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +78,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -85,6 +88,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicEntity
 import androidx.compose.foundation.horizontalScroll
@@ -727,6 +732,8 @@ fun HiddenFolderPasswordDialog(
 fun HiddenFolderSheetDialog(
     hiddenComics: List<ComicEntity>,
     hiddenFolderNodes: List<ComicFolderNode> = emptyList(),
+    lastReadHiddenComicOverride: ComicEntity? = null,
+    showPrivacyBlackout: Boolean = false,
     onOpenComic: (ComicEntity) -> Unit,
     onUnhideComics: (List<ComicEntity>) -> Unit,
     onDeleteFromAppAndFirebase: (List<ComicEntity>) -> Unit,
@@ -786,17 +793,27 @@ fun HiddenFolderSheetDialog(
     val selectedComics = remember(hiddenComics, selectedIds) {
         hiddenComics.filter { it.id in selectedIds }
     }
-    val lastReadHiddenComic = remember(hiddenComics) {
-        hiddenComics
-            .filter { (it.lastReadAt ?: 0L) > 0L || it.currentPage > 0 }
-            .maxByOrNull { it.lastReadAt ?: 0L }
+    val lastReadHiddenComic = remember(hiddenComics, lastReadHiddenComicOverride) {
+        lastReadHiddenComicOverride ?: LibraryViewModel.selectHiddenContinueReadingComic(hiddenComics)
     }
     val allSelected = visibleScopeIds.isNotEmpty() && visibleScopeIds.all { it in selectedIds }
 
     Dialog(
         onDismissRequest = onCloseAndLock,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            securePolicy = SecureFlagPolicy.SecureOn
+        )
     ) {
+        val dialogView = LocalView.current
+        DisposableEffect(dialogView) {
+            val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+            dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            onDispose {
+                dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+
         BackHandler {
             when {
                 showChangePasswordDialog -> showChangePasswordDialog = false
@@ -807,18 +824,19 @@ fun HiddenFolderSheetDialog(
             }
         }
 
-        Surface(
-            color = MaterialTheme.colorScheme.background,
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag("hidden_folder_dialog")
-        ) {
-            Column(
+        Box(modifier = Modifier.fillMaxSize()) {
+            Surface(
+                color = MaterialTheme.colorScheme.background,
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
+                    .testTag("hidden_folder_dialog")
             ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                ) {
                 // Top Bar
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1755,6 +1773,15 @@ fun HiddenFolderSheetDialog(
                         }
                     }
                 }
+            }
+            }
+            if (showPrivacyBlackout) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                        .testTag("hidden_folder_privacy_blackout")
+                )
             }
         }
     }

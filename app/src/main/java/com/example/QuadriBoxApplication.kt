@@ -6,6 +6,7 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.example.data.archive.ComicArchiveEngine
+import com.example.data.local.LastSectionSnapshotStore
 import com.example.data.local.QuadriBoxDatabase
 import com.example.data.local.ReaderPreferences
 import com.example.data.notifications.DownloadNotificationHelper
@@ -59,6 +60,8 @@ class QuadriBoxApplication : Application(), ImageLoaderFactory {
         super.onCreate()
         CrashGuard.install(this)
         instance = this
+        // Immediately warm up the compact offline shelf snapshot off Main Thread so Frame 1 renders instantly
+        LastSectionSnapshotStore.warmUpAsync(this)
         runCatching { DownloadNotificationHelper.ensureChannel(this) }
     }
 

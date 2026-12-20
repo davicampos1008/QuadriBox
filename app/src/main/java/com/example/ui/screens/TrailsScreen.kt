@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -28,15 +30,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.BookmarkAdded
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stream
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -56,7 +61,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -90,6 +98,11 @@ fun TrailsScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    var selectedPublisherFilter by rememberSaveable { mutableStateOf("Todas") }
+
+    BackHandler(enabled = uiState.tabMode == TrailsTabMode.SEARCH && uiState.discoveredTrail != null) {
+        viewModel.clearDiscoveredTrail()
+    }
 
     LaunchedEffect(uiState.snackbarMessage) {
         uiState.snackbarMessage?.let { msg ->
@@ -98,17 +111,17 @@ fun TrailsScreen(
         }
     }
 
-    val iconicCampaigns = remember {
-        listOf(
-            "Guerras Secretas (Marvel)" to "Guerras Secretas Marvel",
-            "Guerra Civil (Marvel)" to "Guerra Civil Marvel",
-            "Desafio Infinito" to "Desafio Infinito Marvel",
-            "Crise nas Infinitas Terras" to "Crise nas Infinitas Terras DC",
-            "Ponto de Ignição (Flashpoint)" to "Ponto de Ignição DC",
-            "Planeta Hulk" to "Planeta Hulk Marvel",
-            "Dinastia M" to "Dinastia M Marvel",
-            "Sandman" to "Sandman Vertigo"
-        )
+    val publisherFilters = remember { listOf("Todas", "Marvel", "DC", "Vertigo / Image") }
+    val visibleCuratedTrails = remember(uiState.curatedTrails, selectedPublisherFilter) {
+        when (selectedPublisherFilter) {
+            "Marvel" -> uiState.curatedTrails.filter { it.universeOrPublisher.contains("Marvel", ignoreCase = true) }
+            "DC" -> uiState.curatedTrails.filter { it.universeOrPublisher.equals("DC Comics", ignoreCase = true) }
+            "Vertigo / Image" -> uiState.curatedTrails.filter {
+                it.universeOrPublisher.contains("Vertigo", ignoreCase = true) ||
+                    it.universeOrPublisher.contains("Image", ignoreCase = true)
+            }
+            else -> uiState.curatedTrails
+        }
     }
 
     Scaffold(
@@ -134,14 +147,14 @@ fun TrailsScreen(
                         style = MaterialTheme.typography.headlineLarge
                     )
                     Text(
-                        text = "Pesquise uma saga completa na internet, salve a ordem de leitura e saiba sempre qual é a próxima HQ",
+                        text = "Escolha uma trilha pronta, siga as pastas da sua estante ou pesquise qualquer saga para ler na ordem certa",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            // Tab Switcher: Search Online Campaigns vs My Saved Trails
+            // Tab Switcher: Explore Trails vs My Saved Trails
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -157,6 +170,7 @@ fun TrailsScreen(
                             label = { Text("${tab.labelPt}$countBadge") },
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .testTag("trails_tab_${tab.name.lowercase()}")
                         )
                     }
@@ -164,44 +178,38 @@ fun TrailsScreen(
             }
 
             if (uiState.tabMode == TrailsTabMode.SEARCH) {
-                // Search Bar + Quick Saga Chips
+                // Search Bar
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedTextField(
-                            value = uiState.searchQuery,
-                            onValueChange = viewModel::onQueryChange,
-                            placeholder = { Text("Ex: Guerras Secretas Marvel, Guerra Civil…") },
-                            singleLine = true,
-                            shape = MaterialTheme.shapes.large,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                            keyboardActions = KeyboardActions(onSearch = { viewModel.searchCampaign() }),
-                            trailingIcon = {
+                    OutlinedTextField(
+                        value = uiState.searchQuery,
+                        onValueChange = viewModel::onQueryChange,
+                        placeholder = { Text("Pesquisar outra saga (ex: Guerra Civil, Batman…)") },
+                        singleLine = true,
+                        shape = MaterialTheme.shapes.large,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { viewModel.searchCampaign() }),
+                        trailingIcon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (uiState.searchQuery.isNotBlank()) {
+                                    IconButton(
+                                        onClick = { viewModel.onQueryChange("") },
+                                        modifier = Modifier.testTag("trails_search_clear")
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = "Limpar busca")
+                                    }
+                                }
                                 IconButton(
                                     onClick = { viewModel.searchCampaign() },
                                     modifier = Modifier.testTag("trails_search_submit")
                                 ) {
                                     Icon(Icons.Default.Search, contentDescription = "Pesquisar campanha")
                                 }
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("trails_search_input")
-                        )
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            iconicCampaigns.forEach { (label, query) ->
-                                AssistChip(
-                                    onClick = { viewModel.searchCampaign(query) },
-                                    label = { Text(label) }
-                                )
                             }
-                        }
-                    }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("trails_search_input")
+                    )
                 }
 
                 if (uiState.isSearching) {
@@ -225,23 +233,25 @@ fun TrailsScreen(
                             }
                         }
                     }
-                } else if (uiState.searchError != null) {
-                    item {
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = uiState.searchError.orEmpty(),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(16.dp)
-                            )
-                        }
-                    }
                 } else if (uiState.discoveredTrail != null) {
                     val trail = uiState.discoveredTrail!!
+                    item {
+                        OutlinedButton(
+                            onClick = viewModel::clearDiscoveredTrail,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("trails_back_to_catalog")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Voltar para todas as trilhas",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Voltar para todas as trilhas")
+                        }
+                    }
+
                     item {
                         DiscoveredCampaignHeaderCard(
                             trail = trail,
@@ -274,36 +284,106 @@ fun TrailsScreen(
                         )
                     }
                 } else {
+                    if (uiState.searchError != null) {
+                        item {
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = uiState.searchError.orEmpty(),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(14.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // 1. Auto-detected Reading Trails from User's own Drive / Offline Shelf (0ms, works offline!)
+                    if (uiState.shelfTrails.isNotEmpty()) {
+                        item {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(top = 4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderOpen,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "Trilhas da Sua Estante e Drive",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        item {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.testTag("trails_shelf_row")
+                            ) {
+                                items(uiState.shelfTrails, key = { "shelf_${it.title}" }) { shelfTrail ->
+                                    ShelfAutoTrailCard(
+                                        trail = shelfTrail,
+                                        onClick = { viewModel.openPrebuiltTrail(shelfTrail) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Ready-to-read Curated Chronological Trails (always populated in 0ms, even offline!)
                     item {
-                        Surface(
-                            shape = MaterialTheme.shapes.large,
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(20.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(top = 4.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Route,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(44.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                                 Text(
-                                    text = "Descubra a ordem certa de qualquer saga",
-                                    style = MaterialTheme.typography.titleLarge
-                                )
-                                Text(
-                                    text = "Toque em uma campanha acima ou digite o nome de qualquer arco (Marvel, DC, Vertigo, Mangás) para montar a trilha completa com links de pesquisa e salvar no app.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    text = "Trilhas Prontas (${visibleCuratedTrails.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                publisherFilters.forEach { label ->
+                                    FilterChip(
+                                        selected = selectedPublisherFilter == label,
+                                        onClick = { selectedPublisherFilter = label },
+                                        label = { Text(label) },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("trails_filter_${label.lowercase().replace(" ", "_")}")
+                                    )
+                                }
+                            }
                         }
+                    }
+
+                    items(visibleCuratedTrails, key = { "curated_${it.title}" }) { curatedTrail ->
+                        CuratedTrailCatalogCard(
+                            trail = curatedTrail,
+                            ownedMatchCount = uiState.curatedOwnedCounts[curatedTrail.title] ?: 0,
+                            onClick = { viewModel.openPrebuiltTrail(curatedTrail) }
+                        )
                     }
                 }
             } else {
@@ -929,6 +1009,185 @@ private fun SavedTrailStepRow(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShelfAutoTrailCard(
+    trail: DiscoveredReadingTrail,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier
+            .width(236.dp)
+            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), MaterialTheme.shapes.large)
+            .clip(MaterialTheme.shapes.large)
+            .clickable(onClick = onClick)
+            .testTag("trails_shelf_card_${trail.title.lowercase().replace(" ", "_")}")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = "${trail.steps.size} HQs na sequência",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            Text(
+                text = trail.title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = trail.summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoStories,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Abrir trilha da pasta",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CuratedTrailCatalogCard(
+    trail: DiscoveredReadingTrail,
+    ownedMatchCount: Int,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = if (ownedMatchCount > 0) 1.5.dp else 1.dp,
+                color = if (ownedMatchCount > 0) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant
+                },
+                shape = MaterialTheme.shapes.large
+            )
+            .clip(MaterialTheme.shapes.large)
+            .clickable(onClick = onClick)
+            .testTag("trails_curated_card_${trail.title.lowercase().replace(" ", "_")}")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = trail.universeOrPublisher.uppercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (ownedMatchCount > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = "$ownedMatchCount na estante",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "${trail.steps.size} etapas",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            Text(
+                text = trail.title,
+                style = MaterialTheme.typography.titleLarge,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Text(
+                text = trail.summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "Ver ordem completa de leitura",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

@@ -18,10 +18,12 @@ import com.example.data.remote.ApkAssetCandidate
 import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.NetworkModule
 import com.example.data.remote.ReleaseCandidate
+import com.example.data.repository.CuratedReadingTrails
 import com.example.data.repository.DiscoveryRepository
 import com.example.data.repository.DriveLinkAndHtmlParser
 import com.example.data.repository.DriveParsedItemKind
 import com.example.data.repository.TrailDiscoveryRepository
+import com.example.data.repository.UserComicSearchIndex
 import com.example.ui.components.isLikelyBrokenDriveArchiveThumb
 import com.example.ui.viewmodel.ComicFolderGroup
 import com.example.ui.viewmodel.LibraryFilter
@@ -932,5 +934,96 @@ class ExampleUnitTest {
         assertTrue(parsed.items.any { it.id == "1FileIvd123456789012" && it.kind == DriveParsedItemKind.FILE })
         assertTrue(parsed.items.any { it.id == "1FileAf1234567890123" && it.kind == DriveParsedItemKind.FILE })
     }
+
+    @Test
+    fun curatedReadingTrails_resolvesPortugueseAndEnglishSagasAndProvidesCompleteCatalog() {
+        assertTrue(CuratedReadingTrails.all.size >= 15)
+        CuratedReadingTrails.all.forEach { trail ->
+            assertTrue("Trail ${trail.title} should have steps", trail.steps.size >= 4)
+            assertTrue("Trail ${trail.title} should have summary", trail.summary.isNotBlank())
+        }
+
+        assertEquals("Guerras Secretas (2015)", CuratedReadingTrails.findCuratedTrail("Guerras Secretas Marvel")?.title)
+        assertEquals("Guerras Secretas (2015)", CuratedReadingTrails.findCuratedTrail("Secret Wars")?.title)
+        assertEquals("Guerra Civil", CuratedReadingTrails.findCuratedTrail("Civil War")?.title)
+        assertEquals("Ponto de Ignição (Flashpoint)", CuratedReadingTrails.findCuratedTrail("Flashpoint DC")?.title)
+        assertEquals("Sandman (Neil Gaiman)", CuratedReadingTrails.findCuratedTrail("sandman")?.title)
+        assertNull(CuratedReadingTrails.findCuratedTrail("Uma Saga Inventada Que Nao Existe 9999"))
+    }
+
+    @Test
+    fun userComicSearchIndex_matchesTrailStepsFastAndCountsOwnedIssues() {
+        val ownedOffline = ComicEntity(
+            id = 101L,
+            title = "Guerra Civil #1",
+            seriesName = "Guerra Civil",
+            volumeNumber = 1,
+            format = "CBZ",
+            filePath = "/storage/guerra_civil_1.cbz",
+            isDownloaded = true,
+            folderPath = "Marvel / Eventos / Guerra Civil"
+        )
+        val ownedCloud = ComicEntity(
+            id = 102L,
+            title = "Guerra Civil #2",
+            seriesName = "Guerra Civil",
+            volumeNumber = 2,
+            format = "CBR",
+            filePath = "",
+            isDownloaded = false,
+            remoteUrl = "https://example.com/gc2.cbr",
+            folderPath = "Marvel / Eventos / Guerra Civil"
+        )
+        val unrelated = ComicEntity(
+            id = 103L,
+            title = "Turma da Mônica #10",
+            seriesName = "Turma da Mônica",
+            volumeNumber = 10,
+            format = "PDF",
+            filePath = "",
+            isDownloaded = false,
+            folderPath = "Nacionais / Turma da Mônica"
+        )
+
+        val index = UserComicSearchIndex(listOf(ownedCloud, ownedOffline, unrelated))
+        val civilWar = CuratedReadingTrails.findCuratedTrail("Guerra Civil")!!
+
+        assertEquals(101L, index.findMatch("Guerra Civil #1", civilWar.title)?.id)
+        assertEquals(102L, index.findMatch("Guerra Civil #2", civilWar.title)?.id)
+        assertTrue(index.countMatchingSteps(civilWar) >= 2)
+    }
+
+    @Test
+    fun trailDiscoveryRepository_buildsAutoShelfTrailsSortedAndExcludesHidden() {
+        val dummyDao = object : ReadingTrailDao {
+            override fun observeAllTrailsWithSteps(): Flow<List<ReadingTrailWithSteps>> = flowOf(emptyList())
+            override fun observeTrailById(trailId: Long): Flow<ReadingTrailWithSteps?> = flowOf(null)
+            override suspend fun insertTrail(trail: ReadingTrailEntity): Long = 1L
+            override suspend fun insertSteps(steps: List<ReadingTrailStepEntity>) = Unit
+            override suspend fun updateStepReadStatus(stepId: Long, isRead: Boolean) = Unit
+            override suspend fun linkComicToStep(stepId: Long, comicId: Long?) = Unit
+            override suspend fun touchTrail(trailId: Long, timestamp: Long) = Unit
+            override suspend fun deleteTrailById(trailId: Long) = Unit
+            override suspend fun findStepByLinkedComicId(comicId: Long): ReadingTrailStepEntity? = null
+            override suspend fun findNextStepInTrail(trailId: Long, afterOrder: Int): ReadingTrailStepEntity? = null
+        }
+        val repo = TrailDiscoveryRepository(dummyDao, DiscoveryRepository())
+
+        val comics = listOf(
+            ComicEntity(id = 1L, title = "X-Men #03", seriesName = "X-Men", volumeNumber = 3, format = "CBZ", filePath = "", folderPath = "Marvel / X-Men"),
+            ComicEntity(id = 2L, title = "X-Men #01", seriesName = "X-Men", volumeNumber = 1, format = "CBZ", filePath = "", folderPath = "Marvel / X-Men"),
+            ComicEntity(id = 3L, title = "X-Men #02", seriesName = "X-Men", volumeNumber = 2, format = "CBZ", filePath = "", folderPath = "Marvel / X-Men"),
+            ComicEntity(id = 4L, title = "Solo Único #01", seriesName = "Solo Único", volumeNumber = 1, format = "PDF", filePath = "", folderPath = "Solo Único"),
+            ComicEntity(id = 5L, title = "Oculto #01", seriesName = "Segredo", volumeNumber = 1, format = "CBZ", filePath = "", folderPath = "Segredo", isHidden = true),
+            ComicEntity(id = 6L, title = "Oculto #02", seriesName = "Segredo", volumeNumber = 2, format = "CBZ", filePath = "", folderPath = "Segredo", isHidden = true)
+        )
+
+        val shelfTrails = repo.buildAutoShelfTrails(comics)
+        assertEquals(1, shelfTrails.size)
+        val xmen = shelfTrails.first()
+        assertEquals("X-Men", xmen.title)
+        assertEquals(listOf(2L, 3L, 1L), xmen.steps.map { it.matchedOfflineComicId })
+    }
 }
+
 

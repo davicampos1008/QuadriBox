@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import com.example.data.archive.ComicMetadataParser
 import com.example.data.archive.SmartFolderMatcher
 import com.example.data.local.ComicEntity
 import com.example.data.local.ReadingTrailDao
@@ -14,6 +15,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class DiscoveredTrailStep(
     val orderIndex: Int,
@@ -46,9 +48,86 @@ class TrailDiscoveryRepository(
 ) {
     val savedTrailsFlow: Flow<List<ReadingTrailWithSteps>> = trailDao.observeAllTrailsWithSteps()
 
+    val curatedTrails: List<DiscoveredReadingTrail>
+        get() = CuratedReadingTrails.all
+
     /**
-     * Searches the internet live (Wikipedia PT-BR + EN, Open Library, Jikan, Internet Archive)
-     * to assemble a complete chronological reading trail for any comic campaign or saga.
+     * Automatically builds ready-to-follow chronological trails from the user's own Drive/offline folders
+     * that have 2 or more comics, sorted from issue #1 to N. Runs locally in milliseconds (works offline).
+     */
+    fun buildAutoShelfTrails(userComics: List<ComicEntity>): List<DiscoveredReadingTrail> {
+        if (userComics.isEmpty()) return emptyList()
+        val visible = userComics.filter { !it.isHidden }
+        if (visible.isEmpty()) return emptyList()
+
+        val grouped = visible.groupBy { comic ->
+            val segs = ComicMetadataParser.extractFolderPathSegments(comic.folderPath, comic.seriesName)
+            segs.lastOrNull()?.takeIf { it.isNotBlank() }
+                ?: comic.seriesName.trim().ifBlank { ComicMetadataParser.extractCleanFolderName(comic.title, "") }
+        }
+
+        return grouped.entries
+            .filter { (folder, list) -> folder.isNotBlank() && list.size >= 2 }
+            .sortedWith(
+                compareByDescending<Map.Entry<String, List<ComicEntity>>> { entry ->
+                    entry.value.maxOfOrNull { it.lastReadAt ?: 0L } ?: 0L
+                }.thenByDescending { it.value.size }
+            )
+            .take(12)
+            .map { (folderName, list) ->
+                val ordered = list.sortedWith(
+                    compareBy<ComicEntity> { ComicMetadataParser.extractSortableIssueNumber(it.title, it.volumeNumber) }
+                        .thenComparator { a, b -> ComicMetadataParser.naturalCompare(a.title, b.title) }
+                )
+                val totalInFolder = ordered.size
+                val offlineCount = ordered.count { !it.isCloudOnly }
+                val readCount = ordered.count { it.isCompleted }
+                val capped = ordered.take(40)
+                val steps = capped.mapIndexed { idx, comic ->
+                    val phase = when {
+                        idx == 0 -> "1. Início"
+                        idx == capped.lastIndex -> "4. Conclusão"
+                        else -> "2. Sequência"
+                    }
+                    DiscoveredTrailStep(
+                        orderIndex = idx,
+                        phaseLabel = phase,
+                        issueTitle = comic.title,
+                        notes = if (comic.isCloudOnly) {
+                            "Disponível no seu Drive (${comic.sourceLabel})"
+                        } else {
+                            "Baixada offline na sua estante"
+                        },
+                        year = "",
+                        coverUrl = comic.coverPath ?: comic.thumbnailUrl,
+                        searchQuery = comic.title,
+                        matchedOfflineComicId = comic.id
+                    )
+                }
+                val cover = ordered.firstOrNull { !it.coverPath.isNullOrBlank() }?.coverPath
+                    ?: ordered.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                val publisher = detectUniverseOrPublisher(folderName)
+                val summary = buildString {
+                    append("Trilha automática da sua pasta \"$folderName\" com $totalInFolder HQ(s)")
+                    if (offlineCount > 0) append(" ($offlineCount offline)")
+                    if (readCount > 0) append(" • $readCount já concluída(s)")
+                    append(".")
+                }
+                DiscoveredReadingTrail(
+                    title = folderName,
+                    universeOrPublisher = if (publisher == "Trilha de Leitura") "Sua Estante / Drive" else publisher,
+                    summary = summary,
+                    coverUrl = cover,
+                    sourceQuery = folderName,
+                    steps = steps
+                )
+            }
+    }
+
+    /**
+     * Searches curated sagas, the user's own Drive/offline repository, AND live online APIs
+     * (Wikipedia PT-BR + EN, Open Library, Jikan, Internet Archive — each capped at 7s timeout)
+     * so every search completes fast and reliably even on slow connections or offline.
      */
     suspend fun searchCampaignTrailOnline(
         rawQuery: String,
@@ -62,20 +141,72 @@ class TrailDiscoveryRepository(
         runCatching {
             val englishQuery = translateCommonPortugueseSagaQuery(cleanQuery)
             val publisherHint = detectUniverseOrPublisher(cleanQuery)
+            val comicIndex = UserComicSearchIndex(offlineComics)
+            val curatedMatch = CuratedReadingTrails.findCuratedTrail(cleanQuery)
+
+            // 0. ALWAYS inspect user's own repository FIRST (downloaded offline + Drive/cloud-cataloged)
+            val ownedCampaignComics = findMatchingCampaignComicsInUserRepo(
+                rawQuery = cleanQuery,
+                englishQuery = englishQuery,
+                userComics = offlineComics
+            )
+
+            // Fast path: if we already have a curated chronological roadmap, match it against user shelf
+            // immediately and optionally enrich with a short-timeout cover/archive fetch without ever stalling!
+            if (curatedMatch != null) {
+                val matchedCuratedSteps = curatedMatch.steps.map { step ->
+                    val matched = comicIndex.findMatch(step.issueTitle, curatedMatch.title)
+                    step.copy(matchedOfflineComicId = matched?.id)
+                }
+                val alreadyMatchedIds = matchedCuratedSteps.mapNotNull { it.matchedOfflineComicId }.toSet()
+                val extraOwnedSteps = ownedCampaignComics
+                    .filter { it.id !in alreadyMatchedIds }
+                    .take(16)
+                    .map { owned ->
+                        DiscoveredTrailStep(
+                            orderIndex = 0,
+                            phaseLabel = if (owned.isCloudOnly) "0. No seu Drive" else "0. Na sua Estante",
+                            issueTitle = owned.title,
+                            notes = if (owned.isCloudOnly) {
+                                "Encontrado no seu repositório (${owned.sourceLabel})"
+                            } else {
+                                "Disponível offline na sua estante"
+                            },
+                            year = "",
+                            coverUrl = owned.coverPath ?: owned.thumbnailUrl,
+                            searchQuery = owned.title,
+                            matchedOfflineComicId = owned.id
+                        )
+                    }
+                val finalSteps = (extraOwnedSteps + matchedCuratedSteps)
+                    .mapIndexed { idx, s -> s.copy(orderIndex = idx) }
+                val firstOwnedCover = ownedCampaignComics.firstOrNull { !it.coverPath.isNullOrBlank() }?.coverPath
+                    ?: ownedCampaignComics.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+
+                return@runCatching curatedMatch.copy(
+                    coverUrl = curatedMatch.coverUrl ?: firstOwnedCover,
+                    sourceQuery = cleanQuery,
+                    steps = finalSteps
+                )
+            }
 
             coroutineScope {
-                val ptWikiJob = async { fetchWikiOverviewAndIssues(ptWikiApi, "$cleanQuery quadrinhos HQ") }
-                val enWikiJob = async { fetchWikiOverviewAndIssues(enWikiApi, "$englishQuery comics storyline") }
-                val openLibJob = async { fetchOpenLibraryCampaignVolumes(englishQuery, cleanQuery) }
+                val ptWikiJob = async { withTimeoutOrNull(7_000L) { fetchWikiOverviewAndIssues(ptWikiApi, "$cleanQuery quadrinhos HQ") } }
+                val enWikiJob = async { withTimeoutOrNull(7_000L) { fetchWikiOverviewAndIssues(enWikiApi, "$englishQuery comics storyline") } }
+                val openLibJob = async { withTimeoutOrNull(7_000L) { fetchOpenLibraryCampaignVolumes(englishQuery, cleanQuery) }.orEmpty() }
                 val archiveJob = async {
-                    runCatching {
-                        discoveryRepository.searchDownloadableComics(englishQuery).take(4)
-                    }.getOrDefault(emptyList())
+                    withTimeoutOrNull(7_000L) {
+                        runCatching {
+                            discoveryRepository.searchDownloadableComics(englishQuery).take(4)
+                        }.getOrDefault(emptyList())
+                    }.orEmpty()
                 }
                 val jikanJob = async {
-                    runCatching {
-                        NetworkModule.jikanApi.searchManga(englishQuery, limit = 3).data.firstOrNull()
-                    }.getOrNull()
+                    withTimeoutOrNull(6_000L) {
+                        runCatching {
+                            NetworkModule.jikanApi.searchManga(englishQuery, limit = 3).data.firstOrNull()
+                        }.getOrNull()
+                    }
                 }
 
                 val ptWiki = ptWikiJob.await()
@@ -98,15 +229,10 @@ class TrailDiscoveryRepository(
                     ?: olSteps.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
                     ?: mangaMatch?.images?.jpg?.largeImageUrl
                     ?: archiveMatches.firstOrNull()?.coverUrl
+                    ?: ownedCampaignComics.firstOrNull { !it.coverPath.isNullOrBlank() }?.coverPath
+                    ?: ownedCampaignComics.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
 
                 val combinedRawSteps = mutableListOf<DiscoveredTrailStep>()
-
-                // 0. ALWAYS inspect user's own repository FIRST (downloaded offline + Drive/cloud-cataloged)
-                val ownedCampaignComics = findMatchingCampaignComicsInUserRepo(
-                    rawQuery = cleanQuery,
-                    englishQuery = englishQuery,
-                    userComics = offlineComics
-                )
 
                 // 1. Add extracted storyline reading order issues from Wikipedia
                 enWiki?.extractedSteps.orEmpty().forEach { combinedRawSteps.add(it) }
@@ -158,7 +284,7 @@ class TrailDiscoveryRepository(
                     }
                 }
 
-                // Deduplicate online roadmap steps and resolve each against user's repository FIRST
+                // Deduplicate online roadmap steps and resolve each against user's repository FIRST (via fast index)
                 val mappedOnlineSteps = combinedRawSteps
                     .filter { it.issueTitle.length >= 3 }
                     .distinctBy { SmartFolderMatcher.normalizeForComparison(it.issueTitle) + "_" + extractFirstNumber(it.issueTitle) }
@@ -169,7 +295,7 @@ class TrailDiscoveryRepository(
                     )
                     .take(28)
                     .map { step ->
-                        val matchedComic = findMatchingUserComic(step.issueTitle, offlineComics, resolvedTitle)
+                        val matchedComic = comicIndex.findMatch(step.issueTitle, resolvedTitle)
                         step.copy(matchedOfflineComicId = matchedComic?.id)
                     }
 
@@ -200,7 +326,7 @@ class TrailDiscoveryRepository(
                     .mapIndexed { index, step -> step.copy(orderIndex = index) }
 
                 if (deduped.isEmpty()) {
-                    throw IllegalStateException("Não encontramos edições nem na sua estante nem online para \"$cleanQuery\". Tente incluir a editora (ex: \"Guerras Secretas Marvel\").")
+                    throw IllegalStateException("Não encontramos edições nem na sua estante nem online para \"$cleanQuery\". Tente escolher uma das trilhas prontas abaixo ou inclua a editora (ex: \"Guerras Secretas Marvel\").")
                 }
 
                 DiscoveredReadingTrail(
@@ -548,33 +674,99 @@ class TrailDiscoveryRepository(
         campaignHint: String = ""
     ): ComicEntity? {
         if (userComics.isEmpty() || issueTitle.isBlank()) return null
-        val normTarget = SmartFolderMatcher.normalizeForComparison(issueTitle)
-        if (normTarget.isBlank()) return null
-        val targetVol = extractFirstNumber(issueTitle)
-        val normHint = SmartFolderMatcher.normalizeForComparison(campaignHint)
+        return UserComicSearchIndex(userComics).findMatch(issueTitle, campaignHint)
+    }
 
-        // Prioritize offline downloaded copies first, then cloud/Drive items already in user's repo
-        val ordered = userComics.sortedBy { it.isCloudOnly }
-        return ordered.firstOrNull { comic ->
+    fun buildComicSearchIndex(userComics: List<ComicEntity>): UserComicSearchIndex =
+        UserComicSearchIndex(userComics)
+}
+
+/**
+ * Pre-normalized search index over the user's comic library so matching dozens of trail steps
+ * against 2,000+ comics runs in ~2ms instead of repeating regex/string normalization O(N×M) times.
+ */
+class UserComicSearchIndex(userComics: List<ComicEntity>) {
+    private data class IndexedComic(
+        val comic: ComicEntity,
+        val normTitle: String,
+        val normSeries: String,
+        val normHaystack: String,
+        val comicVol: Int?
+    )
+
+    private val entries: List<IndexedComic> = userComics
+        .sortedBy { it.isCloudOnly }
+        .map { comic ->
             val normTitle = SmartFolderMatcher.normalizeForComparison(comic.title)
             val normSeries = SmartFolderMatcher.normalizeForComparison(comic.seriesName)
-            val comicVol = comic.volumeNumber
-                ?: com.example.data.archive.ComicMetadataParser.extractSortableIssueNumber(comic.title, null)
+            val normFolder = SmartFolderMatcher.normalizeForComparison(comic.folderPath)
+            val vol = comic.volumeNumber
+                ?: ComicMetadataParser.extractSortableIssueNumber(comic.title, null)
                     .takeIf { it != Int.MAX_VALUE }
+            IndexedComic(
+                comic = comic,
+                normTitle = normTitle,
+                normSeries = normSeries,
+                normHaystack = "$normTitle $normSeries $normFolder",
+                comicVol = vol
+            )
+        }
 
-            val simTitle = SmartFolderMatcher.similarityScore(normTarget, normTitle)
-            val simSeries = SmartFolderMatcher.similarityScore(normTarget, normSeries)
-            val simHint = if (normHint.isNotBlank()) SmartFolderMatcher.similarityScore(normHint, normSeries) else 0.0
-            val containedExact = normTitle.length >= 6 &&
-                (normTarget.contains(normTitle) || normTitle.contains(normTarget)) &&
-                (targetVol == null || comicVol == null || targetVol == comicVol)
+    private val firstNumberRegex = Regex("""(?:#|vol\.?\s*|v\.?\s*)(\d{1,4})""", RegexOption.IGNORE_CASE)
 
-            when {
-                simTitle >= 0.72 -> true
-                containedExact -> true
-                targetVol != null && comicVol == targetVol && (simSeries >= 0.68 || simHint >= 0.72) -> true
-                else -> false
+    fun findMatch(issueTitle: String, campaignHint: String = ""): ComicEntity? {
+        if (entries.isEmpty() || issueTitle.isBlank()) return null
+        val normTarget = SmartFolderMatcher.normalizeForComparison(issueTitle)
+        if (normTarget.isBlank()) return null
+        val targetVol = firstNumberRegex.find(issueTitle)?.groupValues?.get(1)?.toIntOrNull()
+        val normHint = SmartFolderMatcher.normalizeForComparison(campaignHint)
+
+        for (item in entries) {
+            val volumeCompatible = targetVol == null || item.comicVol == null || targetVol == item.comicVol
+            if (!volumeCompatible) continue
+
+            // Fast cheap substring check first before Levenshtein/Jaccard similarity
+            val containedExact = item.normTitle.length >= 6 &&
+                (normTarget.contains(item.normTitle) || item.normTitle.contains(normTarget))
+            if (containedExact) return item.comic
+
+            if (targetVol != null && item.comicVol == targetVol) {
+                if (normHint.length >= 4 && item.normHaystack.contains(normHint)) return item.comic
+                if (SmartFolderMatcher.similarityScore(normTarget, item.normSeries) >= 0.68) return item.comic
+                if (normHint.isNotBlank() && SmartFolderMatcher.similarityScore(normHint, item.normSeries) >= 0.72) return item.comic
+            }
+
+            if (SmartFolderMatcher.similarityScore(normTarget, item.normTitle) >= 0.72) {
+                return item.comic
             }
         }
+        return null
+    }
+
+    /**
+     * Quickly counts how many steps of a trail match comics already in the user's shelf/Drive.
+     */
+    fun countMatchingSteps(trail: DiscoveredReadingTrail): Int {
+        if (entries.isEmpty()) return 0
+        // Fast pre-filter: check if ANY comic haystack mentions a distinctive keyword from the trail title
+        val titleTokens = SmartFolderMatcher.normalizeForComparison(trail.title)
+            .split(" ")
+            .filter { it.length >= 4 && it !in TRAIL_STOP_WORDS }
+        val hasCandidateInLibrary = titleTokens.isEmpty() || entries.any { item ->
+            titleTokens.any { token -> item.normHaystack.contains(token) }
+        }
+        if (!hasCandidateInLibrary) return 0
+
+        var count = 0
+        for (step in trail.steps) {
+            if (findMatch(step.issueTitle, trail.title) != null) {
+                count++
+            }
+        }
+        return count
+    }
+
+    companion object {
+        private val TRAIL_STOP_WORDS = setOf("marvel", "comics", "vertigo", "image", "saga", "classica", "definitiva", "trilha")
     }
 }

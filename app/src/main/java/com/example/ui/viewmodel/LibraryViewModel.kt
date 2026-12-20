@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -316,6 +317,7 @@ class LibraryViewModel(
     // Stage 1: Folder-based organization (strictly by containing folder name; volume-only titles prefixed with folder name).
     private val collectionBaseFlow = comicRepository.allComicsFlow
         .distinctUntilChanged()
+        .conflate()
         .map { rawComics ->
             hasRoomCatalogEmitted = true
             val hiddenComics = rawComics
@@ -589,7 +591,7 @@ class LibraryViewModel(
                     ) { state, meta ->
                         state to meta
                     }
-                        .debounce(700L)
+                        .debounce(2_000L)
                         .collectLatest { (state, meta) ->
                             if (!state.isLibraryLoaded || !hasRoomCatalogEmitted) return@collectLatest
                             val signature = buildString {

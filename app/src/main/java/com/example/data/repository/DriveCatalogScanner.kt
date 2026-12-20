@@ -21,6 +21,7 @@ import retrofit2.HttpException
 import java.net.URLEncoder
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 data class DriveBrowseResult(
@@ -40,6 +41,13 @@ class DriveCatalogScanner(
     private val onComicsBatchCataloged: suspend (List<ComicEntity>) -> Unit = {},
     private val getDismissedDriveIds: suspend () -> Set<String> = { emptySet() }
 ) {
+    private val fastHttpClient by lazy {
+        NetworkModule.okHttpClient.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     suspend fun browseDriveFolder(
         accessToken: String,
@@ -171,8 +179,32 @@ class DriveCatalogScanner(
                 folderName.ifBlank { "Google Drive" }
             }
 
-            data class FolderNode(val id: String, val name: String, val path: String, val depth: Int, val resourceKey: String? = null)
+            data class FolderNode(
+                val id: String,
+                val name: String,
+                val path: String,
+                val depth: Int,
+                val resourceKey: String? = null,
+                val ancestorResourceKeys: Map<String, String> = emptyMap()
+            )
             data class FoundEntry(val dto: DriveFileDto, val effectiveId: String, val seriesFolder: String, val fullFolderPath: String, val format: String)
+
+            fun buildResourceKeysHeader(node: FolderNode): String? {
+                val combined = LinkedHashMap<String, String>(node.ancestorResourceKeys.size + 1)
+                combined.putAll(node.ancestorResourceKeys)
+                node.resourceKey?.takeIf { it.isNotBlank() }?.let { combined[node.id] = it }
+                if (combined.isEmpty()) return null
+                return combined.entries.take(20).joinToString(",") { "${it.key}/${it.value}" }
+            }
+
+            fun childAncestorResourceKeys(node: FolderNode, childId: String, childRk: String?): Map<String, String> {
+                val base = if (!node.resourceKey.isNullOrBlank()) {
+                    node.ancestorResourceKeys + (node.id to node.resourceKey)
+                } else {
+                    node.ancestorResourceKeys
+                }
+                return if (!childRk.isNullOrBlank()) base + (childId to childRk) else base
+            }
 
             val frontier = mutableListOf<FolderNode>()
             val visited = Collections.synchronizedSet(mutableSetOf<String>())
@@ -188,7 +220,8 @@ class DriveCatalogScanner(
             } else {
                 resolvedRootName
             }
-            frontier.add(FolderNode(folderId, resolvedRootName, initialPath, 0, resourceKey))
+            val rootAncestors = resourceKey?.takeIf { it.isNotBlank() }?.let { mapOf(folderId to it) } ?: emptyMap()
+            frontier.add(FolderNode(folderId, resolvedRootName, initialPath, 0, resourceKey, rootAncestors))
             visited.add(folderId)
 
             seedFolderRefs.forEach { ref ->
@@ -208,7 +241,9 @@ class DriveCatalogScanner(
                     } else {
                         val subName = meta?.name?.takeIf { it.isNotBlank() } ?: resolvedRootName
                         val subPath = if (initialPath.isBlank()) subName else "$initialPath / $subName"
-                        frontier.add(FolderNode(meta?.resolvedTargetId ?: ref.id, subName, subPath, 0, ref.resourceKey))
+                        val targetId = meta?.resolvedTargetId ?: ref.id
+                        val seedAnc = ref.resourceKey?.takeIf { it.isNotBlank() }?.let { mapOf(targetId to it) } ?: emptyMap()
+                        frontier.add(FolderNode(targetId, subName, subPath, 0, ref.resourceKey, seedAnc))
                     }
                 }
             }
@@ -246,7 +281,7 @@ class DriveCatalogScanner(
             val maxDepth = 20
             val maxItems = 50000
             val maxLinkDocs = 150
-            val semaphore = Semaphore(6)
+            val semaphore = Semaphore(8)
 
             while (frontier.isNotEmpty() && discovered.size < maxItems) {
                 currentCoroutineContext().ensureActive()
@@ -272,7 +307,7 @@ class DriveCatalogScanner(
                                     "root" -> "'root' in parents and trashed = false"
                                     else -> "'${node.id}' in parents and trashed = false"
                                 }
-                                val rkHeader = node.resourceKey?.takeIf { it.isNotBlank() }?.let { "${node.id}/$it" }
+                                val rkHeader = buildResourceKeysHeader(node)
 
                                 var pageToken: String? = null
                                 var folderApiFailed = false
@@ -321,7 +356,16 @@ class DriveCatalogScanner(
                                         if (effectiveIsFolder) {
                                             if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(effectiveId) && visited.add(effectiveId)) {
                                                 val nextPath = if (node.path.isBlank()) entry.name else "${node.path} / ${entry.name}"
-                                                childFolders.add(FolderNode(effectiveId, entry.name, nextPath, node.depth + 1, childRk))
+                                                childFolders.add(
+                                                    FolderNode(
+                                                        id = effectiveId,
+                                                        name = entry.name,
+                                                        path = nextPath,
+                                                        depth = node.depth + 1,
+                                                        resourceKey = childRk,
+                                                        ancestorResourceKeys = childAncestorResourceKeys(node, effectiveId, childRk)
+                                                    )
+                                                )
                                             }
                                             continue
                                         }
@@ -372,7 +416,16 @@ class DriveCatalogScanner(
                                                             }
                                                         }.getOrDefault(node.name)
                                                         val nextPath = if (subName.equals(node.name, ignoreCase = true)) node.path else "${node.path} / $subName"
-                                                        childFolders.add(FolderNode(ref.id, subName, nextPath, node.depth + 1, ref.resourceKey))
+                                                        childFolders.add(
+                                                            FolderNode(
+                                                                id = ref.id,
+                                                                name = subName,
+                                                                path = nextPath,
+                                                                depth = node.depth + 1,
+                                                                resourceKey = ref.resourceKey,
+                                                                ancestorResourceKeys = childAncestorResourceKeys(node, ref.id, ref.resourceKey)
+                                                            )
+                                                        )
                                                     }
                                                 }
                                                 links.driveOpenIds.forEach { ref ->
@@ -385,7 +438,16 @@ class DriveCatalogScanner(
                                                         }.getOrNull()
                                                         if (meta != null && meta.isFolderOrFolderShortcut) {
                                                             val nextPath = if (node.path.isBlank()) meta.name else "${node.path} / ${meta.name}"
-                                                            childFolders.add(FolderNode(meta.resolvedTargetId, meta.name, nextPath, node.depth + 1, ref.resourceKey))
+                                                            childFolders.add(
+                                                                FolderNode(
+                                                                    id = meta.resolvedTargetId,
+                                                                    name = meta.name,
+                                                                    path = nextPath,
+                                                                    depth = node.depth + 1,
+                                                                    resourceKey = ref.resourceKey,
+                                                                    ancestorResourceKeys = childAncestorResourceKeys(node, meta.resolvedTargetId, ref.resourceKey)
+                                                                )
+                                                            )
                                                         } else if (meta != null) {
                                                             val f = resolveDriveApiComicFormat(meta.name, meta.resolvedMimeType) ?: "CBZ"
                                                             discovered.putIfAbsent(
@@ -430,14 +492,28 @@ class DriveCatalogScanner(
 
                                 // Fall back to public HTML parsing if a specific shared subfolder failed via Drive API
                                 if (folderApiFailed && node.id != "shared" && node.id != "root") {
-                                    val publicPage = fetchAndParsePublicDriveFolder(node.id, node.resourceKey)
+                                    val publicPage = fetchAndParsePublicDriveFolder(
+                                        folderId = node.id,
+                                        resourceKey = node.resourceKey,
+                                        isRootFolder = node.depth == 0
+                                    )
                                     for (pubItem in publicPage.items) {
                                         when (pubItem.kind) {
                                             DriveParsedItemKind.FOLDER -> {
                                                 if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(pubItem.id) && visited.add(pubItem.id)) {
                                                     val subName = pubItem.name.ifBlank { node.name }
                                                     val nextPath = if (node.path.isBlank()) subName else "${node.path} / $subName"
-                                                    childFolders.add(FolderNode(pubItem.id, subName, nextPath, node.depth + 1, pubItem.resourceKey ?: node.resourceKey))
+                                                    val subRk = pubItem.resourceKey ?: node.resourceKey
+                                                    childFolders.add(
+                                                        FolderNode(
+                                                            id = pubItem.id,
+                                                            name = subName,
+                                                            path = nextPath,
+                                                            depth = node.depth + 1,
+                                                            resourceKey = subRk,
+                                                            ancestorResourceKeys = childAncestorResourceKeys(node, pubItem.id, subRk)
+                                                        )
+                                                    )
                                                 }
                                             }
                                             DriveParsedItemKind.FILE -> {
@@ -499,7 +575,7 @@ class DriveCatalogScanner(
 
             onProgress(
                 "Comparando $totalScannedCount títulos ($scannedFoldersTotal pastas) para importar só o que falta…",
-                0.75f
+                0.80f
             )
 
             val nowBase = System.currentTimeMillis()
@@ -593,18 +669,18 @@ class DriveCatalogScanner(
                 }
             }
 
-            // Batch Room updates + inserts + batch Firestore sync (only missing/changed items!)
+            // Batch Room updates + inserts (only update Room for existing items; async cloud sync ONLY for newly inserted!)
             if (toUpdate.isNotEmpty()) {
-                for (chunk in toUpdate.chunked(250)) {
+                for (chunk in toUpdate.chunked(500)) {
+                    currentCoroutineContext().ensureActive()
                     comicDao.updateComics(chunk)
                 }
-                runCatching { onComicsBatchCataloged(toUpdate) }
             }
 
             if (toInsert.isNotEmpty()) {
                 var insertedSoFar = 0
                 val insertedAll = ArrayList<ComicEntity>(toInsert.size)
-                for (chunk in toInsert.chunked(250)) {
+                for (chunk in toInsert.chunked(1000)) {
                     currentCoroutineContext().ensureActive()
                     val ids = comicDao.insertComics(chunk)
                     chunk.forEachIndexed { i, entity ->
@@ -614,11 +690,15 @@ class DriveCatalogScanner(
                     insertedSoFar += chunk.size
                     onProgress(
                         "Importando novos $insertedSoFar/${toInsert.size} ($scannedFoldersTotal pastas) • 0 MB baixados",
-                        0.75f + 0.25f * (insertedSoFar.toFloat() / toInsert.size.toFloat())
+                        0.85f + 0.14f * (insertedSoFar.toFloat() / toInsert.size.toFloat())
                     )
                 }
                 runCatching { onComicsBatchCataloged(insertedAll) }
             }
+            onProgress(
+                "Concluído: ${toInsert.size} novo(s), $skippedCount já na estante ($scannedFoldersTotal pastas)",
+                1.0f
+            )
 
             BatchImportResult(
                 importedCount = toInsert.size,
@@ -709,7 +789,7 @@ class DriveCatalogScanner(
             val maxDepth = 20
             val maxFilesCap = 50000
             val maxLinkDocsCap = 150
-            val semaphore = Semaphore(5)
+            val semaphore = Semaphore(3)
 
             while (frontier.isNotEmpty() && discoveredFiles.size < maxFilesCap) {
                 currentCoroutineContext().ensureActive()
@@ -730,7 +810,11 @@ class DriveCatalogScanner(
                                     )
                                 }
 
-                                val pageResult = fetchAndParsePublicDriveFolder(current.id, current.resourceKey)
+                                val pageResult = fetchAndParsePublicDriveFolder(
+                                    folderId = current.id,
+                                    resourceKey = current.resourceKey,
+                                    isRootFolder = current.depth == 0
+                                )
 
                                 // If this ID was probed from `open?id=` or an unknown shortcut and returned NO folder items, treat it as a file!
                                 if (pageResult.items.isEmpty() && current.treatAsFileIfEmptyFolder) {
@@ -927,7 +1011,7 @@ class DriveCatalogScanner(
 
             onProgress(
                 "Comparando $totalScanned títulos ($scannedFoldersTotal pastas) para importar só o que falta…",
-                0.75f
+                0.80f
             )
 
             val nowBase = System.currentTimeMillis()
@@ -1013,16 +1097,16 @@ class DriveCatalogScanner(
             }
 
             if (toUpdate.isNotEmpty()) {
-                for (chunk in toUpdate.chunked(250)) {
+                for (chunk in toUpdate.chunked(500)) {
+                    currentCoroutineContext().ensureActive()
                     comicDao.updateComics(chunk)
                 }
-                runCatching { onComicsBatchCataloged(toUpdate) }
             }
 
             if (toInsert.isNotEmpty()) {
                 var insertedSoFar = 0
                 val insertedAll = ArrayList<ComicEntity>(toInsert.size)
-                for (chunk in toInsert.chunked(250)) {
+                for (chunk in toInsert.chunked(1000)) {
                     currentCoroutineContext().ensureActive()
                     val ids = comicDao.insertComics(chunk)
                     chunk.forEachIndexed { i, entity ->
@@ -1032,11 +1116,15 @@ class DriveCatalogScanner(
                     insertedSoFar += chunk.size
                     onProgress(
                         "Importando novos $insertedSoFar/${toInsert.size} ($scannedFoldersTotal pastas) • 0 MB baixados",
-                        0.75f + 0.25f * (insertedSoFar.toFloat() / toInsert.size.toFloat())
+                        0.85f + 0.14f * (insertedSoFar.toFloat() / toInsert.size.toFloat())
                     )
                 }
                 runCatching { onComicsBatchCataloged(insertedAll) }
             }
+            onProgress(
+                "Concluído: ${toInsert.size} novo(s), $skipped já na estante ($scannedFoldersTotal pastas)",
+                1.0f
+            )
 
             BatchImportResult(
                 importedCount = toInsert.size,
@@ -1047,24 +1135,16 @@ class DriveCatalogScanner(
     }
 
     /**
-     * Fetches a public Drive folder via BOTH `/drive/folders/<ID>` (`_DRIVE_ivd` + `AF_initDataCallback`)
-     * AND `embeddedfolderview?id=<ID>#list`, always merging results so SSR truncation never drops items.
+     * Fetches a public Drive folder lightweight-first (`embeddedfolderview?id=<ID>#list`, ~20 KB, no 50-item cap)
+     * and only loads the heavier `/drive/folders/<ID>` SSR HTML when needed (root folder, empty/small result,
+     * or ambiguous items/shortcuts), merging both so nothing is ever lost while keeping RAM & latency low.
      */
-    internal fun fetchAndParsePublicDriveFolder(folderId: String, resourceKey: String?): ParsedDrivePageResult {
+    internal suspend fun fetchAndParsePublicDriveFolder(
+        folderId: String,
+        resourceKey: String?,
+        isRootFolder: Boolean = false
+    ): ParsedDrivePageResult {
         val rkParam = resourceKey?.takeIf { it.isNotBlank() }?.let { URLEncoder.encode(it, "UTF-8") }
-
-        val folderUrl = buildString {
-            append("https://drive.google.com/drive/folders/")
-            append(folderId)
-            if (rkParam != null) append("?resourcekey=").append(rkParam).append("&usp=sharing")
-            else append("?usp=sharing")
-        }
-        val mainHtml = fetchHtmlWithBrowserAgent(folderUrl, desktop = true)
-        val primaryResult = if (mainHtml.isNotBlank()) {
-            DriveLinkAndHtmlParser.parseDriveFolderPageHtml(mainHtml, folderId)
-        } else {
-            ParsedDrivePageResult()
-        }
 
         val embeddedUrl = buildString {
             append("https://drive.google.com/embeddedfolderview?id=")
@@ -1075,6 +1155,28 @@ class DriveCatalogScanner(
         val embeddedHtml = fetchHtmlWithBrowserAgent(embeddedUrl, desktop = true)
         val embeddedResult = if (embeddedHtml.isNotBlank()) {
             DriveLinkAndHtmlParser.parseEmbeddedFolderViewHtml(embeddedHtml, folderId)
+        } else {
+            ParsedDrivePageResult()
+        }
+
+        val needsPrimaryPage = isRootFolder ||
+            embeddedResult.items.isEmpty() ||
+            embeddedResult.items.size <= 2 ||
+            embeddedResult.items.any { it.kind == DriveParsedItemKind.UNKNOWN_DRIVE_ID }
+
+        val primaryResult = if (needsPrimaryPage) {
+            val folderUrl = buildString {
+                append("https://drive.google.com/drive/folders/")
+                append(folderId)
+                if (rkParam != null) append("?resourcekey=").append(rkParam).append("&usp=sharing")
+                else append("?usp=sharing")
+            }
+            val mainHtml = fetchHtmlWithBrowserAgent(folderUrl, desktop = true)
+            if (mainHtml.isNotBlank()) {
+                DriveLinkAndHtmlParser.parseDriveFolderPageHtml(mainHtml, folderId)
+            } else {
+                ParsedDrivePageResult()
+            }
         } else {
             ParsedDrivePageResult()
         }
@@ -1093,9 +1195,9 @@ class DriveCatalogScanner(
     /**
      * Checks whether a given Drive ID (e.g. from `drive.google.com/open?id=...`) resolves to a readable public folder.
      */
-    fun isPublicDriveFolder(id: String, resourceKey: String? = null): Boolean {
+    suspend fun isPublicDriveFolder(id: String, resourceKey: String? = null): Boolean {
         if (!SAFE_DRIVE_ID_REGEX.matches(id)) return false
-        val parsed = fetchAndParsePublicDriveFolder(id, resourceKey)
+        val parsed = fetchAndParsePublicDriveFolder(id, resourceKey, isRootFolder = true)
         return parsed.items.isNotEmpty()
     }
 
@@ -1130,7 +1232,7 @@ class DriveCatalogScanner(
             if (!authHeader.isNullOrBlank()) {
                 builder.header("Authorization", authHeader)
             }
-            NetworkModule.okHttpClient.newCall(builder.build()).execute().use { resp ->
+            fastHttpClient.newCall(builder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use ""
                 val contentType = resp.header("Content-Type").orEmpty().lowercase()
                 if (contentType.contains("octet-stream") && kind == DriveParsedItemKind.LINK_TEXT_FILE) {
@@ -1150,21 +1252,38 @@ class DriveCatalogScanner(
         }.getOrDefault("")
     }
 
-    private fun fetchHtmlWithBrowserAgent(url: String, desktop: Boolean): String {
-        return runCatching {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", if (desktop) DESKTOP_CHROME_UA else MOBILE_CHROME_UA)
-                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                .header("Accept-Language", "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7")
-                .build()
-            NetworkModule.okHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) "" else resp.body?.string().orEmpty()
+    private suspend fun fetchHtmlWithBrowserAgent(url: String, desktop: Boolean): String {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", if (desktop) DESKTOP_CHROME_UA else MOBILE_CHROME_UA)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7")
+            .build()
+
+        for (attempt in 0..2) {
+            currentCoroutineContext().ensureActive()
+            val shouldRetry = try {
+                fastHttpClient.newCall(req).execute().use { resp ->
+                    val code = resp.code
+                    when {
+                        resp.isSuccessful -> return resp.body?.string().orEmpty()
+                        code == 429 || code in 500..599 -> true
+                        else -> return ""
+                    }
+                }
+            } catch (_: java.io.IOException) {
+                true
+            } catch (_: Throwable) {
+                return ""
             }
-        }.getOrDefault("")
+            if (shouldRetry && attempt < 2) {
+                delay(450L * (1L shl attempt))
+            }
+        }
+        return ""
     }
 
-    private fun probePublicDriveFilename(fileId: String, resourceKey: String?): String? {
+    private suspend fun probePublicDriveFilename(fileId: String, resourceKey: String?): String? {
         val rkParam = resourceKey?.takeIf { it.isNotBlank() }?.let { "&resourcekey=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
         val url = "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t$rkParam"
         return runCatching {
@@ -1173,7 +1292,7 @@ class DriveCatalogScanner(
                 .head()
                 .header("User-Agent", DESKTOP_CHROME_UA)
                 .build()
-            NetworkModule.okHttpClient.newCall(req).execute().use { resp ->
+            fastHttpClient.newCall(req).execute().use { resp ->
                 val cd = resp.header("Content-Disposition")
                 extractFilenameFromContentDisposition(cd)
             }

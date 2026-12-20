@@ -409,7 +409,7 @@ private fun resolvePosterPalette(franchise: String): ComicPosterPalette {
                 ComicPosterPalette(Color(0xFF1E3A8A), Color(0xFF0F172A), Color(0xFF38BDF8), Color(0xFF0284C7), Color.White),
                 ComicPosterPalette(Color(0xFF713F12), Color(0xFF1C1917), Color(0xFFFBBF24), Color(0xFFF59E0B), Color(0xFF1C1917))
             )
-            presets[abs(franchise.hashCode()) % presets.size]
+            presets[(franchise.hashCode() and 0x7fffffff) % presets.size]
         }
     }
 }

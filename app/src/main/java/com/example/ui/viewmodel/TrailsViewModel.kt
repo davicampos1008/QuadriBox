@@ -9,18 +9,22 @@ import com.example.data.local.ReaderPreferences
 import com.example.data.local.ReadingTrailStepEntity
 import com.example.data.local.ReadingTrailWithSteps
 import com.example.data.repository.ComicRepository
+import com.example.data.repository.CuratedReadingTrails
 import com.example.data.repository.DiscoveredReadingTrail
 import com.example.data.repository.TrailDiscoveryRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 enum class TrailsTabMode(val labelPt: String) {
-    SEARCH("Pesquisar Campanhas"),
+    SEARCH("Explorar Trilhas"),
     SAVED("Minhas Trilhas")
 }
 
@@ -30,6 +34,9 @@ data class TrailsUiState(
     val isSearching: Boolean = false,
     val discoveredTrail: DiscoveredReadingTrail? = null,
     val searchError: String? = null,
+    val curatedTrails: List<DiscoveredReadingTrail> = CuratedReadingTrails.all,
+    val shelfTrails: List<DiscoveredReadingTrail> = emptyList(),
+    val curatedOwnedCounts: Map<String, Int> = emptyMap(),
     val savedTrails: List<ReadingTrailWithSteps> = emptyList(),
     val selectedSavedTrailId: Long? = null,
     val offlineComics: List<ComicEntity> = emptyList(),
@@ -58,12 +65,13 @@ class TrailsViewModel(
     ) { state, savedTrails, allUserComics, settings ->
         val userComics = allUserComics.filter { !it.isHidden }
         val comicsById = userComics.associateBy { it.id }
+        val comicIndex = trailRepository.buildComicSearchIndex(userComics)
         val resolvedMap = HashMap<String, ComicEntity>()
 
         state.discoveredTrail?.let { discovered ->
             discovered.steps.forEach { step ->
                 val direct = step.matchedOfflineComicId?.let { comicsById[it] }
-                    ?: trailRepository.findMatchingUserComic(step.issueTitle, userComics, discovered.title)
+                    ?: comicIndex.findMatch(step.issueTitle, discovered.title)
                 if (direct != null) {
                     resolvedMap["disc_${step.orderIndex}_${step.issueTitle}"] = direct
                 }
@@ -75,24 +83,40 @@ class TrailsViewModel(
         activeSaved?.let { active ->
             active.orderedSteps.forEach { step ->
                 val direct = step.linkedComicId?.let { comicsById[it] }
-                    ?: trailRepository.findMatchingUserComic(step.issueTitle, userComics, active.trail.title)
+                    ?: comicIndex.findMatch(step.issueTitle, active.trail.title)
                 if (direct != null) {
                     resolvedMap["saved_${step.id}"] = direct
                 }
             }
         }
 
+        val shelfTrails = trailRepository.buildAutoShelfTrails(userComics)
+        val curated = trailRepository.curatedTrails
+        val ownedCounts = HashMap<String, Int>(curated.size)
+        for (trail in curated) {
+            val count = comicIndex.countMatchingSteps(trail)
+            if (count > 0) {
+                ownedCounts[trail.title] = count
+            }
+        }
+
         state.copy(
+            curatedTrails = curated,
+            shelfTrails = shelfTrails,
+            curatedOwnedCounts = ownedCounts,
             savedTrails = savedTrails,
             offlineComics = userComics,
             matchedComicsByStepKey = resolvedMap,
             repositories = BuiltInRepositories.officialAndOpenSources + settings.customRepositories
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
-        initialValue = TrailsUiState()
-    )
+    }
+        .conflate()
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = TrailsUiState()
+        )
 
     fun onTabModeChange(mode: TrailsTabMode) {
         localState.update { it.copy(tabMode = mode) }
@@ -110,10 +134,33 @@ class TrailsViewModel(
         localState.update { it.copy(snackbarMessage = null) }
     }
 
+    /**
+     * Opens any curated or auto-detected user-shelf trail in 0ms without network latency.
+     */
+    fun openPrebuiltTrail(trail: DiscoveredReadingTrail) {
+        localState.update {
+            it.copy(
+                tabMode = TrailsTabMode.SEARCH,
+                isSearching = false,
+                searchError = null,
+                discoveredTrail = trail
+            )
+        }
+    }
+
+    fun clearDiscoveredTrail() {
+        localState.update {
+            it.copy(
+                discoveredTrail = null,
+                searchError = null
+            )
+        }
+    }
+
     fun searchCampaign(customQuery: String? = null) {
         val query = (customQuery ?: localState.value.searchQuery).trim()
         if (query.isBlank()) {
-            localState.update { it.copy(searchError = "Digite o nome de uma saga ou campanha (ex: Guerras Secretas Marvel).") }
+            localState.update { it.copy(searchError = "Digite o nome de uma saga ou escolha uma trilha pronta abaixo.") }
             return
         }
         if (customQuery != null) {

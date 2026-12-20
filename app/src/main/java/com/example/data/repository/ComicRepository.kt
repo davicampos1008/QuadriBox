@@ -25,7 +25,9 @@ import com.example.data.remote.DriveFileDto
 import com.example.data.remote.FirestoreComicSyncRepository
 import com.example.data.remote.GoogleDriveAuthManager
 import com.example.data.remote.NetworkModule
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -36,7 +38,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
@@ -100,16 +105,25 @@ class ComicRepository(
     private val readerPreferences: ReaderPreferences,
     private val firestoreSyncRepository: FirestoreComicSyncRepository? = null
 ) {
+    private val cloudSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cloudBatchUploadMutex = Mutex()
     private val smartStorage = SmartStorageManager(context)
     private val remoteStreamer = OnlineCbzStreamer()
     private val driveScanner = DriveCatalogScanner(
         comicDao = comicDao,
         onComicCataloged = { comic ->
-            runCatching { firestoreSyncRepository?.syncComicToCloud(comic, preferDirectCreate = true) }
+            cloudSyncScope.launch {
+                runCatching { firestoreSyncRepository?.syncComicToCloud(comic, preferDirectCreate = true) }
+            }
         },
         onComicsBatchCataloged = { comics ->
             if (comics.isNotEmpty()) {
-                runCatching { firestoreSyncRepository?.uploadMissingComicsBatch(comics) }
+                val snapshot = comics.toList()
+                cloudSyncScope.launch {
+                    cloudBatchUploadMutex.withLock {
+                        runCatching { firestoreSyncRepository?.uploadMissingComicsBatch(snapshot) }
+                    }
+                }
             }
         },
         getDismissedDriveIds = { readerPreferences.getDismissedDriveFileIds() }
@@ -485,7 +499,11 @@ class ComicRepository(
         }
 
         if (!forceFullUpload) {
-            return@withContext syncRepo.uploadMissingComicsBatch(comicsToUpload, onProgress)
+            return@withContext syncRepo.uploadMissingComicsBatch(
+                comics = comicsToUpload,
+                knownExistingDocIds = existingCloudIds,
+                onProgress = onProgress
+            )
         }
 
         var syncedCount = 0

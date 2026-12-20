@@ -27,7 +27,7 @@ object NetworkModule {
                 val original = chain.request()
                 val request = if (original.header("User-Agent").isNullOrBlank()) {
                     original.newBuilder()
-                        .header("User-Agent", "QuadriBox-Android/1.0")
+                        .header("User-Agent", "QuadriBox/1.3 (Android Comic Reader; https://quadribox.app)")
                         .build()
                 } else {
                     original

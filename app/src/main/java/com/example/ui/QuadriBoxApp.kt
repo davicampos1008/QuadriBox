@@ -248,88 +248,93 @@ fun QuadriBoxApp(
         var didAuthoritativePrune = false
         val initialUploadDone = java.util.concurrent.atomic.AtomicBoolean(false)
         var lastDataFingerprint: String? = null
-        try {
-            firestoreSyncRepository.observeUserComicsSnapshots(currentUser.uid)
-                .debounce(1_500L)
-                .catch { error ->
-                    if (error is CancellationException) throw error
-                    val message = if (!isDeviceOnline(context)) {
-                        "Modo offline • seus downloads abrem normalmente"
-                    } else {
-                        when (error) {
-                            is FirebaseFirestoreException -> "Sincronização pausada (${error.code.name})"
-                            else -> "Sincronização temporariamente indisponível"
-                        }
-                    }
-                    libraryViewModel.setCloudSyncStatus(message)
-                }
-                .collect { snapshot ->
-                    val cloudComics = snapshot.comics
-                    val dataFingerprint = buildString {
-                        append(cloudComics.size).append('|')
-                        var acc = 17L
-                        for (c in cloudComics) {
-                            acc = acc * 31L + c.id.hashCode()
-                            acc = acc * 31L + (c.hidden?.hashCode() ?: 0)
-                            acc = acc * 31L + c.currentPage
-                            acc = acc * 31L + c.lastReadAtMs
-                            acc = acc * 31L + c.folderPath.hashCode()
-                            acc = acc * 31L + c.title.hashCode()
-                        }
-                        append(acc)
-                    }
-                    val canPruneDeleted = !snapshot.isFromCache &&
-                        !snapshot.hasPendingWrites &&
-                        initialUploadDone.get()
-
-                    if (dataFingerprint == lastDataFingerprint &&
-                        didInitialMissingUpload &&
-                        (!canPruneDeleted || didAuthoritativePrune)
-                    ) {
-                        return@collect
-                    }
-                    lastDataFingerprint = dataFingerprint
-                    if (canPruneDeleted) {
-                        didAuthoritativePrune = true
-                    }
-
-                    // Reconcile additions, updates, and (on authoritative server snapshots after initial upload) removals
-                    comicRepository.mergeCloudComicsIntoLocal(
-                        cloudComics = cloudComics,
-                        pruneDeletedCloudItems = canPruneDeleted
-                    )
-                    libraryViewModel.setCloudSyncStatus(
-                        "Firebase sincronizado • ${cloudComics.size} HQ(s) na conta"
-                    )
-
-                    // Once per session, silently upload ONLY local comics genuinely missing from Firebase
-                    if (!didInitialMissingUpload) {
-                        didInitialMissingUpload = true
-                        val existingCloudIds = cloudComics.map { it.id }.toSet()
-                        launch(Dispatchers.IO) {
-                            runCatching {
-                                comicRepository.scanAndSyncExistingComicsToCloud(
-                                    forceFullUpload = false,
-                                    knownCloudDocIds = existingCloudIds
-                                )
+        launch(Dispatchers.IO) {
+            try {
+                firestoreSyncRepository.observeUserComicsSnapshots(currentUser.uid)
+                    .debounce(2_000L)
+                    .catch { error ->
+                        if (error is CancellationException) throw error
+                        val message = if (!isDeviceOnline(context)) {
+                            "Modo offline • seus downloads abrem normalmente"
+                        } else {
+                            when (error) {
+                                is FirebaseFirestoreException -> "Sincronização pausada (${error.code.name})"
+                                else -> "Sincronização temporariamente indisponível"
                             }
-                            initialUploadDone.set(true)
-                            // If the first snapshot was already server-authoritative, reconcile any remote deletions now
-                            if (!snapshot.isFromCache && !snapshot.hasPendingWrites) {
+                        }
+                        libraryViewModel.setCloudSyncStatus(message)
+                    }
+                    .collect { snapshot ->
+                        val cloudComics = snapshot.comics
+                        val dataFingerprint = buildString {
+                            append(cloudComics.size).append('|')
+                            var acc = 17L
+                            for (c in cloudComics) {
+                                acc = acc * 31L + c.id.hashCode()
+                                acc = acc * 31L + (c.hidden?.hashCode() ?: 0)
+                                acc = acc * 31L + c.currentPage
+                                acc = acc * 31L + c.lastReadAtMs
+                                acc = acc * 31L + c.folderPath.hashCode()
+                                acc = acc * 31L + c.title.hashCode()
+                            }
+                            append(acc)
+                        }
+                        val canPruneDeleted = !snapshot.isFromCache &&
+                            !snapshot.hasPendingWrites &&
+                            initialUploadDone.get() &&
+                            BackgroundImportService.progress.value == null
+
+                        if (dataFingerprint == lastDataFingerprint &&
+                            didInitialMissingUpload &&
+                            (!canPruneDeleted || didAuthoritativePrune)
+                        ) {
+                            return@collect
+                        }
+                        lastDataFingerprint = dataFingerprint
+                        if (canPruneDeleted) {
+                            didAuthoritativePrune = true
+                        }
+
+                        // Reconcile additions, updates, and (on authoritative server snapshots after initial upload) removals
+                        runCatching {
+                            comicRepository.mergeCloudComicsIntoLocal(
+                                cloudComics = cloudComics,
+                                pruneDeletedCloudItems = canPruneDeleted
+                            )
+                        }
+                        libraryViewModel.setCloudSyncStatus(
+                            "Firebase sincronizado • ${cloudComics.size} HQ(s) na conta"
+                        )
+
+                        // Once per session, silently upload ONLY local comics genuinely missing from Firebase
+                        if (!didInitialMissingUpload) {
+                            didInitialMissingUpload = true
+                            val existingCloudIds = cloudComics.map { it.id }.toSet()
+                            launch(Dispatchers.IO) {
                                 runCatching {
-                                    comicRepository.mergeCloudComicsIntoLocal(
-                                        cloudComics = cloudComics,
-                                        pruneDeletedCloudItems = true
+                                    comicRepository.scanAndSyncExistingComicsToCloud(
+                                        forceFullUpload = false,
+                                        knownCloudDocIds = existingCloudIds
                                     )
+                                }
+                                initialUploadDone.set(true)
+                                // If the first snapshot was already server-authoritative, reconcile any remote deletions now
+                                if (!snapshot.isFromCache && !snapshot.hasPendingWrites && BackgroundImportService.progress.value == null) {
+                                    runCatching {
+                                        comicRepository.mergeCloudComicsIntoLocal(
+                                            cloudComics = cloudComics,
+                                            pruneDeletedCloudItems = true
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            libraryViewModel.setCloudSyncStatus("Modo offline • sincroniza ao reconectar")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                libraryViewModel.setCloudSyncStatus("Modo offline • sincroniza ao reconectar")
+            }
         }
     }
 

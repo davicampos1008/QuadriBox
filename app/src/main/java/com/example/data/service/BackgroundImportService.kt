@@ -95,28 +95,44 @@ class BackgroundImportService : Service() {
     private var processorJob: Job? = null
     private var currentTaskJob: Job? = null
 
+    private var lastNotificationUpdateMs = 0L
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == DownloadNotificationHelper.ACTION_CANCEL_BACKGROUND_IMPORT) {
-            cancelAllInternal()
-            stopSelfSafely()
-            return START_NOT_STICKY
-        }
+        return try {
+            if (intent?.action == DownloadNotificationHelper.ACTION_CANCEL_BACKGROUND_IMPORT) {
+                cancelAllInternal()
+                stopSelfSafely()
+                return START_NOT_STICKY
+            }
 
-        val promoted = promoteToForeground(
-            title = _progress.value?.title ?: "QuadriBox • Importação em segundo plano",
-            statusText = _progress.value?.statusText ?: "Preparando varredura…",
-            progress = _progress.value?.progress ?: -1f
-        )
-        if (!promoted) {
-            stopSelfSafely()
+            val promoted = promoteToForeground(
+                title = _progress.value?.title ?: "QuadriBox • Importação em segundo plano",
+                statusText = _progress.value?.statusText ?: "Preparando varredura…",
+                progress = _progress.value?.progress ?: -1f
+            )
+            if (!promoted) {
+                stopSelfSafely()
+                runQueueInFallbackScope(applicationContext)
+                return START_NOT_STICKY
+            }
+
+            ensureProcessorRunning()
+            START_NOT_STICKY
+        } catch (_: Throwable) {
+            runCatching { stopSelfSafely() }
             runQueueInFallbackScope(applicationContext)
-            return START_NOT_STICKY
+            START_NOT_STICKY
         }
+    }
 
-        ensureProcessorRunning()
-        return START_NOT_STICKY
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ requires dataSync foreground services to stop cleanly on timeout to avoid RemoteServiceException
+        stopSelfSafely()
+        if (pendingQueue.isNotEmpty()) {
+            runQueueInFallbackScope(applicationContext)
+        }
     }
 
     private fun ensureProcessorRunning() {
@@ -138,7 +154,11 @@ class BackgroundImportService : Service() {
                         queuedCount = pendingQueue.size
                     )
                     _progress.value = state
-                    updateForegroundNotification(title, status, pct)
+                    val now = System.currentTimeMillis()
+                    if (now - lastNotificationUpdateMs >= 500L || pct >= 0.99f) {
+                        lastNotificationUpdateMs = now
+                        updateForegroundNotification(title, status, pct)
+                    }
                 }
 
                 updateStatus(task.label, "Iniciando em segundo plano…", -1f)

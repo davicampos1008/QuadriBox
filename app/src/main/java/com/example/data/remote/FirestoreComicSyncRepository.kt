@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.security.MessageDigest
+import java.util.concurrent.Executors
 
 data class CloudComicsSnapshot(
     val comics: List<CloudComic>,
@@ -72,6 +73,9 @@ class FirestoreComicSyncRepository(
 ) {
     private val supportedFormats = setOf("CBZ", "CBR", "PDF", "MOBI", "EPUB", "ZIP", "RAR")
     private val supportedReadingModes = setOf("LTR", "RTL", "WEBTOON")
+    private val snapshotExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "quadribox-firestore-snap").apply { isDaemon = true }
+    }
 
     fun currentUserId(): String? = Firebase.auth.currentUser?.uid
 
@@ -143,15 +147,17 @@ class FirestoreComicSyncRepository(
     fun observeUserHiddenPasswordHash(userId: String): Flow<String?> = callbackFlow {
         val path = "users/$userId"
         val docRef = firestore.collection("users").document(userId)
-        val registration = docRef.addSnapshotListener { snapshot, error ->
+        val registration = docRef.addSnapshotListener(snapshotExecutor) { snapshot, error ->
             if (error != null) {
                 Log.w(TAG, "Profile snapshot listener error on $path: ${error.code} - ${error.message}")
                 close(error)
                 return@addSnapshotListener
             }
-            val hash = snapshot?.getString("hiddenPasswordHash")
-                ?.trim()
-                ?.takeIf { it.contains(':') && it.length in 16..200 }
+            val hash = runCatching {
+                snapshot?.getString("hiddenPasswordHash")
+                    ?.trim()
+                    ?.takeIf { it.contains(':') && it.length in 16..200 }
+            }.getOrNull()
             trySend(hash)
         }
         awaitClose { registration.remove() }
@@ -228,15 +234,18 @@ class FirestoreComicSyncRepository(
             .orderBy("updatedAt", Query.Direction.DESCENDING)
             .limit(10000)
 
-        val registration = query.addSnapshotListener { snapshot, error ->
+        val registration = query.addSnapshotListener(snapshotExecutor) { snapshot, error ->
             if (error != null) {
                 Log.e(TAG, "Snapshot listener error on $path: ${error.code} - ${error.message}")
                 close(error)
                 return@addSnapshotListener
             }
-            val comics = snapshot
-                ?.toObjects(CloudComic::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                .orEmpty()
+            val docs = snapshot?.documents.orEmpty()
+            val comics = ArrayList<CloudComic>(docs.size)
+            for (doc in docs) {
+                val parsed = parseCloudComicSafely(doc)
+                if (parsed != null) comics.add(parsed)
+            }
             val isFromCache = snapshot?.metadata?.isFromCache ?: true
             val hasPendingWrites = snapshot?.metadata?.hasPendingWrites() ?: false
             trySend(
@@ -249,6 +258,75 @@ class FirestoreComicSyncRepository(
         }
         awaitClose { registration.remove() }
     }
+
+    private fun parseCloudComicSafely(doc: DocumentSnapshot): CloudComic? = runCatching {
+        val data = doc.data ?: return null
+        fun str(key: String, default: String = ""): String =
+            (data[key] as? String)?.trim() ?: default
+        fun strOrNull(key: String): String? =
+            (data[key] as? String)?.trim()?.takeIf { it.isNotBlank() }
+        fun numInt(key: String, default: Int = 0): Int = when (val v = data[key]) {
+            is Number -> v.toInt()
+            is String -> v.toIntOrNull() ?: default
+            else -> default
+        }
+        fun numIntOrNull(key: String): Int? = when (val v = data[key]) {
+            is Number -> v.toInt()
+            is String -> v.toIntOrNull()
+            else -> null
+        }
+        fun numLong(key: String, default: Long = 0L): Long = when (val v = data[key]) {
+            is Number -> v.toLong()
+            is String -> v.toLongOrNull() ?: default
+            else -> default
+        }
+        fun boolVal(key: String, default: Boolean = false): Boolean = when (val v = data[key]) {
+            is Boolean -> v
+            is String -> v.equals("true", ignoreCase = true)
+            else -> default
+        }
+        fun boolOrNull(key: String): Boolean? = when (val v = data[key]) {
+            is Boolean -> v
+            is String -> when {
+                v.equals("true", ignoreCase = true) -> true
+                v.equals("false", ignoreCase = true) -> false
+                else -> null
+            }
+            else -> null
+        }
+        CloudComic(
+            id = doc.id,
+            userId = str("userId"),
+            title = str("title"),
+            seriesName = str("seriesName"),
+            folderName = str("folderName"),
+            folderPath = str("folderPath"),
+            author = str("author"),
+            format = str("format", "CBZ").ifBlank { "CBZ" },
+            volumeNumber = numIntOrNull("volumeNumber"),
+            remoteUrl = strOrNull("remoteUrl"),
+            thumbnailUrl = strOrNull("thumbnailUrl"),
+            sourceLabel = str("sourceLabel", "Dispositivo").ifBlank { "Dispositivo" },
+            driveAccountEmail = strOrNull("driveAccountEmail"),
+            driveAuthRequired = boolVal("driveAuthRequired", false),
+            compressedBundle = boolVal("compressedBundle", false),
+            fileSizeBytes = numLong("fileSizeBytes", 0L).coerceAtLeast(0L),
+            totalPages = numInt("totalPages", 0).coerceIn(0, 50000),
+            currentPage = numInt("currentPage", 0).coerceIn(0, 50000),
+            completed = boolVal("completed", false),
+            favorite = boolVal("favorite", false),
+            hidden = boolOrNull("hidden"),
+            bookmarks = str("bookmarks"),
+            readingMode = str("readingMode", ReadingMode.LTR.name).ifBlank { ReadingMode.LTR.name },
+            lastReadAtMs = numLong("lastReadAtMs", 0L).coerceAtLeast(0L),
+            createdAt = runCatching {
+                doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }.getOrNull(),
+            updatedAt = runCatching {
+                doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }.getOrNull()
+        )
+    }.getOrNull()
 
     /**
      * Streams all cloud comics for the authenticated user in real time.
@@ -347,6 +425,7 @@ class FirestoreComicSyncRepository(
      */
     suspend fun uploadMissingComicsBatch(
         comics: List<ComicEntity>,
+        knownExistingDocIds: Set<String>? = null,
         onProgress: (synced: Int, total: Int) -> Unit = { _, _ -> }
     ): Int {
         val uid = currentUserId() ?: return 0
@@ -356,9 +435,16 @@ class FirestoreComicSyncRepository(
             .document(uid)
             .collection("comics")
 
+        val existingIds = knownExistingDocIds
+            ?: fetchExistingCloudDocIds(uid).getOrDefault(emptySet())
+        val uniqueNewComics = comics
+            .distinctBy { computeCloudDocId(it) }
+            .filter { computeCloudDocId(it) !in existingIds }
+        if (uniqueNewComics.isEmpty()) return 0
+
         var synced = 0
-        val total = comics.size
-        val chunks = comics.chunked(200)
+        val total = uniqueNewComics.size
+        val chunks = uniqueNewComics.chunked(200)
         for (chunk in chunks) {
             val batchResult = try {
                 val batch = firestore.batch()
@@ -375,7 +461,7 @@ class FirestoreComicSyncRepository(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Batch create fallback for ${chunk.size} comics: ${e.message}")
+                Log.w(TAG, "Batch create skipped/fallback for ${chunk.size} comics: ${e.message}")
                 false
             }
 
@@ -383,9 +469,12 @@ class FirestoreComicSyncRepository(
                 synced += chunk.size
                 onProgress(synced, total)
             } else {
-                for (comic in chunk) {
-                    if (syncComicToCloud(comic, preferDirectCreate = false).isSuccess) {
-                        synced++
+                // Only retry a small failed chunk; never stall for thousands of sequential reads
+                if (chunk.size <= 40) {
+                    for (comic in chunk) {
+                        if (syncComicToCloud(comic, preferDirectCreate = false).isSuccess) {
+                            synced++
+                        }
                     }
                 }
                 onProgress(synced, total)

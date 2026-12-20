@@ -12,10 +12,13 @@ import com.example.data.repository.ActiveTransfer
 import com.example.data.repository.ComicRepository
 import com.example.data.service.BackgroundImportService
 import com.example.data.service.BackgroundImportTask
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -85,11 +88,14 @@ class DriveViewModel(
             isDriveConnected = authInfo.first,
             connectedDriveEmail = authInfo.second
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
-        initialValue = DriveUiState()
-    )
+    }
+        .conflate()
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = DriveUiState()
+        )
 
     fun setAuthorizingDrive(authorizing: Boolean) {
         localState.update { it.copy(isAuthorizingDrive = authorizing) }

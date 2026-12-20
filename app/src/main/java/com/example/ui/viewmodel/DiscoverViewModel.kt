@@ -8,10 +8,17 @@ import com.example.data.local.ComicRepositorySource
 import com.example.data.local.ReaderPreferences
 import com.example.data.local.SaveDestination
 import com.example.data.repository.ActiveTransfer
+import com.example.data.repository.AdultCategory
 import com.example.data.repository.CatalogComicItem
 import com.example.data.repository.ComicDownloadOption
 import com.example.data.repository.ComicRepository
+import com.example.data.repository.DiscoverGeneralCategory
+import com.example.data.repository.DiscoverLanguageFilter
+import com.example.data.repository.DiscoverSearchFilters
+import com.example.data.repository.DiscoverThemeFilter
 import com.example.data.repository.DiscoveryRepository
+import com.example.data.repository.DownloadHistoryManager
+import com.example.data.repository.DownloadRetryKind
 import com.example.data.repository.OnlineChapterItem
 import com.example.data.repository.OnlineDownloadableComic
 import com.example.data.repository.WebSiteDownloadRequest
@@ -40,6 +47,11 @@ data class DiscoverUiState(
     val query: String = "",
     val mode: DiscoverMode = DiscoverMode.DOWNLOADABLE,
     val sourceFilter: String? = null,
+    val generalCategory: DiscoverGeneralCategory = DiscoverGeneralCategory.ALL,
+    val adultCategory: AdultCategory = AdultCategory.ALL,
+    val languageFilter: DiscoverLanguageFilter = DiscoverLanguageFilter.ALL,
+    val themeFilter: DiscoverThemeFilter = DiscoverThemeFilter.ALL,
+    val onlyCompletedStories: Boolean = true,
     val isLoading: Boolean = false,
     val downloadableSites: List<ComicRepositorySource> = BuiltInRepositories.downloadableSites,
     val onlineReadingSites: List<ComicRepositorySource> = BuiltInRepositories.onlineReadingSources,
@@ -65,6 +77,16 @@ data class DiscoverUiState(
     val error: String? = null,
     val snackbarMessage: String? = null
 ) {
+    val activeFilters: DiscoverSearchFilters
+        get() = DiscoverSearchFilters(
+            generalCategory = generalCategory,
+            adultCategory = adultCategory,
+            language = languageFilter,
+            theme = themeFilter,
+            onlyCompletedStories = onlyCompletedStories,
+            lowBandwidthMode = lowBandwidthDownloadMode
+        )
+
     val filteredDownloadableComics: List<OnlineDownloadableComic>
         get() = if (sourceFilter.isNullOrBlank()) {
             downloadableComics
@@ -101,11 +123,13 @@ class DiscoverViewModel(
             .toMap()
         val downloadSites = BuiltInRepositories.downloadableSites + settings.customRepositories
         val onlineSites = BuiltInRepositories.onlineReadingSources + settings.customRepositories
+        val adultSites = (BuiltInRepositories.adultAndHentaiSources + settings.customRepositories)
+            .distinctBy { it.id }
         state.copy(
             downloadableSites = downloadSites,
             onlineReadingSites = onlineSites,
             repositories = (downloadSites + onlineSites).distinctBy { it.id },
-            adultRepositories = BuiltInRepositories.adultAndHentaiSources,
+            adultRepositories = adultSites,
             adultUnlocked = settings.adultContentUnlocked,
             lowBandwidthDownloadMode = settings.lowBandwidthDownloadMode,
             saveDestination = settings.saveDestination,
@@ -126,7 +150,7 @@ class DiscoverViewModel(
     fun ensureInitialLoaded() {
         val current = localState.value
         if (current.downloadableComics.isEmpty() && !current.isLoading && current.error == null) {
-            runSearch(current.query.ifBlank { "superhero adventure" }, DiscoverMode.DOWNLOADABLE)
+            runSearch(current.query.ifBlank { current.generalCategory.defaultQuery }, DiscoverMode.DOWNLOADABLE)
         }
     }
 
@@ -136,6 +160,64 @@ class DiscoverViewModel(
 
     fun onSourceFilterChange(source: String?) {
         localState.update { it.copy(sourceFilter = source) }
+    }
+
+    fun onGeneralCategoryChange(category: DiscoverGeneralCategory) {
+        localState.update { it.copy(generalCategory = category, sourceFilter = null, error = null) }
+        if (localState.value.mode == DiscoverMode.DOWNLOADABLE) {
+            val q = localState.value.query.ifBlank { category.defaultQuery }
+            runSearch(q, DiscoverMode.DOWNLOADABLE)
+        }
+    }
+
+    fun onAdultCategoryChange(category: AdultCategory) {
+        localState.update { it.copy(adultCategory = category, sourceFilter = null, error = null) }
+        if (localState.value.mode == DiscoverMode.ADULT_18 && uiState.value.adultUnlocked) {
+            runSearch(localState.value.query, DiscoverMode.ADULT_18, forceAdultAllowed = true)
+        }
+    }
+
+    fun onLanguageFilterChange(language: DiscoverLanguageFilter) {
+        localState.update { it.copy(languageFilter = language, sourceFilter = null, error = null) }
+        triggerActiveModeSearch()
+    }
+
+    fun onThemeFilterChange(theme: DiscoverThemeFilter) {
+        localState.update { it.copy(themeFilter = theme, sourceFilter = null, error = null) }
+        triggerActiveModeSearch()
+    }
+
+    fun toggleOnlyCompletedStories() {
+        val next = !localState.value.onlyCompletedStories
+        localState.update {
+            it.copy(
+                onlyCompletedStories = next,
+                sourceFilter = null,
+                error = null,
+                snackbarMessage = if (next) {
+                    "Filtrando somente histórias completas."
+                } else {
+                    "Mostrando histórias completas e em andamento."
+                }
+            )
+        }
+        triggerActiveModeSearch()
+    }
+
+    private fun triggerActiveModeSearch() {
+        val current = localState.value
+        when (current.mode) {
+            DiscoverMode.DOWNLOADABLE -> {
+                val q = current.query.ifBlank { current.generalCategory.defaultQuery }
+                runSearch(q, DiscoverMode.DOWNLOADABLE)
+            }
+            DiscoverMode.ADULT_18 -> {
+                if (uiState.value.adultUnlocked) {
+                    runSearch(current.query, DiscoverMode.ADULT_18, forceAdultAllowed = true)
+                }
+            }
+            else -> Unit
+        }
     }
 
     fun onDirectUrlChange(value: String) {
@@ -156,7 +238,7 @@ class DiscoverViewModel(
                 }
             }
             DiscoverMode.DOWNLOADABLE -> {
-                val q = localState.value.query.ifBlank { "superhero adventure" }
+                val q = localState.value.query.ifBlank { localState.value.generalCategory.defaultQuery }
                 runSearch(q, DiscoverMode.DOWNLOADABLE)
             }
             DiscoverMode.CATALOG -> {
@@ -173,7 +255,7 @@ class DiscoverViewModel(
                 localState.update {
                     it.copy(
                         adultUnlocked = true,
-                        snackbarMessage = "Seção Adulto +18 liberada para pesquisa, leitura online e download."
+                        snackbarMessage = "Seção Adulto +18 liberada com filtros por categoria, idioma, tema e histórias completas."
                     )
                 }
                 runSearch(localState.value.query, DiscoverMode.ADULT_18, forceAdultAllowed = true)
@@ -206,9 +288,9 @@ class DiscoverViewModel(
             localState.update {
                 it.copy(
                     snackbarMessage = if (next) {
-                        "Modo Economia ativado: compacta páginas (data-saver) e retoma downloads via HTTP Range."
+                        "Modo Economia ativado: 100% da qualidade das páginas mantida! Economiza dados nas capas, buscas e pré-carregamento."
                     } else {
-                        "Modo Economia desativado: priorizando resolução máxima (mantendo retomada automática)."
+                        "Modo Economia desativado: buscas completas e pré-carregamento amplo ativados."
                     }
                 )
             }
@@ -289,40 +371,119 @@ class DiscoverViewModel(
     }
 
     fun downloadMangaDexChapter(chapter: OnlineChapterItem) {
+        val fullTitle = "${chapter.seriesTitle} — ${chapter.displayLabel}"
+        val recordId = "md_${chapter.chapterId}"
+        runMangaDexChapterDownload(
+            recordId = recordId,
+            chapterId = chapter.chapterId,
+            displayTitle = fullTitle,
+            seriesTitle = chapter.seriesTitle,
+            chapterLabel = chapter.displayLabel
+        )
+    }
+
+    fun retryMangaDexChapterDownload(
+        recordId: String,
+        chapterId: String,
+        title: String,
+        seriesTitle: String
+    ) {
+        val label = title.substringAfter("—", missingDelimiterValue = "Capítulo").trim().ifBlank { "Capítulo" }
+        runMangaDexChapterDownload(
+            recordId = recordId,
+            chapterId = chapterId,
+            displayTitle = title,
+            seriesTitle = seriesTitle,
+            chapterLabel = label
+        )
+    }
+
+    private fun runMangaDexChapterDownload(
+        recordId: String,
+        chapterId: String,
+        displayTitle: String,
+        seriesTitle: String,
+        chapterLabel: String
+    ) {
         viewModelScope.launch {
             localState.update {
-                it.copy(snackbarMessage = "Preparando .CBZ de \"${chapter.seriesTitle} — ${chapter.displayLabel}\"…")
+                it.copy(snackbarMessage = "Preparando .CBZ em qualidade original de \"$displayTitle\"…")
             }
-            val lowBandwidth = readerPreferences.settingsFlow.first().lowBandwidthDownloadMode
+            DownloadHistoryManager.recordInProgress(
+                id = recordId,
+                title = displayTitle,
+                sourceLabel = "MangaDex",
+                progress = -1f,
+                statusText = "Obtendo páginas em qualidade original…",
+                retryKind = DownloadRetryKind.MANGADEX_CHAPTER,
+                retryChapterId = chapterId,
+                retrySeriesHint = seriesTitle
+            )
+            // Lossless Economy Mode: NEVER downgrade comic page resolution (always preferDataSaver = false)
             val pageUrls = runCatching {
                 discoveryRepository.resolveMangaDexChapterPageUrls(
-                    chapterId = chapter.chapterId,
-                    preferDataSaver = lowBandwidth
+                    chapterId = chapterId,
+                    preferDataSaver = false
                 )
             }.getOrDefault(emptyList())
 
             if (pageUrls.isEmpty()) {
-                localState.update {
-                    it.copy(snackbarMessage = "Não foi possível obter as páginas deste capítulo agora.")
-                }
+                val errMsg = "Não foi possível obter as páginas deste capítulo agora."
+                DownloadHistoryManager.recordFailed(
+                    id = recordId,
+                    title = displayTitle,
+                    sourceLabel = "MangaDex",
+                    errorMessage = errMsg,
+                    retryKind = DownloadRetryKind.MANGADEX_CHAPTER,
+                    retryChapterId = chapterId,
+                    retrySeriesHint = seriesTitle
+                )
+                localState.update { it.copy(snackbarMessage = errMsg) }
                 return@launch
             }
 
+            DownloadHistoryManager.recordInProgress(
+                id = recordId,
+                title = displayTitle,
+                sourceLabel = "MangaDex",
+                progress = 0.2f,
+                statusText = "Baixando ${pageUrls.size} páginas em qualidade original…",
+                retryKind = DownloadRetryKind.MANGADEX_CHAPTER,
+                retryChapterId = chapterId,
+                retrySeriesHint = seriesTitle
+            )
+
             val res = comicRepository.downloadChapterPagesAsCbz(
-                seriesTitle = chapter.seriesTitle,
-                chapterLabel = chapter.displayLabel,
+                seriesTitle = seriesTitle,
+                chapterLabel = chapterLabel,
                 pageUrls = pageUrls,
-                externalId = "md_${chapter.chapterId}",
+                externalId = "md_$chapterId",
                 sourceLabel = "MangaDex"
             )
             res.onSuccess { saved ->
+                DownloadHistoryManager.recordCompleted(
+                    id = recordId,
+                    title = saved.comic.title,
+                    sourceLabel = "MangaDex",
+                    detail = saved.folderSummary,
+                    comicId = saved.comic.id,
+                    isPrivate = saved.comic.isHidden
+                )
                 localState.update {
                     it.copy(snackbarMessage = "\"${saved.comic.title}\" salvo! ${saved.folderSummary}")
                 }
             }.onFailure { err ->
-                localState.update {
-                    it.copy(snackbarMessage = err.message ?: "Falha ao salvar capítulo em .CBZ.")
-                }
+                val msg = err.message ?: "Falha ao salvar capítulo em .CBZ."
+                DownloadHistoryManager.recordFailed(
+                    id = recordId,
+                    title = displayTitle,
+                    sourceLabel = "MangaDex",
+                    errorMessage = msg,
+                    retryKind = DownloadRetryKind.MANGADEX_CHAPTER,
+                    retryChapterId = chapterId,
+                    retrySeriesHint = seriesTitle
+                )
+                localState.update { it.copy(snackbarMessage = msg) }
             }
         }
     }
@@ -334,28 +495,89 @@ class DiscoverViewModel(
             localState.update { it.copy(snackbarMessage = "Cole o link HTTPS direto de um arquivo .CBZ, .CBR ou .PDF.") }
             return
         }
+        val titleHint = seriesHint ?: url.substringAfterLast('/').substringBefore('?').ifBlank { "Download Direto" }
+        val recordId = "direct_${url.hashCode()}"
+        executeDirectArchiveDownload(
+            recordId = recordId,
+            url = url,
+            title = titleHint,
+            seriesHint = seriesHint,
+            clearInputsOnSuccess = overrideUrl == null
+        )
+    }
+
+    fun retryDirectArchiveDownload(
+        recordId: String,
+        url: String,
+        title: String,
+        seriesHint: String?
+    ) {
+        executeDirectArchiveDownload(
+            recordId = recordId,
+            url = url,
+            title = title,
+            seriesHint = seriesHint,
+            clearInputsOnSuccess = false
+        )
+    }
+
+    private fun executeDirectArchiveDownload(
+        recordId: String,
+        url: String,
+        title: String,
+        seriesHint: String?,
+        clearInputsOnSuccess: Boolean
+    ) {
         viewModelScope.launch {
             localState.update {
                 it.copy(
                     isDownloadingDirectUrl = true,
-                    snackbarMessage = "Baixando e verificando arquivo com segurança…"
+                    snackbarMessage = "Baixando e verificando \"$title\" com segurança…"
                 )
             }
+            DownloadHistoryManager.recordInProgress(
+                id = recordId,
+                title = title,
+                sourceLabel = "Link Direto",
+                progress = -1f,
+                statusText = "Baixando arquivo…",
+                retryKind = DownloadRetryKind.DIRECT_URL,
+                retryUrl = url,
+                retrySeriesHint = seriesHint
+            )
             val res = comicRepository.downloadDirectSafeArchiveUrl(url, seriesHint)
             res.onSuccess { saved ->
+                DownloadHistoryManager.recordCompleted(
+                    id = recordId,
+                    title = saved.comic.title,
+                    sourceLabel = "Link Direto",
+                    detail = saved.folderSummary,
+                    comicId = saved.comic.id,
+                    isPrivate = saved.comic.isHidden
+                )
                 localState.update {
                     it.copy(
                         isDownloadingDirectUrl = false,
-                        directUrlInput = if (overrideUrl == null) "" else it.directUrlInput,
-                        directSeriesHintInput = if (overrideUrl == null) "" else it.directSeriesHintInput,
+                        directUrlInput = if (clearInputsOnSuccess) "" else it.directUrlInput,
+                        directSeriesHintInput = if (clearInputsOnSuccess) "" else it.directSeriesHintInput,
                         snackbarMessage = "\"${saved.comic.title}\" salvo! ${saved.folderSummary}"
                     )
                 }
             }.onFailure { err ->
+                val msg = err.message ?: "Download bloqueado ou link inválido."
+                DownloadHistoryManager.recordFailed(
+                    id = recordId,
+                    title = title,
+                    sourceLabel = "Link Direto",
+                    errorMessage = msg,
+                    retryKind = DownloadRetryKind.DIRECT_URL,
+                    retryUrl = url,
+                    retrySeriesHint = seriesHint
+                )
                 localState.update {
                     it.copy(
                         isDownloadingDirectUrl = false,
-                        snackbarMessage = err.message ?: "Download bloqueado ou link inválido."
+                        snackbarMessage = msg
                     )
                 }
             }
@@ -383,37 +605,53 @@ class DiscoverViewModel(
             if (mode == DiscoverMode.ADULT_18 && !forceAdultAllowed && !uiState.value.adultUnlocked) {
                 return@launch
             }
+            val lowBandwidth = runCatching {
+                readerPreferences.settingsFlow.first().lowBandwidthDownloadMode
+            }.getOrDefault(uiState.value.lowBandwidthDownloadMode)
+            val s = localState.value
+            val filters = DiscoverSearchFilters(
+                generalCategory = s.generalCategory,
+                adultCategory = s.adultCategory,
+                language = s.languageFilter,
+                theme = s.themeFilter,
+                onlyCompletedStories = s.onlyCompletedStories,
+                lowBandwidthMode = lowBandwidth
+            )
+
             localState.update { it.copy(isLoading = true, error = null) }
             try {
                 when (mode) {
                     DiscoverMode.DOWNLOADABLE -> {
-                        val items = discoveryRepository.searchDownloadableComics(query)
+                        val items = discoveryRepository.searchDownloadableComics(query, filters)
                         localState.update {
                             it.copy(
                                 isLoading = false,
                                 downloadableComics = items,
                                 error = if (items.isEmpty()) {
-                                    "Nenhuma HQ direta encontrada para \"$query\" nos acervos abertos. Toque em \"Sites no App\" para abrir outros catálogos direto aqui."
+                                    "Nenhuma HQ encontrada com esses filtros. Tente mudar a categoria/idioma ou toque em \"Sites no App\"."
                                 } else null
                             )
                         }
                     }
 
                     DiscoverMode.ADULT_18 -> {
-                        val items = discoveryRepository.searchAdultComics(query)
+                        val items = discoveryRepository.searchAdultComics(query, filters)
                         localState.update {
                             it.copy(
                                 isLoading = false,
                                 adultComics = items,
                                 error = if (items.isEmpty()) {
-                                    "Nenhum título +18 encontrado para \"$query\" na busca direta. Use os sites +18 abaixo direto no app."
+                                    "Nenhum título +18 encontrado na busca direta com esses filtros. Use os sites +18 abaixo (já com a busca filtrada)."
                                 } else null
                             )
                         }
                     }
 
                     DiscoverMode.CATALOG -> {
-                        val items = discoveryRepository.searchCatalog(query.ifBlank { "Batman" })
+                        val items = discoveryRepository.searchCatalog(
+                            query = query.ifBlank { "Batman" },
+                            lowBandwidthMode = lowBandwidth
+                        )
                         localState.update {
                             it.copy(
                                 isLoading = false,
@@ -448,34 +686,92 @@ class DiscoverViewModel(
 
     fun downloadSpecificOption(item: OnlineDownloadableComic, option: ComicDownloadOption) {
         viewModelScope.launch {
+            val recordId = "opt_${option.downloadUrl.hashCode()}"
             localState.update {
                 it.copy(snackbarMessage = "Baixando ${option.format}: \"${option.label}\"…")
             }
+            DownloadHistoryManager.recordInProgress(
+                id = recordId,
+                title = option.label.ifBlank { item.title },
+                sourceLabel = item.source,
+                progress = -1f,
+                statusText = "Baixando ${option.format}…",
+                retryKind = DownloadRetryKind.ONLINE_COMIC,
+                retryUrl = option.downloadUrl,
+                retrySeriesHint = item.title,
+                retryFormat = option.format
+            )
             val result = comicRepository.downloadComicOption(item, option)
             result.onSuccess { saved ->
+                DownloadHistoryManager.recordCompleted(
+                    id = recordId,
+                    title = saved.comic.title,
+                    sourceLabel = item.source,
+                    detail = saved.folderSummary,
+                    comicId = saved.comic.id,
+                    isPrivate = saved.comic.isHidden
+                )
                 localState.update {
                     it.copy(snackbarMessage = "\"${saved.comic.title}\" salvo! ${saved.folderSummary}")
                 }
             }.onFailure { err ->
-                localState.update {
-                    it.copy(snackbarMessage = err.message ?: "Não foi possível baixar este arquivo.")
-                }
+                val msg = err.message ?: "Não foi possível baixar este arquivo."
+                DownloadHistoryManager.recordFailed(
+                    id = recordId,
+                    title = option.label.ifBlank { item.title },
+                    sourceLabel = item.source,
+                    errorMessage = msg,
+                    retryKind = DownloadRetryKind.ONLINE_COMIC,
+                    retryUrl = option.downloadUrl,
+                    retrySeriesHint = item.title,
+                    retryFormat = option.format
+                )
+                localState.update { it.copy(snackbarMessage = msg) }
             }
         }
     }
 
     fun downloadComic(item: OnlineDownloadableComic) {
         viewModelScope.launch {
+            val recordId = "online_${item.id}"
             localState.update { it.copy(snackbarMessage = "Baixando \"${item.title}\" com verificação segura…") }
+            DownloadHistoryManager.recordInProgress(
+                id = recordId,
+                title = item.title,
+                sourceLabel = item.source,
+                progress = -1f,
+                statusText = "Baixando ${item.format}…",
+                retryKind = DownloadRetryKind.ONLINE_COMIC,
+                retryUrl = item.downloadUrl,
+                retrySeriesHint = item.title,
+                retryFormat = item.format
+            )
             val result = comicRepository.downloadOnlineComic(item)
             result.onSuccess { saved ->
+                DownloadHistoryManager.recordCompleted(
+                    id = recordId,
+                    title = saved.comic.title,
+                    sourceLabel = item.source,
+                    detail = saved.folderSummary,
+                    comicId = saved.comic.id,
+                    isPrivate = saved.comic.isHidden
+                )
                 localState.update {
                     it.copy(snackbarMessage = "\"${saved.comic.title}\" salvo! ${saved.folderSummary}")
                 }
             }.onFailure { err ->
-                localState.update {
-                    it.copy(snackbarMessage = err.message ?: "Não foi possível concluir o download.")
-                }
+                val msg = err.message ?: "Não foi possível concluir o download."
+                DownloadHistoryManager.recordFailed(
+                    id = recordId,
+                    title = item.title,
+                    sourceLabel = item.source,
+                    errorMessage = msg,
+                    retryKind = DownloadRetryKind.ONLINE_COMIC,
+                    retryUrl = item.downloadUrl,
+                    retrySeriesHint = item.title,
+                    retryFormat = item.format
+                )
+                localState.update { it.copy(snackbarMessage = msg) }
             }
         }
     }

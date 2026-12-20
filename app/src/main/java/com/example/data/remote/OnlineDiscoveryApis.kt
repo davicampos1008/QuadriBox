@@ -352,9 +352,17 @@ interface MangaDexApi {
         @Query("limit") limit: Int = 12,
         @Query("includes[]") includes: List<String> = listOf("cover_art", "author"),
         @Query("contentRating[]") contentRating: List<String> = listOf("safe", "suggestive"),
+        @Query("status[]") status: List<String>? = null,
+        @Query("originalLanguage[]") originalLanguage: List<String>? = null,
+        @Query("availableTranslatedLanguage[]") availableTranslatedLanguage: List<String>? = null,
+        @Query("includedTags[]") includedTags: List<String>? = null,
+        @Query("excludedTags[]") excludedTags: List<String>? = null,
         @Query("hasAvailableChapters") hasAvailableChapters: String = "true",
         @Query("order[followedCount]") orderFollowed: String? = null
     ): MangaDexListResponse
+
+    @GET("manga/tag")
+    suspend fun getTags(): MangaDexTagListResponse
 
     @GET("manga/{mangaId}/feed")
     suspend fun getMangaChapters(
@@ -372,6 +380,20 @@ interface MangaDexApi {
     ): MangaDexAtHomeResponse
 }
 
+data class MangaDexTagListResponse(
+    val data: List<MangaDexTagDto> = emptyList()
+)
+
+data class MangaDexTagDto(
+    val id: String = "",
+    val attributes: MangaDexTagAttributes? = null
+)
+
+data class MangaDexTagAttributes(
+    val name: Map<String, String> = emptyMap(),
+    val group: String? = null
+)
+
 data class MangaDexListResponse(
     val data: List<MangaDexMangaDto> = emptyList()
 )
@@ -387,6 +409,7 @@ data class MangaDexMangaAttributes(
     val description: Map<String, String> = emptyMap(),
     val year: Int? = null,
     val status: String? = null,
+    val originalLanguage: String? = null,
     val availableTranslatedLanguages: List<String> = emptyList()
 )
 

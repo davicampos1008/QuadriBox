@@ -48,7 +48,7 @@ class QuadriBoxApplication : Application(), ImageLoaderFactory {
             comicDao = database.comicDao(),
             archiveEngine = archiveEngine,
             readerPreferences = readerPreferences,
-            firestoreSyncRepository = firestoreSyncRepositoryOrNull
+            firestoreSyncRepositoryProvider = { firestoreSyncRepositoryOrNull }
         )
     }
     val discoveryRepository: DiscoveryRepository by lazy { DiscoveryRepository() }
@@ -60,8 +60,9 @@ class QuadriBoxApplication : Application(), ImageLoaderFactory {
         super.onCreate()
         CrashGuard.install(this)
         instance = this
-        // Immediately warm up the compact offline shelf snapshot off Main Thread so Frame 1 renders instantly
+        // Immediately warm up the tiny (<20 KB) binary offline snapshot & download history off Main Thread
         LastSectionSnapshotStore.warmUpAsync(this)
+        com.example.data.repository.DownloadHistoryManager.warmUpAsync(this)
         runCatching { DownloadNotificationHelper.ensureChannel(this) }
     }
 

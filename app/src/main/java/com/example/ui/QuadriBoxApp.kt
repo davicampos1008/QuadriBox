@@ -80,10 +80,16 @@ import com.example.data.remote.FirestoreComicSyncRepository
 import com.example.data.remote.GoogleDriveAuthManager
 import com.example.data.remote.NetworkModule
 import com.example.data.repository.ComicRepository
+import com.example.data.repository.DownloadHistoryManager
+import com.example.data.repository.DownloadRecord
+import com.example.data.repository.DownloadRecordStatus
+import com.example.data.repository.DownloadRetryKind
+import com.example.data.repository.WebSiteDownloadRequest
 import com.example.data.service.BackgroundImportService
 import com.example.data.service.BackgroundImportTask
 import com.example.ui.components.CloudComicActionSheet
 import com.example.ui.components.DownloadCompletedPrompt
+import com.example.ui.components.DownloadsManagerSheet
 import com.example.ui.components.GlobalBackgroundImportBar
 import com.example.ui.components.GlobalDownloadCompletedBar
 import com.example.ui.components.UpdateAvailableAlertDialog
@@ -166,7 +172,7 @@ private val topDestinations = listOf(
 @Composable
 fun QuadriBoxApp(
     currentUser: FirebaseUser,
-    firestoreSyncRepository: FirestoreComicSyncRepository?,
+    firestoreSyncRepositoryProvider: () -> FirestoreComicSyncRepository?,
     comicRepository: ComicRepository,
     libraryViewModel: LibraryViewModel,
     trailsViewModel: TrailsViewModel,
@@ -220,6 +226,20 @@ fun QuadriBoxApp(
     var selectedCloudComic by remember { mutableStateOf<ComicEntity?>(null) }
     var completedDownloadPrompt by remember { mutableStateOf<DownloadCompletedPrompt?>(null) }
     var openingHiddenComic by remember { mutableStateOf(false) }
+    var showDownloadsSheet by remember { mutableStateOf(false) }
+
+    val allDownloadRecords by DownloadHistoryManager.records.collectAsStateWithLifecycle()
+    val visibleDownloadRecords = remember(allDownloadRecords, hiddenComicIds) {
+        if (hiddenComicIds.isEmpty()) allDownloadRecords
+        else allDownloadRecords.filterNot { rec -> rec.comicId != null && rec.comicId in hiddenComicIds }
+    }
+    val activeDownloadsCount = remember(visibleDownloadRecords) {
+        visibleDownloadRecords.count { it.status == DownloadRecordStatus.IN_PROGRESS }
+    }
+    val failedDownloadsCount = remember(visibleDownloadRecords) {
+        visibleDownloadRecords.count { it.status == DownloadRecordStatus.FAILED }
+    }
+    val isOfflineNow = !isDeviceOnline(context)
 
     LaunchedEffect(isReaderScreen) {
         if (!isReaderScreen) {
@@ -227,9 +247,10 @@ fun QuadriBoxApp(
         }
     }
 
-    // Immediately wipe any in-app banners or open sheets if their comic was just moved to the hidden folder
+    // Immediately wipe any in-app banners, Downloads Manager items, or open sheets if their comic was moved to the hidden folder
     LaunchedEffect(hiddenComicIds) {
         if (hiddenComicIds.isNotEmpty()) {
+            DownloadHistoryManager.purgeHiddenComics(hiddenComicIds, context = context)
             val promptId = completedDownloadPrompt?.comicId
             if (promptId != null && promptId in hiddenComicIds) {
                 completedDownloadPrompt = null
@@ -237,6 +258,71 @@ fun QuadriBoxApp(
             val cloudId = selectedCloudComic?.id
             if (cloudId != null && cloudId in hiddenComicIds && !isHiddenFolderUnlocked && !openingHiddenComic) {
                 selectedCloudComic = null
+            }
+        }
+    }
+
+    val retryDownloadRecord: (DownloadRecord) -> Unit = { rec ->
+        if (!isDeviceOnline(context)) {
+            Toast.makeText(
+                context,
+                "Sem internet no momento. Conecte-se para repetir \"${rec.title}\".",
+                Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            when (rec.retryKind) {
+                DownloadRetryKind.CLOUD_COMIC -> {
+                    val cid = rec.comicId
+                    if (cid != null) {
+                        BackgroundImportService.enqueue(
+                            context,
+                            BackgroundImportTask.DownloadOrUnpackCloudComic(
+                                comicId = cid,
+                                comicTitle = rec.title,
+                                openWhenReady = false,
+                                isPrivate = false
+                            )
+                        )
+                    }
+                }
+                DownloadRetryKind.VISITED_SITE -> {
+                    val url = rec.retryUrl
+                    if (!url.isNullOrBlank()) {
+                        BackgroundImportService.enqueue(
+                            context,
+                            BackgroundImportTask.DownloadVisitedSiteUrl(
+                                WebSiteDownloadRequest(
+                                    url = url,
+                                    siteName = rec.retrySiteName ?: rec.sourceLabel.removePrefix("Site: "),
+                                    suggestedFileName = rec.retrySuggestedFileName ?: rec.title
+                                )
+                            )
+                        )
+                    }
+                }
+                DownloadRetryKind.DIRECT_URL, DownloadRetryKind.ONLINE_COMIC -> {
+                    val url = rec.retryUrl
+                    if (!url.isNullOrBlank()) {
+                        discoverViewModel.retryDirectArchiveDownload(
+                            recordId = rec.id,
+                            url = url,
+                            title = rec.title,
+                            seriesHint = rec.retrySeriesHint
+                        )
+                    }
+                }
+                DownloadRetryKind.MANGADEX_CHAPTER -> {
+                    val chapterId = rec.retryChapterId
+                    if (!chapterId.isNullOrBlank()) {
+                        discoverViewModel.retryMangaDexChapterDownload(
+                            recordId = rec.id,
+                            chapterId = chapterId,
+                            title = rec.title,
+                            seriesTitle = rec.retrySeriesHint ?: rec.title
+                        )
+                    }
+                }
+                DownloadRetryKind.NONE -> Unit
             }
         }
     }
@@ -253,16 +339,20 @@ fun QuadriBoxApp(
         onPrivateVaultActiveChanged(isPrivateVaultActive)
     }
 
-    // Real-time, silent Firebase Firestore bidirectional sync (runs strictly while authenticated via key(uid))
-    // 1. Pulls any comics present in Firebase that are missing locally on every launch & in real time (silently, zero UI lag).
-    // 2. After receiving the current cloud IDs from the first snapshot, uploads ONLY newly detected local comics not yet in Firebase.
-    LaunchedEffect(currentUser.uid, firestoreSyncRepository) {
+    // Real-time, silent Firebase Firestore bidirectional sync (runs strictly off Main Thread after instant offline startup)
+    LaunchedEffect(currentUser.uid) {
+        if (!isDeviceOnline(context)) {
+            libraryViewModel.setCloudSyncStatus("Modo offline • HQs baixados abrem normalmente")
+        }
+        // Let Frame 1 render instantaneously from the compact binary offline snapshot + Room before waking Firestore
+        delay(1_800L)
+        val firestoreSyncRepository = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching { firestoreSyncRepositoryProvider() }.getOrNull()
+        }
         if (firestoreSyncRepository == null) {
             libraryViewModel.setCloudSyncStatus("Modo offline • sincronização indisponível")
             return@LaunchedEffect
         }
-        // Let the home screen render instantaneously from the compact offline snapshot + Room before background cloud work begins
-        delay(1_800L)
         launch(Dispatchers.IO) {
             runCatching { firestoreSyncRepository.upsertUserProfile(currentUser) }
         }
@@ -862,6 +952,10 @@ fun QuadriBoxApp(
                                         pendingDiscoverQuery = query
                                         navigateTopLevel(QuadriBoxRoutes.ROUTE_DISCOVER)
                                     },
+                                    isOfflineMode = isOfflineNow,
+                                    activeDownloadsCount = activeDownloadsCount,
+                                    failedDownloadsCount = failedDownloadsCount,
+                                    onOpenDownloadsManager = { showDownloadsSheet = true },
                                     showPrivacyBlackout = showPrivacyBlackout
                                 )
                             }
@@ -901,7 +995,10 @@ fun QuadriBoxApp(
                                     onOpenReader = { comicId ->
                                         navController.navigate(QuadriBoxRoutes.readerRoute(comicId))
                                     },
-                                    onOpenOnlineStream = openOnlineStream
+                                    onOpenOnlineStream = openOnlineStream,
+                                    activeDownloadsCount = activeDownloadsCount,
+                                    failedDownloadsCount = failedDownloadsCount,
+                                    onOpenDownloadsManager = { showDownloadsSheet = true }
                                 )
                             }
 
@@ -1086,6 +1183,35 @@ fun QuadriBoxApp(
                 }
             },
             onDismiss = { selectedCloudComic = null }
+        )
+    }
+
+    // Downloads Manager Sheet (In Progress / Completed / Failed with 1-tap Retry — zero hidden vault leaks)
+    if (showDownloadsSheet) {
+        DownloadsManagerSheet(
+            records = visibleDownloadRecords,
+            onOpenCompletedComic = { targetComicId ->
+                coroutineScope.launch {
+                    val comic = runCatching { comicRepository.getComic(targetComicId) }.getOrNull()
+                    if (comic != null && !comic.isHidden) {
+                        navController.navigate(QuadriBoxRoutes.readerRoute(targetComicId))
+                    }
+                }
+            },
+            onRetryRecord = { record -> retryDownloadRecord(record) },
+            onRetryAllFailed = { failedList ->
+                failedList.forEach { retryDownloadRecord(it) }
+            },
+            onCancelAllActive = {
+                BackgroundImportService.cancelAll(context)
+            },
+            onRemoveRecord = { id ->
+                DownloadHistoryManager.removeById(id)
+            },
+            onClearStatus = { status ->
+                DownloadHistoryManager.clearByStatus(status)
+            },
+            onDismiss = { showDownloadsSheet = false }
         )
     }
 }

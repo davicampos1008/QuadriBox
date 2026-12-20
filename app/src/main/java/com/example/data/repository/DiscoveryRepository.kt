@@ -64,7 +64,8 @@ data class OnlineDownloadableComic(
     val hasDirectArchiveDownload: Boolean = true,
     val downloadOptions: List<ComicDownloadOption> = emptyList(),
     val webViewerUrl: String? = null,
-    val includeAdultChapters: Boolean = false
+    val includeAdultChapters: Boolean = false,
+    val isCompletedStory: Boolean = false
 )
 
 data class CoverCandidate(
@@ -105,35 +106,87 @@ class DiscoveryRepository(
     val googleDriveApi: GoogleDriveApi = NetworkModule.googleDriveApi
 ) {
 
+    private val mangaDexTagIdCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile
+    private var mangaDexTagsLoaded = false
+
+    private suspend fun resolveMangaDexTagIds(tagNames: List<String>): List<String> {
+        if (tagNames.isEmpty()) return emptyList()
+        if (!mangaDexTagsLoaded) {
+            runCatching {
+                val tags = mangaDexApi.getTags().data
+                for (t in tags) {
+                    val enName = t.attributes?.name?.get("en")?.trim()?.lowercase()
+                    if (!enName.isNullOrBlank() && t.id.isNotBlank()) {
+                        mangaDexTagIdCache[enName] = t.id
+                    }
+                }
+                mangaDexTagsLoaded = true
+            }
+        }
+        return tagNames.mapNotNull { name ->
+            mangaDexTagIdCache[name.trim().lowercase()]
+        }.distinct()
+    }
+
     /**
      * Searches multiple live open comic repositories in parallel (MangaDex PT-BR/EN,
      * Internet Archive Public Comics, Golden Age / Digital Comic Museum / Indie Comics)
-     * strictly filtering out borrowing-restricted (HTTP 401) files and collecting all
-     * public download formats (.CBZ, .CBR, .PDF) per comic.
+     * honoring category, language, theme, completed-stories-only, and lossless economy mode.
      */
-    suspend fun searchDownloadableComics(rawQuery: String): List<OnlineDownloadableComic> =
+    suspend fun searchDownloadableComics(
+        rawQuery: String,
+        filters: DiscoverSearchFilters = DiscoverSearchFilters(onlyCompletedStories = false)
+    ): List<OnlineDownloadableComic> =
         withContext(Dispatchers.IO) {
             val clean = sanitizeSearchQuery(rawQuery)
             val baseSeriesQuery = extractBaseSeriesQuery(clean)
-            val translatedEn = translateCommonPtQueryToEn(baseSeriesQuery.ifBlank { clean })
+            val effectiveArchiveQuery = buildString {
+                if (clean.isNotBlank()) append(clean)
+                else if (filters.generalCategory.defaultQuery.isNotBlank()) append(filters.generalCategory.defaultQuery)
+                if (filters.theme.keywordHint.isNotBlank() && !clean.contains(filters.theme.keywordHint, ignoreCase = true)) {
+                    if (isNotEmpty()) append(' ')
+                    append(filters.theme.keywordHint)
+                }
+            }.trim()
+            val translatedEn = translateCommonPtQueryToEn(baseSeriesQuery.ifBlank { effectiveArchiveQuery })
+            val lowBandwidth = filters.lowBandwidthMode
+
+            val includedTagIds = resolveMangaDexTagIds(
+                filters.generalCategory.includedTagNames + filters.theme.includedTagNames
+            ).takeIf { it.isNotEmpty() }
+            val excludedTagIds = resolveMangaDexTagIds(filters.theme.excludedTagNames)
+                .takeIf { it.isNotEmpty() }
 
             coroutineScope {
                 val mangaDexJob = async {
-                    searchMangaDexComics(clean, baseSeriesQuery, translatedEn)
+                    searchMangaDexComics(
+                        cleanQuery = clean,
+                        baseSeriesQuery = baseSeriesQuery,
+                        englishFallback = translatedEn,
+                        filters = filters,
+                        includedTagIds = includedTagIds,
+                        excludedTagIds = excludedTagIds
+                    )
                 }
                 val archivePrimaryJob = async {
+                    val primaryLimit = if (lowBandwidth) 5 else 12
                     val exact = searchInternetArchiveComics(
-                        cleanQuery = clean,
-                        collectionHint = null,
+                        cleanQuery = effectiveArchiveQuery,
+                        collectionHint = filters.generalCategory.archiveClause,
+                        languageClause = filters.language.archiveLanguageClause,
+                        onlyCompletedStories = filters.onlyCompletedStories,
                         sourceLabel = "Internet Archive",
-                        maxItems = 12
+                        maxItems = primaryLimit
                     )
-                    if (exact.size < 4 && baseSeriesQuery.isNotBlank() && !baseSeriesQuery.equals(clean, ignoreCase = true)) {
+                    if (!lowBandwidth && exact.size < 4 && baseSeriesQuery.isNotBlank() && !baseSeriesQuery.equals(effectiveArchiveQuery, ignoreCase = true)) {
                         val relaxed = searchInternetArchiveComics(
                             cleanQuery = baseSeriesQuery,
-                            collectionHint = null,
+                            collectionHint = filters.generalCategory.archiveClause,
+                            languageClause = filters.language.archiveLanguageClause,
+                            onlyCompletedStories = filters.onlyCompletedStories,
                             sourceLabel = "Internet Archive",
-                            maxItems = 10
+                            maxItems = 8
                         )
                         (exact + relaxed).distinctBy { it.id }
                     } else {
@@ -141,16 +194,19 @@ class DiscoveryRepository(
                     }
                 }
                 val archiveGoldenAgeJob = async {
+                    if (lowBandwidth) return@async emptyList()
                     val q = when {
                         translatedEn.isNotBlank() && !translatedEn.equals(clean, ignoreCase = true) -> translatedEn
                         baseSeriesQuery.isNotBlank() -> baseSeriesQuery
-                        else -> clean
+                        else -> effectiveArchiveQuery
                     }
                     searchInternetArchiveComics(
                         cleanQuery = q,
                         collectionHint = "(collection:digitalcomicmuseum OR collection:goldenagecomics OR collection:comics_inbox OR collection:undergroundcomix OR collection:indie_comics)",
+                        languageClause = filters.language.archiveLanguageClause,
+                        onlyCompletedStories = filters.onlyCompletedStories,
                         sourceLabel = "Acervo Era de Ouro",
-                        maxItems = 10
+                        maxItems = 8
                     )
                 }
 
@@ -158,7 +214,6 @@ class DiscoveryRepository(
                 val archivePrimary = archivePrimaryJob.await()
                 val archiveGolden = archiveGoldenAgeJob.await()
 
-                // Interleave so user immediately sees both PT-BR/EN readable series and direct CBZ/CBR/PDF issues!
                 val combined = mutableListOf<OnlineDownloadableComic>()
                 val maxLen = maxOf(mangaDexItems.size, archivePrimary.size, archiveGolden.size)
                 for (i in 0 until maxLen) {
@@ -174,75 +229,144 @@ class DiscoveryRepository(
     private suspend fun searchMangaDexComics(
         cleanQuery: String,
         baseSeriesQuery: String,
-        englishFallback: String
+        englishFallback: String,
+        filters: DiscoverSearchFilters,
+        includedTagIds: List<String>?,
+        excludedTagIds: List<String>?
     ): List<OnlineDownloadableComic> {
         val primaryQuery = baseSeriesQuery.ifBlank { cleanQuery }
+        val statusList = if (filters.onlyCompletedStories) listOf("completed") else null
+        val origLangs = filters.generalCategory.originalLanguages.takeIf { it.isNotEmpty() }
+        val transLangs = filters.language.mangaDexTranslatedLanguages.takeIf { it.isNotEmpty() }
+        val limit = if (filters.lowBandwidthMode) 6 else 12
+
         val primary = runCatching {
-            if (primaryQuery.isBlank()) {
-                mangaDexApi.searchManga(
-                    title = null,
-                    limit = 10,
-                    orderFollowed = "desc"
-                ).data
-            } else {
-                mangaDexApi.searchManga(title = primaryQuery, limit = 12).data
-            }
+            mangaDexApi.searchManga(
+                title = primaryQuery.takeIf { it.isNotBlank() },
+                limit = limit,
+                status = statusList,
+                originalLanguage = origLangs,
+                availableTranslatedLanguage = transLangs,
+                includedTags = includedTagIds,
+                excludedTags = excludedTagIds,
+                orderFollowed = if (primaryQuery.isBlank()) "desc" else null
+            ).data
         }.getOrDefault(emptyList())
 
-        val secondary = if (primary.size < 4 && englishFallback.isNotBlank() && !englishFallback.equals(primaryQuery, ignoreCase = true)) {
+        val secondary = if (!filters.lowBandwidthMode && primary.size < 4 && englishFallback.isNotBlank() && !englishFallback.equals(primaryQuery, ignoreCase = true)) {
             runCatching {
-                mangaDexApi.searchManga(title = englishFallback, limit = 8).data
+                mangaDexApi.searchManga(
+                    title = englishFallback,
+                    limit = 8,
+                    status = statusList,
+                    originalLanguage = origLangs,
+                    availableTranslatedLanguage = transLangs,
+                    includedTags = includedTagIds,
+                    excludedTags = excludedTagIds
+                ).data
             }.getOrDefault(emptyList())
         } else emptyList()
 
         return mapMangaDexListToComics(
             dtos = (primary + secondary).distinctBy { it.id },
             sourceLabel = "MangaDex",
-            includeAdultChapters = false
+            includeAdultChapters = false,
+            lowBandwidthCovers = filters.lowBandwidthMode
         )
     }
 
     /**
-     * Searches adult (+18) manga, ecchi, doujinshi, and underground comics across MangaDex (+18)
-     * and Internet Archive open adult/underground collections for online reading or CBZ/PDF download.
+     * Searches adult (+18) comics, animated parodies, manga/doujinshi, manhwas, magazines,
+     * and Brazilian humor comics across MangaDex (+18) and Internet Archive with nested
+     * language, theme (Hetero, Gay/Yaoi, Lesbian/Yuri, Interracial, etc.), completed-only,
+     * and lossless economy mode support.
      */
-    suspend fun searchAdultComics(rawQuery: String): List<OnlineDownloadableComic> =
+    suspend fun searchAdultComics(
+        rawQuery: String,
+        filters: DiscoverSearchFilters = DiscoverSearchFilters(onlyCompletedStories = true)
+    ): List<OnlineDownloadableComic> =
         withContext(Dispatchers.IO) {
             val clean = sanitizeSearchQuery(rawQuery)
             val baseQuery = extractBaseSeriesQuery(clean)
+            val lowBandwidth = filters.lowBandwidthMode
+            val adultCat = filters.adultCategory
+
+            val includedTagIds = resolveMangaDexTagIds(
+                adultCat.includedTagNames + filters.theme.includedTagNames
+            ).takeIf { it.isNotEmpty() }
+            val excludedTagIds = resolveMangaDexTagIds(filters.theme.excludedTagNames)
+                .takeIf { it.isNotEmpty() }
+
+            val statusList = if (filters.onlyCompletedStories) listOf("completed") else null
+            val origLangs = adultCat.originalLanguages.takeIf { it.isNotEmpty() }
+            val transLangs = when {
+                filters.language.mangaDexTranslatedLanguages.isNotEmpty() -> filters.language.mangaDexTranslatedLanguages
+                adultCat == AdultCategory.BRAZILIAN_HUMOR -> listOf("pt-br", "pt")
+                else -> null
+            }
+            val mdLimit = if (lowBandwidth) 7 else 16
+            val archiveLimit = if (lowBandwidth) 5 else 10
+
+            val archiveQuery = buildString {
+                if (clean.isNotBlank()) append(clean)
+                else if (adultCat.archiveKeywords.isNotBlank()) append(adultCat.archiveKeywords)
+                if (filters.theme.keywordHint.isNotBlank() && !clean.contains(filters.theme.keywordHint, ignoreCase = true)) {
+                    if (isNotEmpty()) append(' ')
+                    append(filters.theme.keywordHint)
+                }
+            }.trim()
 
             coroutineScope {
                 val mangaDexAdultJob = async {
                     val q = baseQuery.ifBlank { clean }
-                    val dtos = runCatching {
-                        if (q.isBlank()) {
-                            mangaDexApi.searchManga(
-                                title = null,
-                                limit = 16,
-                                contentRating = listOf("erotica", "pornographic"),
-                                orderFollowed = "desc"
-                            ).data
-                        } else {
-                            mangaDexApi.searchManga(
-                                title = q,
-                                limit = 16,
-                                contentRating = listOf("erotica", "pornographic")
-                            ).data
-                        }
+                    val primaryDtos = runCatching {
+                        mangaDexApi.searchManga(
+                            title = q.takeIf { it.isNotBlank() },
+                            limit = mdLimit,
+                            contentRating = listOf("erotica", "pornographic"),
+                            status = statusList,
+                            originalLanguage = origLangs,
+                            availableTranslatedLanguage = transLangs,
+                            includedTags = includedTagIds,
+                            excludedTags = excludedTagIds,
+                            orderFollowed = if (q.isBlank()) "desc" else null
+                        ).data
                     }.getOrDefault(emptyList())
+
+                    // Relax only originalLanguage if strict combination returned 0 items (keeping completed/language/theme filters!)
+                    val finalDtos = if (primaryDtos.isEmpty() && !lowBandwidth && origLangs != null) {
+                        runCatching {
+                            mangaDexApi.searchManga(
+                                title = q.takeIf { it.isNotBlank() },
+                                limit = mdLimit,
+                                contentRating = listOf("erotica", "pornographic"),
+                                status = statusList,
+                                availableTranslatedLanguage = transLangs,
+                                includedTags = includedTagIds,
+                                excludedTags = excludedTagIds,
+                                orderFollowed = if (q.isBlank()) "desc" else null
+                            ).data
+                        }.getOrDefault(emptyList())
+                    } else {
+                        primaryDtos
+                    }
+
                     mapMangaDexListToComics(
-                        dtos = dtos,
+                        dtos = finalDtos,
                         sourceLabel = "MangaDex +18",
-                        includeAdultChapters = true
+                        includeAdultChapters = true,
+                        lowBandwidthCovers = lowBandwidth
                     )
                 }
 
                 val archiveAdultJob = async {
                     searchInternetArchiveComics(
-                        cleanQuery = clean,
-                        collectionHint = "(subject:erotica OR subject:hentai OR subject:\"adult comics\" OR collection:undergroundcomix OR collection:erotica)",
+                        cleanQuery = archiveQuery,
+                        collectionHint = adultCat.archiveClause,
+                        languageClause = filters.language.archiveLanguageClause,
+                        onlyCompletedStories = filters.onlyCompletedStories,
                         sourceLabel = "Archive +18",
-                        maxItems = 10
+                        maxItems = archiveLimit
                     )
                 }
 
@@ -258,10 +382,20 @@ class DiscoveryRepository(
             }
         }
 
+    internal fun buildMangaDexCoverUrl(
+        mangaId: String,
+        coverFile: String,
+        lowBandwidthCovers: Boolean
+    ): String {
+        val sizeSuffix = if (lowBandwidthCovers) "256" else "512"
+        return "https://uploads.mangadex.org/covers/$mangaId/$coverFile.$sizeSuffix.jpg"
+    }
+
     private fun mapMangaDexListToComics(
         dtos: List<com.example.data.remote.MangaDexMangaDto>,
         sourceLabel: String,
-        includeAdultChapters: Boolean
+        includeAdultChapters: Boolean,
+        lowBandwidthCovers: Boolean = false
     ): List<OnlineDownloadableComic> {
         return dtos.mapNotNull { dto ->
             val attrs = dto.attributes ?: return@mapNotNull null
@@ -274,7 +408,7 @@ class DiscoveryRepository(
             val coverRel = dto.relationships.firstOrNull { it.type == "cover_art" }
             val coverFile = coverRel?.attributes?.get("fileName") as? String
             val coverUrl = if (!coverFile.isNullOrBlank()) {
-                "https://uploads.mangadex.org/covers/${dto.id}/$coverFile.512.jpg"
+                buildMangaDexCoverUrl(dto.id, coverFile, lowBandwidthCovers)
             } else ""
 
             val authorName = dto.relationships
@@ -290,6 +424,7 @@ class DiscoveryRepository(
                 it.equals("pt-br", ignoreCase = true) || it.equals("pt", ignoreCase = true)
             }
             val langTag = if (hasPtBr) "PT-BR" else "EN"
+            val isCompleted = attrs.status.equals("completed", ignoreCase = true)
 
             OnlineDownloadableComic(
                 id = "md_${dto.id}",
@@ -307,7 +442,8 @@ class DiscoveryRepository(
                 languageTag = langTag,
                 hasDirectArchiveDownload = false,
                 webViewerUrl = "https://mangadex.org/title/${dto.id}",
-                includeAdultChapters = includeAdultChapters
+                includeAdultChapters = includeAdultChapters,
+                isCompletedStory = isCompleted
             )
         }
     }
@@ -380,26 +516,32 @@ class DiscoveryRepository(
         cleanQuery: String,
         collectionHint: String?,
         sourceLabel: String,
-        maxItems: Int
+        maxItems: Int,
+        languageClause: String? = null,
+        onlyCompletedStories: Boolean = false
     ): List<OnlineDownloadableComic> {
         val scopeClause = collectionHint
             ?: "(collection:comics OR collection:comic_books OR collection:goldenagecomics OR collection:digitalcomicmuseum OR collection:comics_inbox OR subject:comics OR subject:\"comic books\" OR subject:\"graphic novels\" OR format:\"Comic Book ZIP\" OR format:\"Comic Book RAR\")"
 
         // Strictly exclude Controlled Digital Lending / restricted items that return HTTP 401 on direct download
         val openAccessClause = "NOT access-restricted-item:true AND NOT collection:inlibrary AND NOT collection:printdisabled"
+        val completedClause = if (onlyCompletedStories) {
+            " AND NOT title:preview AND NOT title:sample AND NOT title:teaser"
+        } else ""
+        val langPart = languageClause?.takeIf { it.isNotBlank() }?.let { " AND $it" }.orEmpty()
 
         val luceneQuery = if (cleanQuery.isBlank()) {
-            "mediatype:texts AND $scopeClause AND $openAccessClause AND (format:\"Comic Book ZIP\" OR format:\"Single Page Processed JP2 ZIP\" OR format:\"Comic Book RAR\")"
+            "mediatype:texts AND $scopeClause AND $openAccessClause$completedClause$langPart AND (format:\"Comic Book ZIP\" OR format:\"Single Page Processed JP2 ZIP\" OR format:\"Comic Book RAR\")"
         } else {
-            "($cleanQuery) AND mediatype:texts AND $scopeClause AND $openAccessClause"
+            "($cleanQuery) AND mediatype:texts AND $scopeClause AND $openAccessClause$completedClause$langPart"
         }
 
         val docs = runCatching {
-            archiveApi.searchComics(query = luceneQuery, rows = maxItems + 8).response?.docs.orEmpty()
+            archiveApi.searchComics(query = luceneQuery, rows = maxItems + 6).response?.docs.orEmpty()
         }.getOrDefault(emptyList())
 
         return coroutineScope {
-            docs.take(maxItems + 4).mapNotNull { doc ->
+            docs.take(maxItems + 3).mapNotNull { doc ->
                 val identifier = doc.identifier ?: return@mapNotNull null
                 async {
                     resolveArchiveComicFile(
@@ -409,7 +551,7 @@ class DiscoveryRepository(
                         year = doc.year.orEmpty(),
                         description = doc.descriptionText,
                         sourceLabel = sourceLabel
-                    )
+                    )?.copy(isCompletedStory = true)
                 }
             }.awaitAll().filterNotNull().take(maxItems)
         }
@@ -537,20 +679,30 @@ class DiscoveryRepository(
     /**
      * Searches Open Library and Jikan for rich graphic novel & manga metadata and covers.
      */
-    suspend fun searchCatalog(query: String): List<CatalogComicItem> = withContext(Dispatchers.IO) {
+    suspend fun searchCatalog(
+        query: String,
+        lowBandwidthMode: Boolean = false
+    ): List<CatalogComicItem> = withContext(Dispatchers.IO) {
         val clean = query.trim()
         if (clean.isBlank()) return@withContext emptyList()
+        val jikanLimit = if (lowBandwidthMode) 5 else 8
+        val openLibLimit = if (lowBandwidthMode) 6 else 10
+        val openLibCoverSize = if (lowBandwidthMode) "M" else "L"
 
         coroutineScope {
             val jikanDeferred = async {
                 runCatching {
-                    jikanApi.searchManga(clean, limit = 8).data.mapNotNull { dto ->
+                    jikanApi.searchManga(clean, limit = jikanLimit).data.mapNotNull { dto ->
                         val title = dto.titleEnglish?.takeIf { it.isNotBlank() } ?: dto.title ?: return@mapNotNull null
                         CatalogComicItem(
                             id = "mal_${dto.malId}",
                             title = title,
                             author = dto.authors.mapNotNull { it.name }.joinToString(", ").ifBlank { "Mangá / HQ" },
-                            coverUrl = dto.images?.jpg?.largeImageUrl ?: dto.images?.jpg?.imageUrl,
+                            coverUrl = if (lowBandwidthMode) {
+                                dto.images?.jpg?.imageUrl ?: dto.images?.jpg?.largeImageUrl
+                            } else {
+                                dto.images?.jpg?.largeImageUrl ?: dto.images?.jpg?.imageUrl
+                            },
                             volumesCount = dto.volumes,
                             yearOrStatus = dto.status ?: "",
                             synopsis = dto.synopsis.orEmpty().take(260),
@@ -562,9 +714,9 @@ class DiscoveryRepository(
 
             val openLibDeferred = async {
                 runCatching {
-                    openLibraryApi.searchWorks("$clean comic", limit = 10).docs.mapNotNull { doc ->
+                    openLibraryApi.searchWorks("$clean comic", limit = openLibLimit).docs.mapNotNull { doc ->
                         val title = doc.title ?: return@mapNotNull null
-                        val coverUrl = doc.coverId?.let { "https://covers.openlibrary.org/b/id/$it-L.jpg" }
+                        val coverUrl = doc.coverId?.let { "https://covers.openlibrary.org/b/id/$it-$openLibCoverSize.jpg" }
                         CatalogComicItem(
                             id = "ol_${doc.key ?: title.hashCode()}",
                             title = title,

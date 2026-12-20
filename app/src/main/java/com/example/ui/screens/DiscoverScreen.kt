@@ -27,8 +27,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Link
@@ -38,6 +40,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stream
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -76,7 +80,11 @@ import com.example.R
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicRepositorySource
 import com.example.data.local.SaveDestination
+import com.example.data.repository.AdultCategory
 import com.example.data.repository.CatalogComicItem
+import com.example.data.repository.DiscoverGeneralCategory
+import com.example.data.repository.DiscoverLanguageFilter
+import com.example.data.repository.DiscoverThemeFilter
 import com.example.data.repository.OnlineDownloadableComic
 import com.example.ui.components.ActiveTransfersBanner
 import com.example.ui.components.ComicArtworkCover
@@ -98,7 +106,10 @@ fun DiscoverScreen(
     initialSearchQuery: String?,
     onConsumeInitialQuery: () -> Unit,
     onOpenReader: (Long) -> Unit,
-    onOpenOnlineStream: (OnlineStreamRequest, Boolean) -> Unit
+    onOpenOnlineStream: (OnlineStreamRequest, Boolean) -> Unit,
+    activeDownloadsCount: Int = 0,
+    failedDownloadsCount: Int = 0,
+    onOpenDownloadsManager: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -152,11 +163,13 @@ fun DiscoverScreen(
             )
             DiscoverMode.ADULT_18 -> listOf(
                 "Populares +18" to "",
-                "Hentai" to "hentai",
-                "Ecchi" to "ecchi",
+                "Simpsons / Paródias" to "simpsons parody",
+                "Futurama / Animadas" to "futurama cartoon",
+                "Família Sacana / Tufos" to "familia sacana",
+                "Manhwa +18" to "manhwa",
                 "Doujinshi" to "doujinshi",
-                "Underground Comix" to "underground",
-                "Mangá Adulto" to "adult"
+                "Revistas +18" to "adult magazine",
+                "Underground Comix" to "underground"
             )
         }
     }
@@ -182,16 +195,59 @@ fun DiscoverScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item {
-                Column(modifier = Modifier.padding(top = 8.dp)) {
-                    Text(
-                        text = stringResource(R.string.discover_title),
-                        style = MaterialTheme.typography.headlineLarge
-                    )
-                    Text(
-                        text = "Pesquise HQs e mangás com prévia direta de capas para abrir, ler ou baixar (.CBZ, .CBR e .PDF) dentro do app",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.discover_title),
+                            style = MaterialTheme.typography.headlineLarge
+                        )
+                        Text(
+                            text = "Pesquise HQs e mangás por categoria, idioma e tema para ler online ou baixar (.CBZ, .CBR e .PDF)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    val totalDownloadBadge = activeDownloadsCount + failedDownloadsCount
+                    IconButton(
+                        onClick = onOpenDownloadsManager,
+                        modifier = Modifier.testTag("discover_downloads_button")
+                    ) {
+                        BadgedBox(
+                            badge = {
+                                if (totalDownloadBadge > 0) {
+                                    Badge(
+                                        containerColor = if (failedDownloadsCount > 0) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        }
+                                    ) {
+                                        Text(
+                                            text = if (totalDownloadBadge > 99) "99+" else totalDownloadBadge.toString()
+                                        )
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = "Ver downloads (em andamento, concluídos e com erro)",
+                                tint = if (failedDownloadsCount > 0) {
+                                    MaterialTheme.colorScheme.error
+                                } else if (activeDownloadsCount > 0) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
+                            )
+                        }
+                    }
                 }
             }
 
@@ -271,7 +327,7 @@ fun DiscoverScreen(
                         }
                         Text(
                             text = if (uiState.lowBandwidthDownloadMode) {
-                                "Ativado: reduz peso de imagens (data-saver) e retoma arquivos pausados via HTTP Range."
+                                "Ativado: mantém 100% da qualidade original das páginas das HQs, economizando dados nas capas, buscas e pré-carregamento + retomada automática (.part)."
                             } else {
                                 "Downloads usam retomada automática (.part / Range) mesmo em conexões instáveis."
                             },
@@ -349,6 +405,86 @@ fun DiscoverScreen(
 
             // MODE 1 (DEFAULT): Live Visual Comic Previews across MangaDex + Internet Archive + Golden Age
             if (uiState.mode == DiscoverMode.DOWNLOADABLE) {
+                // Structured category, language, theme & completed-only filters
+                item {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Categorias",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                DiscoverGeneralCategory.entries.forEach { cat ->
+                                    FilterChip(
+                                        selected = uiState.generalCategory == cat,
+                                        onClick = { viewModel.onGeneralCategoryChange(cat) },
+                                        label = { Text(cat.labelPt) },
+                                        modifier = Modifier.testTag("discover_cat_${cat.name.lowercase()}")
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                DiscoverLanguageFilter.entries.forEach { lang ->
+                                    FilterChip(
+                                        selected = uiState.languageFilter == lang,
+                                        onClick = { viewModel.onLanguageFilterChange(lang) },
+                                        label = { Text(lang.labelPt) },
+                                        modifier = Modifier.testTag("discover_lang_${lang.name.lowercase()}")
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilterChip(
+                                    selected = uiState.onlyCompletedStories,
+                                    onClick = viewModel::toggleOnlyCompletedStories,
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    label = { Text("Somente completas") },
+                                    modifier = Modifier.testTag("discover_only_completed_toggle")
+                                )
+                                DiscoverThemeFilter.entries.forEach { theme ->
+                                    FilterChip(
+                                        selected = uiState.themeFilter == theme,
+                                        onClick = { viewModel.onThemeFilterChange(theme) },
+                                        label = { Text(theme.labelPt) },
+                                        modifier = Modifier.testTag("discover_theme_${theme.name.lowercase()}")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (availableSources.size > 1 && !uiState.isLoading) {
                     item {
                         Row(
@@ -773,7 +909,7 @@ fun DiscoverScreen(
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "Pesquise para ler online em capítulos/streaming ou baixar direto.",
+                                    text = "Escolha categoria, idioma, tema e histórias completas para buscar ou abrir sites no app.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -786,6 +922,103 @@ fun DiscoverScreen(
                                 Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("Bloquear")
+                            }
+                        }
+                    }
+
+                    // Rich Adult (+18) Categories + Nested Language, Theme & Completed-Only Filters
+                    item {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Categoria +18",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    AdultCategory.entries.forEach { cat ->
+                                        FilterChip(
+                                            selected = uiState.adultCategory == cat,
+                                            onClick = { viewModel.onAdultCategoryChange(cat) },
+                                            label = { Text(cat.labelPt) },
+                                            modifier = Modifier.testTag("discover_adult_cat_${cat.name.lowercase()}")
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = uiState.adultCategory.subtitlePt,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+
+                                Text(
+                                    text = "Idioma",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    DiscoverLanguageFilter.entries.forEach { lang ->
+                                        FilterChip(
+                                            selected = uiState.languageFilter == lang,
+                                            onClick = { viewModel.onLanguageFilterChange(lang) },
+                                            label = { Text(lang.labelPt) },
+                                            modifier = Modifier.testTag("discover_adult_lang_${lang.name.lowercase()}")
+                                        )
+                                    }
+                                }
+
+                                Text(
+                                    text = "Tema / Gênero e Status",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = uiState.onlyCompletedStories,
+                                        onClick = viewModel::toggleOnlyCompletedStories,
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.CheckCircle,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        label = { Text("Somente histórias completas") },
+                                        modifier = Modifier.testTag("discover_adult_only_completed_toggle")
+                                    )
+                                    DiscoverThemeFilter.entries.forEach { theme ->
+                                        FilterChip(
+                                            selected = uiState.themeFilter == theme,
+                                            onClick = { viewModel.onThemeFilterChange(theme) },
+                                            label = { Text(theme.labelPt) },
+                                            modifier = Modifier.testTag("discover_adult_theme_${theme.name.lowercase()}")
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -884,38 +1117,63 @@ fun DiscoverScreen(
                     }
 
                     item {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(
-                                text = "Sites e Catálogos +18 no App (${uiState.adultRepositories.size})",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = "Abra diretamente no aplicativo para ler online ou baixar arquivos para \"Downloads dos Sites\".",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Sites e Catálogos +18 no App (${uiState.adultRepositories.size})",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = "A busca nos sites abaixo já aplica sua categoria, idioma, tema e filtro de histórias completas.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = { showAddRepoDialog = true },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.testTag("discover_adult_add_repo_button")
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Adicionar")
+                            }
                         }
                     }
 
+                    val enrichedAdultWebQuery = uiState.activeFilters.buildWebSearchQuery(
+                        rawQuery = uiState.query,
+                        isAdultMode = true
+                    )
                     itemsIndexed(uiState.adultRepositories, key = { idx, repo -> "adult_repo_${idx}_${repo.id}" }) { _, repo ->
                         RepositorySourceCard(
                             repo = repo,
-                            searchQuery = uiState.query.trim(),
+                            searchQuery = enrichedAdultWebQuery,
                             onOpenSiteInApp = {
                                 inAppViewer = InAppViewerState(title = repo.name, url = repo.baseUrl)
                             },
                             onSearchSiteInApp = {
-                                val q = uiState.query.trim()
-                                val url = if (q.isNotBlank()) repo.buildDirectSearchUrl(q) else repo.baseUrl
+                                val url = if (enrichedAdultWebQuery.isNotBlank()) {
+                                    repo.buildDirectSearchUrl(enrichedAdultWebQuery)
+                                } else {
+                                    repo.baseUrl
+                                }
                                 inAppViewer = InAppViewerState(title = repo.name, url = url)
                             },
                             onBrowseNativePreviews = null,
-                            onRemoveCustom = null
+                            onRemoveCustom = if (repo.isCustom) {
+                                { viewModel.removeCustomRepository(repo.domain) }
+                            } else null
                         )
                     }
                 }
@@ -1286,17 +1544,37 @@ private fun DownloadableComicRowCard(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text(
-                    text = listOfNotNull(
-                        item.source.uppercase(),
-                        formatSummary.takeIf { it.isNotBlank() && item.downloadOptions.size > 1 }
-                    ).joinToString(" • "),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = listOfNotNull(
+                            item.source.uppercase(),
+                            formatSummary.takeIf { it.isNotBlank() && item.downloadOptions.size > 1 }
+                        ).joinToString(" • "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (item.isCompletedStory) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = "COMPLETA",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
                 Text(
                     text = item.title,
                     style = MaterialTheme.typography.titleMedium,

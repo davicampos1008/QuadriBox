@@ -12,6 +12,8 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.QuadriBoxApplication
 import com.example.data.notifications.DownloadNotificationHelper
+import com.example.data.repository.DownloadHistoryManager
+import com.example.data.repository.DownloadRetryKind
 import com.example.data.repository.WebSiteDownloadRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -283,6 +285,19 @@ class BackgroundImportService : Service() {
 
                             is BackgroundImportTask.DownloadOrUnpackCloudComic -> {
                                 val isHiddenNow = task.isPrivate || (repo.getComic(task.comicId)?.isHidden == true)
+                                val recordId = "cloud_dl_${task.comicId}"
+                                if (!isHiddenNow) {
+                                    DownloadHistoryManager.recordInProgress(
+                                        id = recordId,
+                                        title = task.comicTitle,
+                                        sourceLabel = "Google Drive / Nuvem",
+                                        progress = 0f,
+                                        statusText = "Preparando download…",
+                                        comicId = task.comicId,
+                                        isPrivate = false,
+                                        retryKind = DownloadRetryKind.CLOUD_COMIC
+                                    )
+                                }
                                 val res = repo.materializeCloudComicOnDemand(
                                     comicId = task.comicId,
                                     onProgress = { status, pct ->
@@ -290,12 +305,33 @@ class BackgroundImportService : Service() {
                                             updateStatus("QuadriBox", "Sincronizando dados…", pct)
                                         } else {
                                             updateStatus(task.comicTitle, status, pct)
+                                            DownloadHistoryManager.recordInProgress(
+                                                id = recordId,
+                                                title = task.comicTitle,
+                                                sourceLabel = "Google Drive / Nuvem",
+                                                progress = pct,
+                                                statusText = status,
+                                                comicId = task.comicId,
+                                                isPrivate = false,
+                                                retryKind = DownloadRetryKind.CLOUD_COMIC
+                                            )
                                         }
                                     }
                                 )
                                 val stillHidden = isHiddenNow || (repo.getComic(task.comicId)?.isHidden == true)
+                                if (stillHidden) {
+                                    DownloadHistoryManager.purgeHiddenComics(setOf(task.comicId), setOf(task.comicTitle), applicationContext)
+                                }
                                 res.onSuccess { materialized ->
                                     if (!stillHidden) {
+                                        DownloadHistoryManager.recordCompleted(
+                                            id = recordId,
+                                            title = task.comicTitle,
+                                            sourceLabel = "Google Drive / Nuvem",
+                                            detail = materialized.summary,
+                                            comicId = materialized.primaryComicId,
+                                            isPrivate = false
+                                        )
                                         emitOutcome(
                                             message = materialized.summary,
                                             isError = false,
@@ -312,6 +348,15 @@ class BackgroundImportService : Service() {
                                 }.onFailure { err ->
                                     if (!stillHidden) {
                                         val msg = err.message ?: "Erro ao baixar ou descompactar esta HQ."
+                                        DownloadHistoryManager.recordFailed(
+                                            id = recordId,
+                                            title = task.comicTitle,
+                                            sourceLabel = "Google Drive / Nuvem",
+                                            errorMessage = msg,
+                                            comicId = task.comicId,
+                                            isPrivate = false,
+                                            retryKind = DownloadRetryKind.CLOUD_COMIC
+                                        )
                                         emitOutcome(msg, isError = true)
                                         DownloadNotificationHelper.notifyImportCompleted(
                                             applicationContext,
@@ -324,14 +369,45 @@ class BackgroundImportService : Service() {
                             }
 
                             is BackgroundImportTask.DownloadVisitedSiteUrl -> {
+                                val recordId = "site_${task.request.url.hashCode()}"
+                                val displayTitle = task.request.suggestedFileName?.takeIf { it.isNotBlank() } ?: task.request.siteName
+                                DownloadHistoryManager.recordInProgress(
+                                    id = recordId,
+                                    title = displayTitle,
+                                    sourceLabel = "Site: ${task.request.siteName}",
+                                    progress = 0f,
+                                    statusText = "Conectando ao site…",
+                                    retryKind = DownloadRetryKind.VISITED_SITE,
+                                    retryUrl = task.request.url,
+                                    retrySiteName = task.request.siteName,
+                                    retrySuggestedFileName = task.request.suggestedFileName
+                                )
                                 val res = repo.downloadFromVisitedSite(
                                     request = task.request,
                                     onProgress = { status, pct ->
                                         updateStatus(task.request.siteName, status, pct)
+                                        DownloadHistoryManager.recordInProgress(
+                                            id = recordId,
+                                            title = displayTitle,
+                                            sourceLabel = "Site: ${task.request.siteName}",
+                                            progress = pct,
+                                            statusText = status,
+                                            retryKind = DownloadRetryKind.VISITED_SITE,
+                                            retryUrl = task.request.url,
+                                            retrySiteName = task.request.siteName,
+                                            retrySuggestedFileName = task.request.suggestedFileName
+                                        )
                                     }
                                 )
                                 res.onSuccess { saved ->
                                     val msg = "\"${saved.comic.title}\" salvo na pasta ${saved.comic.folderPath}!"
+                                    DownloadHistoryManager.recordCompleted(
+                                        id = recordId,
+                                        title = saved.comic.title,
+                                        sourceLabel = "Site: ${task.request.siteName}",
+                                        detail = saved.folderSummary,
+                                        comicId = saved.comic.id
+                                    )
                                     emitOutcome(
                                         message = msg,
                                         isError = false,
@@ -346,6 +422,16 @@ class BackgroundImportService : Service() {
                                     )
                                 }.onFailure { err ->
                                     val msg = err.message ?: "Não foi possível baixar o arquivo do site."
+                                    DownloadHistoryManager.recordFailed(
+                                        id = recordId,
+                                        title = displayTitle,
+                                        sourceLabel = "Site: ${task.request.siteName}",
+                                        errorMessage = msg,
+                                        retryKind = DownloadRetryKind.VISITED_SITE,
+                                        retryUrl = task.request.url,
+                                        retrySiteName = task.request.siteName,
+                                        retrySuggestedFileName = task.request.suggestedFileName
+                                    )
                                     emitOutcome(msg, isError = true)
                                     DownloadNotificationHelper.notifyImportCompleted(
                                         applicationContext,
@@ -446,6 +532,7 @@ class BackgroundImportService : Service() {
         currentTaskJob?.cancel()
         processorJob?.cancel()
         _progress.value = null
+        DownloadHistoryManager.markAllInProgressCancelled()
     }
 
     private fun stopSelfSafely() {
@@ -638,6 +725,7 @@ class BackgroundImportService : Service() {
                     isPrivate = true
                 )
             }
+            DownloadHistoryManager.purgeHiddenComics(hiddenIds, context = context)
             if (context != null) {
                 DownloadNotificationHelper.cancelAllDownloadNotifications(context)
             }
@@ -647,6 +735,7 @@ class BackgroundImportService : Service() {
             pendingQueue.clear()
             fallbackJob?.cancel()
             _progress.value = null
+            DownloadHistoryManager.markAllInProgressCancelled()
             val intent = Intent(context.applicationContext, BackgroundImportService::class.java).apply {
                 action = DownloadNotificationHelper.ACTION_CANCEL_BACKGROUND_IMPORT
             }

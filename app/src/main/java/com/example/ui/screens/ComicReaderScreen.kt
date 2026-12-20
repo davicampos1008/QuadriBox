@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
+import android.os.Build
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CloudDownload
@@ -89,6 +91,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
@@ -237,14 +240,26 @@ fun ComicReaderScreen(
         }
     }
 
-    // Immersive fullscreen system-bar controller (active in Fullscreen Mode & Touch-Lock Mode)
+    // Immersive fullscreen system-bar + display-cutout (notch) edge-to-edge controller
     DisposableEffect(immersiveActive, activity, view) {
         val window = activity?.window
+        val originalCutoutMode = if (window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes.layoutInDisplayCutoutMode
+        } else 0
         if (window != null) {
             val controller = WindowCompat.getInsetsController(window, view)
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             if (immersiveActive) {
                 controller.hide(WindowInsetsCompat.Type.systemBars())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val lp = window.attributes
+                    lp.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    } else {
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                    window.attributes = lp
+                }
             } else {
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
@@ -253,6 +268,11 @@ fun ComicReaderScreen(
             val w = activity?.window
             if (w != null) {
                 WindowCompat.getInsetsController(w, view).show(WindowInsetsCompat.Type.systemBars())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val lp = w.attributes
+                    lp.layoutInDisplayCutoutMode = originalCutoutMode
+                    w.attributes = lp
+                }
             }
         }
     }
@@ -296,10 +316,16 @@ fun ComicReaderScreen(
         } else null
     }
 
+    val effectiveCanvasColor = if (isFullscreenMode) {
+        Color.Black
+    } else {
+        Color(settings.readerBackgroundTheme.colorHex)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(settings.readerBackgroundTheme.colorHex))
+            .background(effectiveCanvasColor)
             .focusRequester(readerFocusRequester)
             .focusable()
             .onPreviewKeyEvent { keyEvent ->
@@ -372,7 +398,9 @@ fun ComicReaderScreen(
                 }
 
                 val comicSessionKey = current.comic?.id ?: current.title
-                val pagePaddingDp = settings.pagePaddingDp
+                val pagePaddingDp = if (isFullscreenMode) 0 else settings.pagePaddingDp
+                val singlePageTargetWidth = if (isFullscreenMode) 2048 else 1600
+                val webtoonTargetWidth = if (isFullscreenMode) 1600 else 1320
                 val toggleHudSafe = {
                     if (isTouchLocked) {
                         showUnlockOverlay = !showUnlockOverlay
@@ -411,7 +439,7 @@ fun ComicReaderScreen(
                                 pagePaddingDp = pagePaddingDp,
                                 animatePageTurn = settings.animatePageTurn,
                                 colorFilter = pageColorFilter,
-                                loadBitmap = { idx -> viewModel.loadPageBitmap(idx, 1320) },
+                                loadBitmap = { idx -> viewModel.loadPageBitmap(idx, webtoonTargetWidth) },
                                 onPageVisible = viewModel::onPageChanged,
                                 onToggleHud = toggleHudSafe
                             )
@@ -420,6 +448,7 @@ fun ComicReaderScreen(
                                 hudVisible = hudVisible && !isTouchLocked,
                                 isFullscreenMode = isFullscreenMode,
                                 isTouchLocked = isTouchLocked,
+                                pageFitMode = settings.pageFitMode,
                                 ready = current,
                                 totalPages = totalPages,
                                 showMiniProgress = settings.showMiniProgressBar,
@@ -436,6 +465,7 @@ fun ComicReaderScreen(
                                 },
                                 onActivateTouchLock = activateTouchLock,
                                 onCycleMode = { viewModel.setReadingMode(nextReadingMode(current.readingMode)) },
+                                onCycleFitMode = { viewModel.setPageFitMode(nextPageFitMode(settings.pageFitMode)) },
                                 onJumpToPage = { page -> viewModel.onPageChanged(page) }
                             )
                         }
@@ -482,7 +512,7 @@ fun ComicReaderScreen(
                                     tapZonesEnabled = settings.tapZonesEnabled && !isTouchLocked,
                                     pagePaddingDp = pagePaddingDp,
                                     colorFilter = pageColorFilter,
-                                    loadBitmap = { viewModel.loadPageBitmap(pageIndex, 1600) },
+                                    loadBitmap = { viewModel.loadPageBitmap(pageIndex, singlePageTargetWidth) },
                                     onZoomStateChange = { zoomed ->
                                         if (pageIndex == pagerState.currentPage) {
                                             isCurrentPageZoomed = zoomed
@@ -507,6 +537,7 @@ fun ComicReaderScreen(
                                 hudVisible = hudVisible && !isTouchLocked,
                                 isFullscreenMode = isFullscreenMode,
                                 isTouchLocked = isTouchLocked,
+                                pageFitMode = settings.pageFitMode,
                                 ready = current,
                                 totalPages = totalPages,
                                 showMiniProgress = settings.showMiniProgressBar,
@@ -523,6 +554,7 @@ fun ComicReaderScreen(
                                 },
                                 onActivateTouchLock = activateTouchLock,
                                 onCycleMode = { viewModel.setReadingMode(nextReadingMode(current.readingMode)) },
+                                onCycleFitMode = { viewModel.setPageFitMode(nextPageFitMode(settings.pageFitMode)) },
                                 onJumpToPage = { page ->
                                     scope.launch {
                                         val clamped = page.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
@@ -612,45 +644,7 @@ fun ComicReaderScreen(
                     }
                 }
 
-                // Exit Fullscreen option when user taps screen inside Fullscreen Mode (non-locked)
-                AnimatedVisibility(
-                    visible = isFullscreenMode && !isTouchLocked && hudVisible,
-                    enter = fadeIn() + slideInVertically { -it },
-                    exit = fadeOut() + slideOutVertically { -it },
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(top = 74.dp)
-                ) {
-                    Surface(
-                        onClick = exitFullscreen,
-                        shape = RoundedCornerShape(24.dp),
-                        color = Color(0xE6141824),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("reader_exit_fullscreen_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 18.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.FullscreenExit,
-                                contentDescription = "Sair do modo tela cheia",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text(
-                                text = "Sair da Tela Cheia",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = Color.White,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-                }
+                // Fullscreen quick controls (Fit Mode + Exit Fullscreen) are integrated cleanly into ReaderHudLayer's top HUD bar so they never overlap.
 
                 // End-of-issue quick card on the last page (Next in Trail / Search Next / Free Storage)
                 val showEndCard = totalPages > 1 && current.currentPage == totalPages - 1 && !dismissedEndCard && !isTouchLocked
@@ -984,7 +978,13 @@ private fun ZoomableComicPage(
                 detectTapGestures(
                     onDoubleTap = { tapOffset ->
                         scope.launch {
-                            if (scaleAnim.value > 1.08f) {
+                            val currentScale = scaleAnim.value
+                            val targetScale = when {
+                                currentScale < 1.35f -> 2.0f
+                                currentScale < 2.65f -> 3.2f
+                                else -> 1.0f
+                            }
+                            if (targetScale <= 1.01f) {
                                 launch { scaleAnim.animateTo(1f, spring(stiffness = Spring.StiffnessMediumLow)) }
                                 launch { offsetXAnim.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow)) }
                                 val (_, maxY1x) = panBoundsFor(1f)
@@ -995,7 +995,6 @@ private fun ZoomableComicPage(
                                     )
                                 }
                             } else {
-                                val targetScale = 2.3f
                                 val (maxX, maxY) = panBoundsFor(targetScale)
                                 val centerX = containerSize.width / 2f
                                 val centerY = containerSize.height / 2f
@@ -1074,6 +1073,7 @@ private fun ZoomableComicPage(
                 contentDescription = "Página ${pageIndex + 1}",
                 contentScale = contentScale,
                 colorFilter = colorFilter,
+                filterQuality = FilterQuality.High,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(pagePaddingDp.dp)
@@ -1142,6 +1142,7 @@ private fun WebtoonPageItem(
             contentDescription = "Página ${pageIndex + 1}",
             contentScale = ContentScale.FillWidth,
             colorFilter = colorFilter,
+            filterQuality = FilterQuality.High,
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(aspect)
@@ -1168,6 +1169,7 @@ private fun ReaderHudLayer(
     hudVisible: Boolean,
     isFullscreenMode: Boolean,
     isTouchLocked: Boolean,
+    pageFitMode: PageFitMode,
     ready: ReaderLoadState.Ready,
     totalPages: Int,
     showMiniProgress: Boolean,
@@ -1179,6 +1181,7 @@ private fun ReaderHudLayer(
     onToggleFullscreen: () -> Unit,
     onActivateTouchLock: () -> Unit,
     onCycleMode: () -> Unit,
+    onCycleFitMode: () -> Unit,
     onJumpToPage: (Int) -> Unit
 ) {
     val isBookmarked = ready.currentPage in ready.bookmarkedPages
@@ -1187,7 +1190,7 @@ private fun ReaderHudLayer(
     } else 0f
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Subtle always-visible mini progress bar + page pill when HUD is hidden
+        // Subtle mini progress bar when HUD is hidden (hairline-only in fullscreen so zero artwork is obscured!)
         AnimatedVisibility(
             visible = !hudVisible && showMiniProgress && totalPages > 0,
             enter = fadeIn(),
@@ -1195,30 +1198,32 @@ private fun ReaderHudLayer(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .then(if (isFullscreenMode) Modifier else Modifier.navigationBarsPadding())
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xA60A0C12),
-                    modifier = Modifier
-                        .align(Alignment.End)
-                        .padding(end = 10.dp, bottom = 6.dp)
-                ) {
-                    Text(
-                        text = "${ready.currentPage + 1}/$totalPages • ${(progressFraction * 100f).roundToInt()}%",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFFDCE2F0),
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
+                if (!isFullscreenMode) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xA60A0C12),
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .padding(end = 10.dp, bottom = 6.dp)
+                    ) {
+                        Text(
+                            text = "${ready.currentPage + 1}/$totalPages • ${(progressFraction * 100f).roundToInt()}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFDCE2F0),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
                 LinearProgressIndicator(
                     progress = { progressFraction },
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
-                    trackColor = Color(0x551F2433),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = if (isFullscreenMode) 0.72f else 0.85f),
+                    trackColor = if (isFullscreenMode) Color(0x331F2433) else Color(0x551F2433),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(3.dp)
+                        .height(if (isFullscreenMode) 2.dp else 3.dp)
                 )
             }
         }
@@ -1351,6 +1356,83 @@ private fun ReaderHudLayer(
                             contentDescription = stringResource(R.string.reader_settings),
                             tint = Color.White
                         )
+                    }
+                }
+
+                // Clean, non-overlapping Fullscreen quick bar (Fit Mode cycler + Exit Fullscreen)
+                if (isFullscreenMode && !isTouchLocked) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            onClick = onToggleFullscreen,
+                            shape = RoundedCornerShape(24.dp),
+                            color = Color(0xE6141824),
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                            ),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("reader_exit_fullscreen_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FullscreenExit,
+                                    contentDescription = "Sair do modo tela cheia",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Sair da Tela Cheia",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        if (ready.readingMode != ReadingMode.WEBTOON) {
+                            Surface(
+                                onClick = onCycleFitMode,
+                                shape = RoundedCornerShape(24.dp),
+                                color = Color(0xE6141824),
+                                border = androidx.compose.foundation.BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)
+                                ),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("reader_fullscreen_fit_chip")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AspectRatio,
+                                        contentDescription = "Alternar enquadramento da página",
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = pageFitMode.labelPt,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1487,4 +1569,10 @@ private fun nextReadingMode(current: ReadingMode): ReadingMode = when (current) 
     ReadingMode.LTR -> ReadingMode.RTL
     ReadingMode.RTL -> ReadingMode.WEBTOON
     ReadingMode.WEBTOON -> ReadingMode.LTR
+}
+
+private fun nextPageFitMode(current: PageFitMode): PageFitMode = when (current) {
+    PageFitMode.FIT_PAGE -> PageFitMode.FIT_WIDTH
+    PageFitMode.FIT_WIDTH -> PageFitMode.FILL
+    PageFitMode.FILL -> PageFitMode.FIT_PAGE
 }

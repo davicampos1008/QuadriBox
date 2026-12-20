@@ -173,10 +173,10 @@ class ReaderViewModel(
                 val resolvedPageUrls = when {
                     !request.directPageUrls.isNullOrEmpty() -> request.directPageUrls
                     !request.mangaDexChapterId.isNullOrBlank() -> {
-                        val lowBandwidth = readerPreferences.settingsFlow.first().lowBandwidthDownloadMode
+                        // Always preserve 100% original comic page resolution even in Internet Economy mode
                         discoveryRepository.resolveMangaDexChapterPageUrls(
                             chapterId = request.mangaDexChapterId,
-                            preferDataSaver = lowBandwidth
+                            preferDataSaver = false
                         )
                     }
                     else -> null
@@ -546,11 +546,18 @@ class ReaderViewModel(
     private fun prefetchAround(pageIndex: Int) {
         val ready = _state.value as? ReaderLoadState.Ready ?: return
         val total = ready.totalPages
-        viewModelScope.launch(Dispatchers.IO) {
+        val lowBandwidth = readerSettings.value.lowBandwidthDownloadMode
+        val targets = if (lowBandwidth && ready.isOnlineStream) {
+            // Economy mode: cut background speculative page downloads by 66% without reducing image quality
+            listOf(pageIndex + 1)
+        } else {
             listOf(pageIndex + 1, pageIndex + 2, pageIndex - 1)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            targets
                 .filter { it in 0 until total }
                 .forEach { idx ->
-                    runCatching { loadPageBitmap(idx, targetWidthPx = 1320) }
+                    runCatching { loadPageBitmap(idx, targetWidthPx = 1800) }
                 }
         }
     }

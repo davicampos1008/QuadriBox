@@ -408,18 +408,18 @@ object BuiltInRepositories {
     )
 
     /**
-     * Dedicated repositories for adult (+18) comics, doujinshi, and hentai manga.
+     * Dedicated repositories for adult (+18) comics, parodies, manhwas, magazines, and doujinshi.
      * Shown inside Explore only when the user unlocks the +18 section.
      */
     val adultAndHentaiSources: List<ComicRepositorySource> = listOf(
         ComicRepositorySource(
             id = "mangadex_adult",
-            name = "MangaDex +18 (Ecchi / Hentai)",
+            name = "MangaDex +18 (Completas PT-BR/EN)",
             domain = "mangadex.org",
-            baseUrl = "https://mangadex.org/titles?content=erotica,pornographic",
-            searchUrlTemplate = "https://mangadex.org/search?q={query}&content=erotica,pornographic",
-            category = "Mangás +18",
-            description = "Catálogo erótico e adulto com capítulos para ler online ou salvar em .CBZ.",
+            baseUrl = "https://mangadex.org/titles?content=erotica,pornographic&status=completed",
+            searchUrlTemplate = "https://mangadex.org/search?q={query}&content=erotica,pornographic&status=completed",
+            category = "Mangás & Manhwas +18",
+            description = "Catálogo erótico e adulto com filtro de histórias completas, PT-BR, Yaoi/Yuri e salvamento em .CBZ.",
             supportsDirectArchive = true
         ),
         ComicRepositorySource(
@@ -429,18 +429,108 @@ object BuiltInRepositories {
             baseUrl = "https://archive.org/details/undergroundcomix",
             searchUrlTemplate = "https://archive.org/search?query={query}+erotica",
             category = "HQs +18 (.CBZ/.PDF)",
-            description = "Quadrinhos underground e adultos abertos para leitura online ou download direto.",
+            description = "Quadrinhos underground, paródias e edições completas para leitura online ou download direto.",
             supportsDirectArchive = true
         ),
         ComicRepositorySource(
+            id = "archive_magazines_adult",
+            name = "Archive — Revistas Ilustradas & Glamour",
+            domain = "archive.org",
+            baseUrl = "https://archive.org/details/magazine_rack?query=glamour+pinup",
+            searchUrlTemplate = "https://archive.org/search?query={query}+magazine+pinup+OR+glamour",
+            category = "Revistas / Ilustradas",
+            description = "Acervo histórico aberto de revistas adultas, pin-ups e edições ilustradas completas em PDF/CBZ.",
+            supportsDirectArchive = true
+        ),
+        ComicRepositorySource(
+            id = "8muses",
+            name = "8muses (HQs & Paródias Animadas +18)",
+            domain = "comics.8muses.com",
+            baseUrl = "https://comics.8muses.com/",
+            searchUrlTemplate = "https://comics.8muses.com/search?q={query}",
+            category = "HQs & Paródias +18",
+            description = "Quadrinhos ocidentais coloridos, paródias de desenhos animados e séries adultas organizadas.",
+            supportsDirectArchive = false
+        ),
+        ComicRepositorySource(
+            id = "toomics_ptbr",
+            name = "Toomics Brasil (Manhwas +18)",
+            domain = "toomics.com",
+            baseUrl = "https://toomics.com/por",
+            searchUrlTemplate = "https://toomics.com/por/webtoon/search?search={query}",
+            category = "Manhwas PT-BR +18",
+            description = "Plataforma oficial de manhwas e webtoons adultos coloridos traduzidos para português.",
+            supportsDirectArchive = false
+        ),
+        ComicRepositorySource(
+            id = "lezhin_mature",
+            name = "Lezhin Comics (Manhwas / BL / GL)",
+            domain = "lezhinus.com",
+            baseUrl = "https://www.lezhinus.com/en",
+            searchUrlTemplate = "https://www.lezhinus.com/en/search?q={query}",
+            category = "Manhwas / Yaoi / Yuri",
+            description = "Catálogo oficial de manhwas adultos com filtros de histórias completas, Hétero, BL (Gay) e GL (Lésbico).",
+            supportsDirectArchive = false
+        ),
+        ComicRepositorySource(
+            id = "batoto_mature",
+            name = "BATO.TO (+18 Multilíngue)",
+            domain = "bato.to",
+            baseUrl = "https://bato.to/v3x-search?genres=adult,smut&orig_status=completed",
+            searchUrlTemplate = "https://bato.to/search?word={query}",
+            category = "Mangás & Manhwas PT-BR",
+            description = "Filtros avançados por idioma (PT-BR), status completo, hétero, yaoi, yuri e webtoons coloridos.",
+            supportsDirectArchive = false
+        ),
+        ComicRepositorySource(
+            id = "tapas_mature",
+            name = "Tapas Mature (Webcomics +18)",
+            domain = "tapas.io",
+            baseUrl = "https://tapas.io/comics?b=MATURE",
+            searchUrlTemplate = "https://tapas.io/search?q={query}",
+            category = "Webcomics & Indie +18",
+            description = "Quadrinhos independentes e webcomics com temática adulta, romance, BL e GL.",
+            supportsDirectArchive = false
+        ),
+        ComicRepositorySource(
+            id = "globalcomix_mature",
+            name = "GlobalComix +18 (HQs Ocidentais)",
+            domain = "globalcomix.com",
+            baseUrl = "https://globalcomix.com/comics?audience=18plus",
+            searchUrlTemplate = "https://globalcomix.com/search?q={query}",
+            category = "HQs Ocidentais +18",
+            description = "Quadrinhos ocidentais e graphic novels para maiores de 18 anos com leitura direta no app.",
+            supportsDirectArchive = false
+        ),
+        ComicRepositorySource(
             id = "nhentai",
-            name = "nHentai",
+            name = "nHentai (Doujinshi / Paródias)",
             domain = "nhentai.net",
             baseUrl = "https://nhentai.net/",
             searchUrlTemplate = "https://nhentai.net/search/?q={query}",
-            category = "Doujinshi & Hentai",
-            description = "Acervo de doujinshis e hentai em múltiplos idiomas (inclusive português) no app.",
+            category = "Doujinshi & Paródias",
+            description = "Acervo de doujinshis e paródias com filtros por idioma (portuguese), tags e histórias completas.",
             supportsDirectArchive = true
+        ),
+        ComicRepositorySource(
+            id = "ehentai",
+            name = "E-Hentai (Western / Paródias / Mangás)",
+            domain = "e-hentai.org",
+            baseUrl = "https://e-hentai.org/",
+            searchUrlTemplate = "https://e-hentai.org/?f_search={query}",
+            category = "Acervo Global +18",
+            description = "Banco aberto com seções dedicadas para Western Comics, Paródias Animadas, Mangás e Revistas.",
+            supportsDirectArchive = false
+        ),
+        ComicRepositorySource(
+            id = "hitomi",
+            name = "Hitomi.la (Doujinshi / Western / CG)",
+            domain = "hitomi.la",
+            baseUrl = "https://hitomi.la/",
+            searchUrlTemplate = "https://hitomi.la/search.html?{query}",
+            category = "Doujinshi & HQs +18",
+            description = "Galerias rápidas de mangás adultos, quadrinhos ocidentais e paródias por idioma e categoria.",
+            supportsDirectArchive = false
         ),
         ComicRepositorySource(
             id = "hentairead",
@@ -448,8 +538,9 @@ object BuiltInRepositories {
             domain = "hentairead.com",
             baseUrl = "https://hentairead.com/",
             searchUrlTemplate = "https://hentairead.com/?s={query}",
-            category = "Leitura Online +18",
-            description = "Mangás hentai traduzidos para leitura contínua dentro do aplicativo."
+            category = "Mangás +18",
+            description = "Mangás hentai traduzidos e completos para leitura contínua dentro do aplicativo.",
+            supportsDirectArchive = false
         ),
         ComicRepositorySource(
             id = "tsumino",
@@ -458,34 +549,8 @@ object BuiltInRepositories {
             baseUrl = "https://www.tsumino.com/",
             searchUrlTemplate = "https://www.tsumino.com/#?Text={query}",
             category = "Catálogo Hentai",
-            description = "Catálogo organizado por tags e séries para leitura direta de doujinshis."
-        ),
-        ComicRepositorySource(
-            id = "hitomi",
-            name = "Hitomi.la",
-            domain = "hitomi.la",
-            baseUrl = "https://hitomi.la/",
-            searchUrlTemplate = "https://hitomi.la/search.html?{query}",
-            category = "Doujinshi & HQs +18",
-            description = "Leitor rápido de galerias hentai, mangás adultos e artist CGs."
-        ),
-        ComicRepositorySource(
-            id = "ehentai",
-            name = "E-Hentai",
-            domain = "e-hentai.org",
-            baseUrl = "https://e-hentai.org/",
-            searchUrlTemplate = "https://e-hentai.org/?f_search={query}",
-            category = "Acervo Global +18",
-            description = "Maior banco aberto de galerias doujinshi, mangás adultos e western comics +18."
-        ),
-        ComicRepositorySource(
-            id = "8muses",
-            name = "8muses (HQs +18)",
-            domain = "comics.8muses.com",
-            baseUrl = "https://comics.8muses.com/",
-            searchUrlTemplate = "https://comics.8muses.com/search?q={query}",
-            category = "HQs Ocidentais +18",
-            description = "Quadrinhos ocidentais e tiras adultas ilustradas para leitura direta no app."
+            description = "Catálogo organizado por tags, idiomas e séries completas para leitura direta.",
+            supportsDirectArchive = false
         ),
         ComicRepositorySource(
             id = "mangahere_adult",
@@ -494,7 +559,8 @@ object BuiltInRepositories {
             baseUrl = "https://www.mangahere.cc/",
             searchUrlTemplate = "https://www.mangahere.cc/search?title={query}",
             category = "Mangás & Seção +18",
-            description = "Catálogo gratuito de mangás com seção adulta (+18) acessível apenas com o modo adulto liberado."
+            description = "Catálogo gratuito de mangás com seção adulta (+18) acessível apenas com o modo adulto liberado.",
+            supportsDirectArchive = false
         )
     )
 

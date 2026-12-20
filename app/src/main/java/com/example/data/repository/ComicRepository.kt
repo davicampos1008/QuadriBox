@@ -103,8 +103,10 @@ class ComicRepository(
     private val comicDao: ComicDao,
     val archiveEngine: ComicArchiveEngine,
     private val readerPreferences: ReaderPreferences,
-    private val firestoreSyncRepository: FirestoreComicSyncRepository? = null
+    private val firestoreSyncRepositoryProvider: () -> FirestoreComicSyncRepository? = { null }
 ) {
+    private val firestoreSyncRepository: FirestoreComicSyncRepository?
+        get() = firestoreSyncRepositoryProvider()
     private val cloudSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cloudBatchUploadMutex = Mutex()
     private val smartStorage = SmartStorageManager(context)
@@ -2978,7 +2980,7 @@ class ComicRepository(
                         fullTitle,
                         (idx + 1).toFloat() / safeUrls.size.toFloat(),
                         if (lowBandwidth) {
-                            "Modo economia • pág. ${idx + 1} de ${safeUrls.size}…"
+                            "Modo economia (qualidade original) • pág. ${idx + 1} de ${safeUrls.size}…"
                         } else {
                             "Baixando página ${idx + 1} de ${safeUrls.size}…"
                         }
@@ -3245,14 +3247,21 @@ class ComicRepository(
             comicDao.updateHiddenForIds(chunk, isHidden)
         }
         val allComicsAfter = comicDao.getAllComicsOnce()
+        val affectedComics = allComicsAfter.filter { it.id in idSet }
         if (isHidden) {
-            // Immediately wipe all visible traces: active transfer cards, Android notifications, and public last-read pointer
+            // Immediately wipe all visible traces: active transfer cards, Downloads Manager records,
+            // Android notifications, and public last-read pointer
             _activeTransfers.update { current ->
                 current.filterKeys { key ->
                     val dlId = key.removePrefix("cloud_dl_").toLongOrNull()
                     dlId == null || dlId !in idSet
                 }
             }
+            DownloadHistoryManager.purgeHiddenComics(
+                hiddenComicIds = idSet,
+                hiddenTitles = affectedComics.map { it.title }.toSet(),
+                context = context
+            )
             DownloadNotificationHelper.cancelAllDownloadNotifications(context)
             val fallbackNonHiddenRead = allComicsAfter
                 .filter { !it.isHidden && it.lastReadAt != null }
@@ -3265,7 +3274,6 @@ class ComicRepository(
                 )
             }
         }
-        val affectedComics = allComicsAfter.filter { it.id in idSet }
         if (affectedComics.isNotEmpty()) {
             runCatching {
                 firestoreSyncRepository?.syncComicsHiddenStateToCloud(affectedComics, isHidden)

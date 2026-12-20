@@ -18,8 +18,15 @@ import com.example.data.remote.ApkAssetCandidate
 import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.NetworkModule
 import com.example.data.remote.ReleaseCandidate
+import com.example.data.repository.AdultCategory
 import com.example.data.repository.CuratedReadingTrails
+import com.example.data.repository.DiscoverLanguageFilter
+import com.example.data.repository.DiscoverSearchFilters
+import com.example.data.repository.DiscoverThemeFilter
 import com.example.data.repository.DiscoveryRepository
+import com.example.data.repository.DownloadHistoryManager
+import com.example.data.repository.DownloadRecordStatus
+import com.example.data.repository.DownloadRetryKind
 import com.example.data.repository.DriveLinkAndHtmlParser
 import com.example.data.repository.DriveParsedItemKind
 import com.example.data.repository.TrailDiscoveryRepository
@@ -1209,5 +1216,100 @@ class ExampleUnitTest {
             isPrivate = true
         )
         assertFalse(privateTask.label.contains("Segredo"))
+    }
+
+    @Test
+    fun downloadHistoryManager_tracksStatesSupportsRetryAndPurgesHiddenComicsImmediately() {
+        DownloadHistoryManager.clearAllForTest()
+
+        // Track active -> completed public comic
+        DownloadHistoryManager.recordInProgress(
+            id = "cloud_dl_501",
+            title = "Batman #01",
+            sourceLabel = "Google Drive",
+            progress = 0.45f,
+            statusText = "Baixando 45%",
+            comicId = 501L,
+            retryKind = DownloadRetryKind.CLOUD_COMIC
+        )
+        assertEquals(1, DownloadHistoryManager.records.value.size)
+        assertEquals(DownloadRecordStatus.IN_PROGRESS, DownloadHistoryManager.records.value.first().status)
+
+        DownloadHistoryManager.recordCompleted(
+            id = "cloud_dl_501",
+            title = "Batman #01",
+            sourceLabel = "Google Drive",
+            detail = "Salvo offline",
+            comicId = 501L
+        )
+        assertEquals(DownloadRecordStatus.COMPLETED, DownloadHistoryManager.records.value.first().status)
+
+        // Track failed comic with retry support
+        DownloadHistoryManager.recordFailed(
+            id = "direct_999",
+            title = "Sandman #01",
+            sourceLabel = "Link Direto",
+            errorMessage = "Timeout",
+            comicId = 502L,
+            retryKind = DownloadRetryKind.DIRECT_URL,
+            retryUrl = "https://example.com/sandman01.cbz"
+        )
+        val failed = DownloadHistoryManager.records.value.first { it.id == "direct_999" }
+        assertEquals(DownloadRecordStatus.FAILED, failed.status)
+        assertTrue(failed.canRetry)
+
+        // Private hidden comic MUST NEVER be recorded in DownloadHistoryManager
+        DownloadHistoryManager.recordInProgress(
+            id = "cloud_dl_777",
+            title = "HQ Oculta Secreta",
+            sourceLabel = "Google Drive",
+            progress = 0.5f,
+            statusText = "Baixando",
+            comicId = 777L,
+            isPrivate = true
+        )
+        assertTrue(DownloadHistoryManager.records.value.none { it.comicId == 777L })
+
+        // Locking comic 501 into hidden vault MUST immediately purge all traces from Downloads
+        DownloadHistoryManager.purgeHiddenComics(hiddenComicIds = setOf(501L))
+        assertTrue(DownloadHistoryManager.records.value.none { it.comicId == 501L })
+        assertEquals(1, DownloadHistoryManager.records.value.size)
+        assertEquals("direct_999", DownloadHistoryManager.records.value.first().id)
+
+        DownloadHistoryManager.clearAllForTest()
+    }
+
+    @Test
+    fun discoverFiltersAndLosslessEconomyMode_buildRichAdultQueriesAndDownscaleOnlyCovers() {
+        val parodyFilters = DiscoverSearchFilters(
+            adultCategory = AdultCategory.ANIMATED_PARODY,
+            language = DiscoverLanguageFilter.PT_BR,
+            theme = DiscoverThemeFilter.COMEDY_PARODY,
+            onlyCompletedStories = true,
+            lowBandwidthMode = true
+        )
+        val webQuery = parodyFilters.buildWebSearchQuery("", isAdultMode = true)
+        assertTrue(webQuery.contains("simpsons"))
+        assertTrue(webQuery.contains("futurama"))
+        assertTrue(webQuery.contains("portuguese"))
+        assertTrue(webQuery.contains("complete"))
+
+        val brHumorFilters = DiscoverSearchFilters(
+            adultCategory = AdultCategory.BRAZILIAN_HUMOR,
+            language = DiscoverLanguageFilter.PT_BR,
+            theme = DiscoverThemeFilter.LESBIAN_YURI,
+            onlyCompletedStories = true
+        )
+        val brQuery = brHumorFilters.buildWebSearchQuery("", isAdultMode = true)
+        assertTrue(brQuery.contains("tufos"))
+        assertTrue(brQuery.contains("lesbian"))
+        assertTrue(brQuery.contains("complete"))
+
+        val repo = DiscoveryRepository()
+        val ecoCover = repo.buildMangaDexCoverUrl("manga-1", "cover.jpg", lowBandwidthCovers = true)
+        val stdCover = repo.buildMangaDexCoverUrl("manga-1", "cover.jpg", lowBandwidthCovers = false)
+        assertTrue(ecoCover.endsWith(".256.jpg"))
+        assertTrue(stdCover.endsWith(".512.jpg"))
+        assertTrue(BuiltInRepositories.adultAndHentaiSources.size >= 12)
     }
 }

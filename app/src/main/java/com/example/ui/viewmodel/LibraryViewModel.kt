@@ -739,6 +739,7 @@ class LibraryViewModel(
             viewModelScope.launch(Dispatchers.IO) {
                 try {
                     var lastSavedSignature = ""
+                    var hasWrittenOnce = false
                     combine(
                         catalogFlow,
                         readerPreferences.settingsFlow
@@ -748,9 +749,10 @@ class LibraryViewModel(
                     ) { catalog, meta, isImporting ->
                         Triple(catalog, meta, isImporting)
                     }
-                        .debounce(1_800L)
+                        .debounce { if (hasWrittenOnce) 1_800L else 350L }
                         .collectLatest { (catalog, meta, isImporting) ->
                             if (!hasRoomCatalogEmitted || isImporting) return@collectLatest
+                            hasWrittenOnce = true
                             val viewModeName = meta[3]
                             val signature = buildString {
                                 append(meta[0]).append('|')

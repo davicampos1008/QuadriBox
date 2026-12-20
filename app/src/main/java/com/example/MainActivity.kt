@@ -87,7 +87,7 @@ class MainActivity : ComponentActivity() {
         val discoveryRepository = app.discoveryRepository
         val trailRepository = app.trailRepository
         val readerPreferences = app.readerPreferences
-        val initialSnapshot = LastSectionSnapshotStore.peekInMemory()
+        val initialSnapshot = LastSectionSnapshotStore.getOrLoadFast(applicationContext)
 
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -185,7 +185,7 @@ class MainActivity : ComponentActivity() {
                         key(signedInUser.uid) {
                             QuadriBoxApp(
                                 currentUser = signedInUser,
-                                firestoreSyncRepository = app.firestoreSyncRepositoryOrNull,
+                                firestoreSyncRepositoryProvider = { app.firestoreSyncRepositoryOrNull },
                                 comicRepository = comicRepository,
                                 libraryViewModel = libraryViewModel,
                                 trailsViewModel = trailsViewModel,

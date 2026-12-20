@@ -143,9 +143,9 @@ object DriveLinkAndHtmlParser {
     }
 
     /**
-     * Parses Google Drive's large-file virus-scan HTML confirmation page (`<form id="download-form" action="...">`
-     * with hidden `id`/`export`/`confirm`/`uuid`/`at`/`resourcekey` inputs, or inline `confirm=` link)
-     * and builds the direct confirmed HTTPS download URL. Returns null if the HTML is a login/error page.
+     * Parses Google Drive's large-file virus-scan HTML confirmation page (`<form id="download-form" action="...">`,
+     * `<a id="uc-download-link" href="...">`, or inline `confirm=`/`uuid=` tokens) and builds the direct
+     * confirmed HTTPS download URL. Returns null if the HTML is a login/error page.
      */
     fun extractDriveVirusScanConfirmUrl(html: String, fallbackFileId: String): String? {
         if (html.isBlank()) return null
@@ -153,12 +153,13 @@ object DriveLinkAndHtmlParser {
             """<form\b[^>]*id=["']download-form["'][^>]*action=["']([^"']+)["'][^>]*>(.*?)</form>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         ).find(html) ?: Regex(
-            """<form\b[^>]*action=["']([^"']*drive\.usercontent\.google\.com/download[^"']*)["'][^>]*>(.*?)</form>""",
+            """<form\b[^>]*action=["']([^"']*(?:drive\.usercontent\.google\.com/download|drive\.google\.com/uc)[^"']*)["'][^>]*>(.*?)</form>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         ).find(html)
 
         if (formMatch != null) {
             val actionUrl = normalizeEscapedUrlText(formMatch.groupValues[1]).trim()
+            val resolvedAction = if (actionUrl.startsWith("/")) "https://drive.google.com$actionUrl" else actionUrl
             val formBody = formMatch.groupValues[2]
             val params = linkedMapOf<String, String>()
             val inputRegex = Regex("""<input\b[^>]*>""", RegexOption.IGNORE_CASE)
@@ -171,12 +172,34 @@ object DriveLinkAndHtmlParser {
                     params[name] = value
                 }
             }
-            if (params.isNotEmpty() && actionUrl.startsWith("https://", ignoreCase = true)) {
-                val baseAction = actionUrl.substringBefore('?')
+            if (params.isNotEmpty() && resolvedAction.startsWith("https://", ignoreCase = true)) {
+                val baseAction = resolvedAction.substringBefore('?')
                 val query = params.entries.joinToString("&") { (k, v) ->
                     "${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}"
                 }
                 return "$baseAction?$query"
+            }
+        }
+
+        // Classic Google Drive large-file confirmation anchor: <a id="uc-download-link" href="/uc?export=download&amp;confirm=...&amp;id=...">
+        val ucLinkHref = Regex(
+            """<a\b[^>]*\bid=["']uc-download-link["'][^>]*\bhref=["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.get(1)
+            ?: Regex(
+                """<a\b[^>]*\bhref=["']([^"']+)["'][^>]*\bid=["']uc-download-link["']""",
+                RegexOption.IGNORE_CASE
+            ).find(html)?.groupValues?.get(1)
+            ?: Regex(
+                """href=["']((?:https://drive(?:\.usercontent)?\.google\.com)?/(?:uc|download)\?[^"']*\bconfirm=[^"']+)["']""",
+                RegexOption.IGNORE_CASE
+            ).find(html)?.groupValues?.get(1)
+
+        if (!ucLinkHref.isNullOrBlank()) {
+            val normalizedHref = normalizeEscapedUrlText(ucLinkHref).trim()
+            val fullUrl = if (normalizedHref.startsWith("/")) "https://drive.google.com$normalizedHref" else normalizedHref
+            if (fullUrl.startsWith("https://", ignoreCase = true)) {
+                return fullUrl
             }
         }
 
@@ -185,6 +208,7 @@ object DriveLinkAndHtmlParser {
         val confirm = Regex("""name=["']confirm["'][^>]*value=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.get(1)
             ?: Regex("""[?&]confirm=([a-zA-Z0-9_-]+)""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+        val rk = extractResourceKey(html)
 
         if (!uuid.isNullOrBlank() || !confirm.isNullOrBlank()) {
             val effectiveConfirm = confirm?.takeIf { it.isNotBlank() } ?: "t"
@@ -197,9 +221,50 @@ object DriveLinkAndHtmlParser {
                     append("&uuid=")
                     append(java.net.URLEncoder.encode(uuid, "UTF-8"))
                 }
+                if (!rk.isNullOrBlank()) {
+                    append("&resourcekey=")
+                    append(java.net.URLEncoder.encode(rk, "UTF-8"))
+                }
             }
         }
         return null
+    }
+
+    /**
+     * Classifies a failed Google Drive download across both authenticated API and public download attempts
+     * so a public 404 for a private/shared file never masks an actionable 401/403 permission error.
+     */
+    fun classifyDriveDownloadError(
+        authHttpCode: Int?,
+        publicHttpCode: Int?,
+        preferDriveAuth: Boolean,
+        hadDriveToken: Boolean,
+        accountEmail: String?
+    ): String {
+        val accountHint = accountEmail?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+        if (authHttpCode == 401 || authHttpCode == 403) {
+            return "Sem permissão no Google Drive (HTTP $authHttpCode). Abra a aba Drive e conecte sua conta$accountHint neste aparelho para liberar o download."
+        }
+        if (preferDriveAuth && !hadDriveToken && (publicHttpCode == 401 || publicHttpCode == 403 || publicHttpCode == 404)) {
+            return "Conecte sua conta Google Drive$accountHint na aba Drive para baixar este arquivo privado ou compartilhado com você."
+        }
+        if (authHttpCode == 429 || publicHttpCode == 429) {
+            return "Limite temporário do Google Drive atingido (HTTP 429). Aguarde alguns instantes e tente novamente."
+        }
+        if (publicHttpCode == 401 || publicHttpCode == 403) {
+            return "Acesso restrito no Google Drive (HTTP $publicHttpCode). Abra a aba Drive e conecte sua conta$accountHint ou libere o link como público."
+        }
+        if (authHttpCode == 404 && (publicHttpCode == null || publicHttpCode == 404)) {
+            return "Arquivo não encontrado no Google Drive (HTTP 404). Verifique se foi movido, excluído ou se o acesso foi revogado."
+        }
+        if (publicHttpCode == 404 && !hadDriveToken) {
+            return "Arquivo privado ou removido no Google Drive (HTTP 404). Se for de uma pasta compartilhada, conecte sua conta na aba Drive."
+        }
+        val code = authHttpCode ?: publicHttpCode ?: 500
+        return when (code) {
+            404 -> "Arquivo não encontrado no Google Drive (HTTP 404). Verifique se foi movido ou excluído no Drive."
+            else -> "Erro ao baixar do Google Drive (HTTP $code). Tente novamente em instantes."
+        }
     }
 
     fun extractAllUrls(rawText: String): List<String> {

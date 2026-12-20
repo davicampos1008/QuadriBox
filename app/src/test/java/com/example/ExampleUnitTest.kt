@@ -1024,6 +1024,100 @@ class ExampleUnitTest {
         assertEquals("X-Men", xmen.title)
         assertEquals(listOf(2L, 3L, 1L), xmen.steps.map { it.matchedOfflineComicId })
     }
+
+    @Test
+    fun largeLibrary_6000ComicsAnd1400Folders_buildsFastAndCapsCompactSnapshot() {
+        val publishers = listOf("Marvel", "DC", "Image", "Dark Horse", "Vertigo")
+        val comics = (1..6000).map { idx ->
+            val pub = publishers[idx % publishers.size]
+            val seriesIdx = idx % 1400
+            val issueNum = (idx / 1400) + 1
+            ComicEntity(
+                id = idx.toLong(),
+                title = "Serie $seriesIdx #$issueNum",
+                seriesName = "Serie $seriesIdx",
+                volumeNumber = issueNum,
+                format = "CBZ",
+                filePath = if (idx <= 25) "/tmp/offline_$idx.cbz" else "",
+                isDownloaded = idx <= 25,
+                folderPath = "HQs / $pub / Grupo ${seriesIdx % 40} / Serie $seriesIdx",
+                addedAt = idx.toLong()
+            )
+        }
+
+        val startTreeMs = System.currentTimeMillis()
+        val roots = LibraryViewModel.buildFolderTree(comics, LibrarySort.RECENT)
+        val treeElapsedMs = System.currentTimeMillis() - startTreeMs
+
+        assertEquals(1, roots.size)
+        val hqsRoot = roots.first()
+        assertEquals(6000, hqsRoot.totalCount)
+        assertEquals(25, hqsRoot.offlineCount)
+        assertEquals(5975, hqsRoot.cloudCount)
+        assertFalse(hqsRoot.isFullySelectedIn(setOf(1L, 2L)))
+        assertTrue("Folder tree for 6,000 comics took too long: ${treeElapsedMs}ms", treeElapsedMs < 2500L)
+
+        val compact = LastSectionSnapshotStore.selectCompactSnapshotComics(
+            allComics = comics,
+            prioritizedComics = listOf(comics.first(), comics.last()),
+            continueReadingComic = comics[10]
+        )
+        assertEquals(LastSectionSnapshot.MAX_SNAPSHOT_COMICS, compact.size)
+        assertTrue(compact.any { it.id == 11L })
+        assertTrue(compact.count { it.isDownloaded } == 25)
+
+        val startIndexMs = System.currentTimeMillis()
+        val searchIndex = UserComicSearchIndex(comics)
+        CuratedReadingTrails.all.forEach { trail -> searchIndex.countMatchingSteps(trail) }
+        val indexElapsedMs = System.currentTimeMillis() - startIndexMs
+        assertTrue("Curated trail matching over 6,000 comics took too long: ${indexElapsedMs}ms", indexElapsedMs < 2000L)
+    }
+
+    @Test
+    fun driveVirusScanAndErrorClassification_handlesUcLinkAndNeverMasks403With404() {
+        val ucHtml = """
+            <html><body>
+            <a id="uc-download-link" class="goog-inline-block" href="/uc?export=download&amp;confirm=9iAA&amp;id=1AbCdEfGhIjKlMnOpQr">Download anyway</a>
+            </body></html>
+        """.trimIndent()
+        val confirmUrl = DriveLinkAndHtmlParser.extractDriveVirusScanConfirmUrl(ucHtml, "1AbCdEfGhIjKlMnOpQr")
+        assertEquals(
+            "https://drive.google.com/uc?export=download&confirm=9iAA&id=1AbCdEfGhIjKlMnOpQr",
+            confirmUrl
+        )
+
+        // Private file failed Auth API with 403 and public fallback returned 404 -> MUST report 403 permission guidance!
+        val authMaskedMsg = DriveLinkAndHtmlParser.classifyDriveDownloadError(
+            authHttpCode = 403,
+            publicHttpCode = 404,
+            preferDriveAuth = true,
+            hadDriveToken = true,
+            accountEmail = "leitor@gmail.com"
+        )
+        assertTrue(authMaskedMsg.contains("403"))
+        assertTrue(authMaskedMsg.contains("leitor@gmail.com"))
+
+        // Private file with NO Drive token on second device -> MUST tell user to connect Drive, NOT false 404!
+        val missingTokenMsg = DriveLinkAndHtmlParser.classifyDriveDownloadError(
+            authHttpCode = null,
+            publicHttpCode = 404,
+            preferDriveAuth = true,
+            hadDriveToken = false,
+            accountEmail = "leitor@gmail.com"
+        )
+        assertTrue(missingTokenMsg.contains("Conecte sua conta Google Drive"))
+        assertFalse(missingTokenMsg.contains("HTTP 404"))
+
+        // Genuine deleted file (404 on BOTH authenticated API with valid token AND public endpoint) -> report 404
+        val true404Msg = DriveLinkAndHtmlParser.classifyDriveDownloadError(
+            authHttpCode = 404,
+            publicHttpCode = 404,
+            preferDriveAuth = true,
+            hadDriveToken = true,
+            accountEmail = null
+        )
+        assertTrue(true404Msg.contains("HTTP 404"))
+    }
 }
 
 

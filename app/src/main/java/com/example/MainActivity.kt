@@ -79,9 +79,7 @@ class MainActivity : ComponentActivity() {
         val discoveryRepository = app.discoveryRepository
         val trailRepository = app.trailRepository
         val readerPreferences = app.readerPreferences
-        val initialSnapshot = runCatching {
-            LastSectionSnapshotStore.readCachedOrLoad(applicationContext)
-        }.getOrNull()
+        val initialSnapshot = LastSectionSnapshotStore.peekInMemory()
 
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -154,10 +152,10 @@ class MainActivity : ComponentActivity() {
 
             QuadriBoxTheme(darkTheme = settings.darkTheme) {
                 val signedInUser = currentUser
-                val currentLoadedSettings = loadedSettings
+                val effectiveSettings = loadedSettings ?: initialSettings ?: ReaderSettings()
                 if (signedInUser == null) {
                     GoogleAuthScreen(
-                        savedGithubRepo = settings.githubUpdateRepo,
+                        savedGithubRepo = effectiveSettings.githubUpdateRepo,
                         onSaveGithubRepo = { repo ->
                             scope.launch { readerPreferences.setGithubUpdateRepo(repo) }
                         },
@@ -165,7 +163,7 @@ class MainActivity : ComponentActivity() {
                             currentUser = FirebaseAuthHelper.currentUserOrNull(applicationContext)
                         }
                     )
-                } else if (currentLoadedSettings != null) {
+                } else {
                     key(signedInUser.uid) {
                         QuadriBoxApp(
                             currentUser = signedInUser,
@@ -177,13 +175,13 @@ class MainActivity : ComponentActivity() {
                             discoverViewModel = discoverViewModel,
                             readerViewModel = readerViewModel,
                             readerPreferences = readerPreferences,
-                            initialTabRoute = currentLoadedSettings.lastActiveTabRoute,
-                            darkTheme = settings.darkTheme,
-                            androidExportFolderLabel = settings.androidExportFolderLabel,
-                            savedGithubRepo = settings.githubUpdateRepo,
+                            initialTabRoute = effectiveSettings.lastActiveTabRoute,
+                            darkTheme = effectiveSettings.darkTheme,
+                            androidExportFolderLabel = effectiveSettings.androidExportFolderLabel,
+                            savedGithubRepo = effectiveSettings.githubUpdateRepo,
                             onToggleTheme = {
                                 scope.launch {
-                                    readerPreferences.setDarkTheme(!settings.darkTheme)
+                                    readerPreferences.setDarkTheme(!effectiveSettings.darkTheme)
                                 }
                             },
                             onSignOut = {
@@ -199,11 +197,6 @@ class MainActivity : ComponentActivity() {
                             onConsumedOpenComicId = { incomingOpenComicId = null }
                         )
                     }
-                } else {
-                    Surface(
-                        color = MaterialTheme.colorScheme.background,
-                        modifier = Modifier
-                    ) {}
                 }
 
                 pendingCrashReport?.let { crash ->

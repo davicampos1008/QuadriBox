@@ -797,8 +797,7 @@ fun LibraryScreen(
                             contentType = { if (isListMode) "tree_sub_list" else "tree_sub_grid" }
                         ) { childNode ->
                             val isSelectionMode = uiState.selectionMode != null
-                            val childComicIds = childNode.allComicIds
-                            val isSelected = isSelectionMode && childComicIds.isNotEmpty() && childComicIds.all { it in uiState.selectedComicIds }
+                            val isSelected = isSelectionMode && childNode.isFullySelectedIn(uiState.selectedComicIds)
                             if (isListMode) {
                                 FolderTreeListRow(
                                     node = childNode,
@@ -809,7 +808,7 @@ fun LibraryScreen(
                                     onHideFolder = { viewModel.hideFolderNode(childNode) },
                                     isSelectionMode = isSelectionMode,
                                     isSelected = isSelected,
-                                    onToggleSelect = { viewModel.toggleFolderSelection(childComicIds) }
+                                    onToggleSelect = { viewModel.toggleFolderSelection(childNode.allComicIds) }
                                 )
                             } else {
                                 FolderTreeCard(
@@ -821,7 +820,7 @@ fun LibraryScreen(
                                     onHideFolder = { viewModel.hideFolderNode(childNode) },
                                     isSelectionMode = isSelectionMode,
                                     isSelected = isSelected,
-                                    onToggleSelect = { viewModel.toggleFolderSelection(childComicIds) }
+                                    onToggleSelect = { viewModel.toggleFolderSelection(childNode.allComicIds) }
                                 )
                             }
                         }
@@ -873,8 +872,7 @@ fun LibraryScreen(
                         contentType = { if (isListMode) "tree_root_list" else "tree_root_grid" }
                     ) { rootNode ->
                         val isSelectionMode = uiState.selectionMode != null
-                        val rootComicIds = rootNode.allComicIds
-                        val isSelected = isSelectionMode && rootComicIds.isNotEmpty() && rootComicIds.all { it in uiState.selectedComicIds }
+                        val isSelected = isSelectionMode && rootNode.isFullySelectedIn(uiState.selectedComicIds)
                         if (isListMode) {
                             FolderTreeListRow(
                                 node = rootNode,
@@ -885,7 +883,7 @@ fun LibraryScreen(
                                 onHideFolder = { viewModel.hideFolderNode(rootNode) },
                                 isSelectionMode = isSelectionMode,
                                 isSelected = isSelected,
-                                onToggleSelect = { viewModel.toggleFolderSelection(rootComicIds) }
+                                onToggleSelect = { viewModel.toggleFolderSelection(rootNode.allComicIds) }
                             )
                         } else {
                             FolderTreeCard(
@@ -897,7 +895,7 @@ fun LibraryScreen(
                                 onHideFolder = { viewModel.hideFolderNode(rootNode) },
                                 isSelectionMode = isSelectionMode,
                                 isSelected = isSelected,
-                                onToggleSelect = { viewModel.toggleFolderSelection(rootComicIds) }
+                                onToggleSelect = { viewModel.toggleFolderSelection(rootNode.allComicIds) }
                             )
                         }
                     }

@@ -283,10 +283,14 @@ class ComicRepository(
             }
         }
         if (toInsert.isNotEmpty()) {
-            comicDao.insertComics(toInsert)
+            for (chunk in toInsert.chunked(500)) {
+                comicDao.insertComics(chunk)
+            }
         }
         if (toUpdate.isNotEmpty()) {
-            comicDao.updateComics(toUpdate)
+            for (chunk in toUpdate.chunked(500)) {
+                comicDao.updateComics(chunk)
+            }
         }
 
         // Prune local items that were deleted from Firestore on another device
@@ -489,7 +493,9 @@ class ComicRepository(
         }
 
         if (dirtyLocalUpdates.isNotEmpty()) {
-            comicDao.updateComics(dirtyLocalUpdates)
+            for (chunk in dirtyLocalUpdates.chunked(500)) {
+                comicDao.updateComics(chunk)
+            }
         }
 
         val totalToUpload = comicsToUpload.size
@@ -1768,10 +1774,6 @@ class ComicRepository(
         val resolvedDriveId = driveFileId?.takeIf { it.isNotBlank() }
             ?: DriveLinkAndHtmlParser.extractAnyDriveFileId(rawUrl)
         val resourceKey = DriveLinkAndHtmlParser.extractResourceKey(rawUrl)
-        val rkParam = resourceKey?.let { "&resourcekey=${java.net.URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
-        val rkHeader = if (!resolvedDriveId.isNullOrBlank() && !resourceKey.isNullOrBlank()) {
-            "$resolvedDriveId/$resourceKey"
-        } else null
 
         val partFile = File(destFile.parentFile, "${destFile.name}.part")
         var resolvedServerFileName: String? = null
@@ -1906,37 +1908,117 @@ class ComicRepository(
                 )
             }
 
-            val apiMediaUrl = "https://www.googleapis.com/drive/v3/files/$resolvedDriveId?alt=media&supportsAllDrives=true"
-            val publicDownloadUrl = "https://drive.usercontent.google.com/download?id=$resolvedDriveId&export=download&confirm=t$rkParam"
+            var activeDriveId: String = resolvedDriveId
+            var activeResourceKey: String? = resourceKey
+            var authHttpCode: Int? = null
+            var publicHttpCode: Int? = null
+            var hadDriveToken = false
 
-            var lastHttpCode = 403
+            fun buildApiMediaUrl(): String =
+                "https://www.googleapis.com/drive/v3/files/$activeDriveId?alt=media&supportsAllDrives=true"
+
+            fun buildRkParam(): String =
+                activeResourceKey?.takeIf { it.isNotBlank() }
+                    ?.let { "&resourcekey=${java.net.URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
+
+            fun buildRkHeader(): String? =
+                if (activeDriveId.isNotBlank() && !activeResourceKey.isNullOrBlank()) {
+                    "$activeDriveId/$activeResourceKey"
+                } else null
+
+            fun clearPartFile() {
+                if (partFile.exists()) partFile.delete()
+            }
+
             val shouldTryAuthFirst = preferDriveAuth ||
                 rawUrl.contains("googleapis.com", ignoreCase = true) ||
                 !explicitAuthHeader.isNullOrBlank()
 
+            suspend fun tryResolveShortcutViaApi(token: String): Boolean {
+                val meta = runCatching {
+                    NetworkModule.googleDriveApi.getFileMetadata(
+                        authorization = "Bearer $token",
+                        fileId = activeDriveId,
+                        resourceKeys = buildRkHeader()
+                    )
+                }.getOrNull() ?: return false
+
+                if (meta.isFolder) {
+                    throw ComicArchiveException("Este link aponta para uma pasta do Google Drive, não para um arquivo de HQ.")
+                }
+                if (meta.isShortcut) {
+                    val targetId = meta.resolvedTargetId
+                    if (targetId.isNotBlank() && targetId != activeDriveId) {
+                        activeDriveId = targetId
+                        activeResourceKey = meta.shortcutDetails?.targetResourceKey
+                            ?: meta.resourceKey
+                            ?: activeResourceKey
+                        return true
+                    }
+                }
+                val discoveredRk = meta.resourceKey?.takeIf { it.isNotBlank() }
+                if (discoveredRk != null && discoveredRk != activeResourceKey) {
+                    activeResourceKey = discoveredRk
+                    return true
+                }
+                return false
+            }
+
             suspend fun tryAuthenticatedDriveApi(): Boolean {
-                val initialToken = explicitAuthHeader?.removePrefix("Bearer ")?.trim()?.takeIf { it.isNotBlank() }
+                clearPartFile()
+                var token = explicitAuthHeader?.removePrefix("Bearer ")?.trim()?.takeIf { it.isNotBlank() }
                     ?: ensureFreshDriveToken(driveAccountEmail, forceRefresh = false)
-                if (initialToken.isNotBlank()) {
-                    val (ok, code) = executeResumableSingleAttempt(apiMediaUrl, "Bearer $initialToken", rkHeader)
-                    if (ok) return true
-                    lastHttpCode = code
-                    if (code == 401 || code == 403) {
-                        val refreshedToken = ensureFreshDriveToken(driveAccountEmail, forceRefresh = true)
-                        if (refreshedToken.isNotBlank() && refreshedToken != initialToken) {
-                            val (okRetry, codeRetry) = executeResumableSingleAttempt(apiMediaUrl, "Bearer $refreshedToken", rkHeader)
-                            if (okRetry) return true
-                            lastHttpCode = codeRetry
-                        }
+                if (token.isBlank()) return false
+                hadDriveToken = true
+
+                val (ok, code) = executeResumableSingleAttempt(buildApiMediaUrl(), "Bearer $token", buildRkHeader())
+                if (ok) return true
+                authHttpCode = code
+
+                if (code == 401 || code == 403) {
+                    clearPartFile()
+                    val refreshedToken = ensureFreshDriveToken(driveAccountEmail, forceRefresh = true)
+                    if (refreshedToken.isNotBlank() && refreshedToken != token) {
+                        token = refreshedToken
+                        val (okRetry, codeRetry) = executeResumableSingleAttempt(buildApiMediaUrl(), "Bearer $token", buildRkHeader())
+                        if (okRetry) return true
+                        authHttpCode = codeRetry
+                    }
+                }
+
+                // If 404 or 403, probe metadata in case this Drive ID is a shortcut or needs a resourceKey
+                if (authHttpCode == 404 || authHttpCode == 403) {
+                    if (tryResolveShortcutViaApi(token)) {
+                        clearPartFile()
+                        val (okTarget, codeTarget) = executeResumableSingleAttempt(buildApiMediaUrl(), "Bearer $token", buildRkHeader())
+                        if (okTarget) return true
+                        authHttpCode = codeTarget
                     }
                 }
                 return false
             }
 
             suspend fun tryPublicDriveDownload(): Boolean {
-                val (ok, code) = executeResumableSingleAttempt(publicDownloadUrl, authHeader = null, extraResourceKeyHeader = null)
-                if (ok) return true
-                lastHttpCode = code
+                val rkQ = buildRkParam()
+                val candidates = linkedSetOf(
+                    "https://drive.usercontent.google.com/download?id=$activeDriveId&export=download&confirm=t$rkQ",
+                    "https://drive.google.com/uc?export=download&id=$activeDriveId&confirm=t$rkQ"
+                )
+                if (NetworkModule.isSafeHttpsUrl(rawUrl) &&
+                    !rawUrl.contains("googleapis.com", ignoreCase = true) &&
+                    !rawUrl.contains("/view", ignoreCase = true)
+                ) {
+                    candidates.add(rawUrl)
+                }
+                for (url in candidates) {
+                    clearPartFile()
+                    val (ok, code) = executeResumableSingleAttempt(url, authHeader = null, extraResourceKeyHeader = null)
+                    if (ok) return true
+                    // Prefer reporting 403/429 over a secondary 404 if one endpoint returned 403
+                    if (publicHttpCode == null || publicHttpCode == 404 || code == 429) {
+                        publicHttpCode = code
+                    }
+                }
                 return false
             }
 
@@ -1945,19 +2027,22 @@ class ComicRepository(
                 if (tryPublicDriveDownload()) return resolvedServerFileName
             } else {
                 if (tryPublicDriveDownload()) return resolvedServerFileName
+                val idBeforeAuth = activeDriveId
                 if (tryAuthenticatedDriveApi()) return resolvedServerFileName
+                // If Drive API resolved a shortcut to a new target ID, retry public download on the target ID too
+                if (activeDriveId != idBeforeAuth && tryPublicDriveDownload()) {
+                    return resolvedServerFileName
+                }
             }
 
-            val accountHint = driveAccountEmail?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
             throw ComicArchiveException(
-                when (lastHttpCode) {
-                    401, 403 ->
-                        "Sem permissão no Google Drive (HTTP $lastHttpCode). Abra a aba Drive e conecte sua conta$accountHint neste aparelho para liberar o download."
-                    404 ->
-                        "Arquivo não encontrado no Google Drive (HTTP 404). Verifique se foi movido ou excluído no Drive."
-                    else ->
-                        "Erro ao baixar do Google Drive (HTTP $lastHttpCode). Tente novamente em instantes."
-                }
+                DriveLinkAndHtmlParser.classifyDriveDownloadError(
+                    authHttpCode = authHttpCode,
+                    publicHttpCode = publicHttpCode,
+                    preferDriveAuth = shouldTryAuthFirst,
+                    hadDriveToken = hadDriveToken,
+                    accountEmail = driveAccountEmail
+                )
             )
         } finally {
             if (partFile.exists()) partFile.delete()

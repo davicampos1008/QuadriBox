@@ -187,7 +187,14 @@ class DriveCatalogScanner(
                 val resourceKey: String? = null,
                 val ancestorResourceKeys: Map<String, String> = emptyMap()
             )
-            data class FoundEntry(val dto: DriveFileDto, val effectiveId: String, val seriesFolder: String, val fullFolderPath: String, val format: String)
+            data class FoundEntry(
+                val dto: DriveFileDto,
+                val effectiveId: String,
+                val seriesFolder: String,
+                val fullFolderPath: String,
+                val format: String,
+                val resourceKey: String? = null
+            )
 
             fun buildResourceKeysHeader(node: FolderNode): String? {
                 val combined = LinkedHashMap<String, String>(node.ancestorResourceKeys.size + 1)
@@ -234,9 +241,10 @@ class DriveCatalogScanner(
                     }.getOrNull()
                     if (meta != null && !meta.isFolderOrFolderShortcut) {
                         val f = resolveDriveApiComicFormat(meta.name, meta.resolvedMimeType) ?: "CBZ"
+                        val rk = meta.shortcutDetails?.targetResourceKey ?: meta.resourceKey ?: ref.resourceKey
                         discovered.putIfAbsent(
                             meta.resolvedTargetId,
-                            FoundEntry(meta, meta.resolvedTargetId, resolvedRootName, initialPath, f)
+                            FoundEntry(meta, meta.resolvedTargetId, resolvedRootName, initialPath, f, rk)
                         )
                     } else {
                         val subName = meta?.name?.takeIf { it.isNotBlank() } ?: resolvedRootName
@@ -255,16 +263,19 @@ class DriveCatalogScanner(
                             NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh)
                         }
                     }.getOrNull()
-                    val fName = meta?.name ?: "Quadrinho_${ref.id}.cbz"
+                    val targetId = meta?.resolvedTargetId ?: ref.id
+                    val fName = meta?.name ?: "Quadrinho_${targetId}.cbz"
                     val fFmt = resolveDriveApiComicFormat(fName, meta?.resolvedMimeType) ?: "CBZ"
+                    val rk = meta?.shortcutDetails?.targetResourceKey ?: meta?.resourceKey ?: ref.resourceKey
                     discovered.putIfAbsent(
-                        ref.id,
+                        targetId,
                         FoundEntry(
-                            dto = meta ?: DriveFileDto(id = ref.id, name = fName),
-                            effectiveId = ref.id,
+                            dto = meta ?: DriveFileDto(id = targetId, name = fName),
+                            effectiveId = targetId,
                             seriesFolder = resolvedRootName,
                             fullFolderPath = initialPath,
-                            format = fFmt
+                            format = fFmt,
+                            resourceKey = rk
                         )
                     )
                 }
@@ -379,7 +390,8 @@ class DriveCatalogScanner(
                                                     effectiveId = effectiveId,
                                                     seriesFolder = node.name,
                                                     fullFolderPath = node.path,
-                                                    format = fmt
+                                                    format = fmt,
+                                                    resourceKey = childRk
                                                 )
                                             )
                                             continue
@@ -450,9 +462,10 @@ class DriveCatalogScanner(
                                                             )
                                                         } else if (meta != null) {
                                                             val f = resolveDriveApiComicFormat(meta.name, meta.resolvedMimeType) ?: "CBZ"
+                                                            val rk = meta.shortcutDetails?.targetResourceKey ?: meta.resourceKey ?: ref.resourceKey
                                                             discovered.putIfAbsent(
                                                                 meta.resolvedTargetId,
-                                                                FoundEntry(meta, meta.resolvedTargetId, node.name, node.path, f)
+                                                                FoundEntry(meta, meta.resolvedTargetId, node.name, node.path, f, rk)
                                                             )
                                                         }
                                                     }
@@ -465,16 +478,19 @@ class DriveCatalogScanner(
                                                                 NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh)
                                                             }
                                                         }.getOrNull()
-                                                        val fName = meta?.name ?: "Quadrinho_${ref.id}.cbz"
+                                                        val targetId = meta?.resolvedTargetId ?: ref.id
+                                                        val fName = meta?.name ?: "Quadrinho_${targetId}.cbz"
                                                         val fFmt = resolveDriveApiComicFormat(fName, meta?.resolvedMimeType) ?: "CBZ"
+                                                        val rk = meta?.shortcutDetails?.targetResourceKey ?: meta?.resourceKey ?: ref.resourceKey
                                                         discovered.putIfAbsent(
-                                                            ref.id,
+                                                            targetId,
                                                             FoundEntry(
-                                                                dto = meta ?: DriveFileDto(id = ref.id, name = fName),
-                                                                effectiveId = ref.id,
+                                                                dto = meta ?: DriveFileDto(id = targetId, name = fName),
+                                                                effectiveId = targetId,
                                                                 seriesFolder = node.name,
                                                                 fullFolderPath = node.path,
-                                                                format = fFmt
+                                                                format = fFmt,
+                                                                resourceKey = rk
                                                             )
                                                         )
                                                     }
@@ -531,7 +547,8 @@ class DriveCatalogScanner(
                                                             effectiveId = pubItem.id,
                                                             seriesFolder = node.name,
                                                             fullFolderPath = node.path,
-                                                            format = fmt
+                                                            format = fmt,
+                                                            resourceKey = pubItem.resourceKey ?: node.resourceKey
                                                         )
                                                     )
                                                 }
@@ -605,6 +622,10 @@ class DriveCatalogScanner(
                     } ?: realFolderName
                 val displayTitle = ComicMetadataParser.formatDisplayTitleForFolder(realFolderName, parsed.title)
 
+                val rkQuery = item.resourceKey?.takeIf { it.isNotBlank() }
+                    ?.let { "&resourcekey=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
+                val canonicalRemoteUrl = "https://www.googleapis.com/drive/v3/files/${item.effectiveId}?alt=media&supportsAllDrives=true$rkQuery"
+
                 val existing = existingByDriveId[item.effectiveId]
                 if (existing != null) {
                     val refreshedTitle = if (
@@ -615,12 +636,18 @@ class DriveCatalogScanner(
                     } else {
                         existing.title
                     }
+                    val refreshedRemote = if (rkQuery.isNotBlank() && existing.remoteUrl?.contains("resourcekey=", ignoreCase = true) != true) {
+                        canonicalRemoteUrl
+                    } else {
+                        existing.remoteUrl ?: canonicalRemoteUrl
+                    }
                     val refreshed = existing.copy(
                         title = refreshedTitle,
                         seriesName = realFolderName,
                         folderPath = realFolderPath,
                         volumeNumber = existing.volumeNumber ?: parsed.volumeNumber,
                         driveAccountEmail = existing.driveAccountEmail ?: accountEmail,
+                        remoteUrl = refreshedRemote,
                         thumbnailUrl = existing.thumbnailUrl ?: item.dto.thumbnailLink
                     )
                     if (refreshed != existing) {
@@ -645,11 +672,11 @@ class DriveCatalogScanner(
                     driveFileId = item.effectiveId,
                     addedAt = nowBase + idx,
                     isDownloaded = false,
-                    remoteUrl = "https://www.googleapis.com/drive/v3/files/${item.effectiveId}?alt=media&supportsAllDrives=true",
+                    remoteUrl = canonicalRemoteUrl,
                     folderPath = realFolderPath,
                     thumbnailUrl = item.dto.thumbnailLink?.takeIf { it.isNotBlank() }
                         ?: if (item.format.equals("PDF", ignoreCase = true)) {
-                            "https://drive.google.com/thumbnail?id=${item.effectiveId}&sz=w400"
+                            "https://drive.google.com/thumbnail?id=${item.effectiveId}&sz=w400$rkQuery"
                         } else null,
                     driveAccountEmail = accountEmail,
                     isDriveAuthRequired = true,

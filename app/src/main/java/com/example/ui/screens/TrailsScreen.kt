@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -98,10 +99,15 @@ fun TrailsScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val listState = rememberLazyListState()
     var selectedPublisherFilter by rememberSaveable { mutableStateOf("Todas") }
 
     BackHandler(enabled = uiState.tabMode == TrailsTabMode.SEARCH && uiState.discoveredTrail != null) {
         viewModel.clearDiscoveredTrail()
+    }
+
+    LaunchedEffect(uiState.discoveredTrail?.title, uiState.tabMode) {
+        listState.scrollToItem(0)
     }
 
     LaunchedEffect(uiState.snackbarMessage) {
@@ -129,6 +135,7 @@ fun TrailsScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding(),
@@ -261,7 +268,7 @@ fun TrailsScreen(
 
                     itemsIndexed(trail.steps, key = { idx, s -> "${idx}_${s.issueTitle}" }) { idx, step ->
                         val matchedComic = uiState.matchedComicsByStepKey["disc_${step.orderIndex}_${step.issueTitle}"]
-                            ?: step.matchedOfflineComicId?.let { id -> uiState.offlineComics.firstOrNull { it.id == id } }
+                            ?: step.matchedOfflineComicId?.let { id -> uiState.comicsById[id] }
                         DiscoveredTrailStepCard(
                             stepNumber = idx + 1,
                             step = step,
@@ -477,7 +484,7 @@ fun TrailsScreen(
                     uiState.selectedSavedTrail?.let { activeTrail ->
                         val nextMatchedComic = activeTrail.nextUnreadStep?.let { next ->
                             uiState.matchedComicsByStepKey["saved_${next.id}"]
-                                ?: next.linkedComicId?.let { id -> uiState.offlineComics.firstOrNull { it.id == id } }
+                                ?: next.linkedComicId?.let { id -> uiState.comicsById[id] }
                         }
                         // Active Saved Trail Header + "Next Up" Spotlight
                         item {
@@ -497,7 +504,7 @@ fun TrailsScreen(
                         // Full Interactive Campaign Checklist
                         itemsIndexed(activeTrail.orderedSteps, key = { _, step -> step.id }) { idx, step ->
                             val matchedComic = uiState.matchedComicsByStepKey["saved_${step.id}"]
-                                ?: step.linkedComicId?.let { id -> uiState.offlineComics.firstOrNull { it.id == id } }
+                                ?: step.linkedComicId?.let { id -> uiState.comicsById[id] }
                             SavedTrailStepRow(
                                 stepNumber = idx + 1,
                                 step = step,

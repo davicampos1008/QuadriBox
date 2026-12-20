@@ -251,7 +251,7 @@ fun QuadriBoxApp(
         launch(Dispatchers.IO) {
             try {
                 firestoreSyncRepository.observeUserComicsSnapshots(currentUser.uid)
-                    .debounce(2_000L)
+                    .debounce(3_000L)
                     .catch { error ->
                         if (error is CancellationException) throw error
                         val message = if (!isDeviceOnline(context)) {
@@ -265,6 +265,12 @@ fun QuadriBoxApp(
                         libraryViewModel.setCloudSyncStatus(message)
                     }
                     .collect { snapshot ->
+                        // Ignore our own local pending write echoes (e.g. 15 batch uploads after cataloging 5,877 HQs)
+                        // and pause heavy cloud merges while BackgroundImportService is actively writing to Room.
+                        if (didInitialMissingUpload && (snapshot.hasPendingWrites || BackgroundImportService.progress.value != null)) {
+                            return@collect
+                        }
+
                         val cloudComics = snapshot.comics
                         val dataFingerprint = buildString {
                             append(cloudComics.size).append('|')

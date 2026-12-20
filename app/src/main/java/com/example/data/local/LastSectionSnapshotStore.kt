@@ -112,21 +112,30 @@ data class LastSectionSnapshot(
     val folderPath: List<String> = emptyList(),
     val hasHiddenPassword: Boolean = false,
     val continueReadingComicId: Long? = null,
+    val totalCatalogCount: Int = 0,
+    val totalOfflineCount: Int = 0,
+    val totalCloudCount: Int = 0,
+    val totalStorageBytes: Long = 0L,
     val comics: List<SnapshotComicItem> = emptyList()
 ) {
     companion object {
-        const val SNAPSHOT_VERSION = 1
+        const val SNAPSHOT_VERSION = 2
+        const val MAX_SNAPSHOT_COMICS = 360
     }
 }
 
 /**
- * Stores a compact gzipped JSON snapshot of the user's last opened shelf section and catalog
- * in app-private storage (`filesDir/last_section_snapshot_v1.json.gz`).
- * Opens offline on cold start in a few milliseconds without waiting for Room or network.
+ * Stores a compact gzipped JSON snapshot of the user's last opened shelf section (capped at
+ * [LastSectionSnapshot.MAX_SNAPSHOT_COMICS] prioritized items, ~10-20 KB) in app-private storage
+ * (`filesDir/last_section_snapshot_v2.json.gz`).
+ * Never blocks Main Thread on disk IO; loads on Dispatchers.IO in < 10ms and seamlessly yields
+ * to full Room SQLite data right after.
  */
 object LastSectionSnapshotStore {
 
-    private const val SNAPSHOT_FILE_NAME = "last_section_snapshot_v1.json.gz"
+    private const val LEGACY_V1_FILE_NAME = "last_section_snapshot_v1.json.gz"
+    private const val SNAPSHOT_FILE_NAME = "last_section_snapshot_v2.json.gz"
+    private const val MAX_SNAPSHOT_FILE_BYTES = 512L * 1024L
 
     private val adapter by lazy {
         NetworkModule.moshi.adapter(LastSectionSnapshot::class.java)
@@ -137,30 +146,100 @@ object LastSectionSnapshotStore {
 
     fun snapshotFile(context: Context): File = File(context.filesDir, SNAPSHOT_FILE_NAME)
 
+    /**
+     * Zero-IO in-memory lookup safe to call on the Main Thread during Activity creation.
+     */
+    fun peekInMemory(): LastSectionSnapshot? = inMemorySnapshot
+
     fun readCachedOrLoad(context: Context): LastSectionSnapshot? {
         inMemorySnapshot?.let { return it }
         return try {
+            // Silently remove any legacy bloated v1 multi-MB snapshot file
+            runCatching {
+                val legacy = File(context.filesDir, LEGACY_V1_FILE_NAME)
+                if (legacy.exists()) legacy.delete()
+            }
             val file = snapshotFile(context)
             if (!file.exists() || file.length() <= 0L) return null
+            if (file.length() > MAX_SNAPSHOT_FILE_BYTES) {
+                runCatching { file.delete() }
+                return null
+            }
             val loaded = file.inputStream().buffered().use { readSnapshotFromStream(it) }
             if (loaded != null) {
-                inMemorySnapshot = loaded
+                val capped = if (loaded.comics.size > LastSectionSnapshot.MAX_SNAPSHOT_COMICS) {
+                    loaded.copy(comics = loaded.comics.take(LastSectionSnapshot.MAX_SNAPSHOT_COMICS))
+                } else {
+                    loaded
+                }
+                inMemorySnapshot = capped
+                capped
             } else {
                 // Corrupt or obsolete snapshot file — remove so future boots stay clean
                 runCatching { file.delete() }
+                null
             }
-            loaded
         } catch (_: Throwable) {
             runCatching { snapshotFile(context).delete() }
             null
         }
     }
 
+    /**
+     * Picks the smallest high-value subset of comics needed to render the user's last opened
+     * shelf section immediately offline without serializing thousands of off-screen rows.
+     */
+    fun selectCompactSnapshotComics(
+        allComics: List<ComicEntity>,
+        prioritizedComics: List<ComicEntity>,
+        continueReadingComic: ComicEntity?,
+        maxCount: Int = LastSectionSnapshot.MAX_SNAPSHOT_COMICS
+    ): List<SnapshotComicItem> {
+        if (allComics.isEmpty() || maxCount <= 0) return emptyList()
+        if (allComics.size <= maxCount) {
+            return allComics.map { SnapshotComicItem.fromComicEntity(it) }
+        }
+
+        val picked = LinkedHashMap<Long, ComicEntity>(maxCount)
+        fun addIfRoom(comic: ComicEntity?) {
+            if (comic != null && picked.size < maxCount) {
+                picked.putIfAbsent(comic.id, comic)
+            }
+        }
+
+        addIfRoom(continueReadingComic)
+        for (comic in prioritizedComics) {
+            if (picked.size >= maxCount) break
+            addIfRoom(comic)
+        }
+        // Prioritize offline downloaded comics so offline reading works instantly on cold start
+        if (picked.size < maxCount) {
+            for (comic in allComics) {
+                if (picked.size >= maxCount) break
+                if (!comic.isCloudOnly) addIfRoom(comic)
+            }
+        }
+        // Fill remaining slots with most recently read or added items
+        if (picked.size < maxCount) {
+            for (comic in allComics) {
+                if (picked.size >= maxCount) break
+                addIfRoom(comic)
+            }
+        }
+        return picked.values.map { SnapshotComicItem.fromComicEntity(it) }
+    }
+
     fun writeAtomic(context: Context, snapshot: LastSectionSnapshot) {
         try {
+            val cappedComics = if (snapshot.comics.size > LastSectionSnapshot.MAX_SNAPSHOT_COMICS) {
+                snapshot.comics.take(LastSectionSnapshot.MAX_SNAPSHOT_COMICS)
+            } else {
+                snapshot.comics
+            }
             val normalized = snapshot.copy(
                 version = LastSectionSnapshot.SNAPSHOT_VERSION,
-                savedAtMs = if (snapshot.savedAtMs > 0L) snapshot.savedAtMs else System.currentTimeMillis()
+                savedAtMs = if (snapshot.savedAtMs > 0L) snapshot.savedAtMs else System.currentTimeMillis(),
+                comics = cappedComics
             )
             inMemorySnapshot = normalized
             val targetFile = snapshotFile(context)

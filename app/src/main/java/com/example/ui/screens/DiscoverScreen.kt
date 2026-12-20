@@ -106,6 +106,10 @@ fun DiscoverScreen(
     var showAddRepoDialog by remember { mutableStateOf(false) }
     var inAppViewer by remember { mutableStateOf<InAppViewerState?>(null) }
 
+    LaunchedEffect(Unit) {
+        viewModel.ensureInitialLoaded()
+    }
+
     LaunchedEffect(initialSearchQuery) {
         if (!initialSearchQuery.isNullOrBlank()) {
             viewModel.submitSearch(initialSearchQuery, forceDirectComics = true)
@@ -238,6 +242,42 @@ fun DiscoverScreen(
                                 )
                             }
                         }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            FilterChip(
+                                selected = uiState.lowBandwidthDownloadMode,
+                                onClick = viewModel::toggleLowBandwidthDownloadMode,
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.CloudDownload,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        if (uiState.lowBandwidthDownloadMode) {
+                                            "Modo Economia / Internet Lenta (Ativo)"
+                                        } else {
+                                            "Modo Economia / Internet Lenta"
+                                        }
+                                    )
+                                },
+                                modifier = Modifier.testTag("discover_low_bandwidth_toggle")
+                            )
+                        }
+                        Text(
+                            text = if (uiState.lowBandwidthDownloadMode) {
+                                "Ativado: reduz peso de imagens (data-saver) e retoma arquivos pausados via HTTP Range."
+                            } else {
+                                "Downloads usam retomada automática (.part / Range) mesmo em conexões instáveis."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

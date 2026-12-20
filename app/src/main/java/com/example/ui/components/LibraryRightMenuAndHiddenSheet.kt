@@ -87,7 +87,17 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.archive.ComicMetadataParser
 import com.example.data.local.ComicEntity
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderCopy
+import androidx.compose.material3.FilterChip
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.Brush
+import com.example.ui.viewmodel.ComicFolderNode
 import com.example.ui.viewmodel.LibrarySelectionActionMode
+import com.example.ui.viewmodel.LibraryViewModel
 import kotlinx.coroutines.launch
 
 @Composable
@@ -716,6 +726,7 @@ fun HiddenFolderPasswordDialog(
 @Composable
 fun HiddenFolderSheetDialog(
     hiddenComics: List<ComicEntity>,
+    hiddenFolderNodes: List<ComicFolderNode> = emptyList(),
     onOpenComic: (ComicEntity) -> Unit,
     onUnhideComics: (List<ComicEntity>) -> Unit,
     onDeleteFromAppAndFirebase: (List<ComicEntity>) -> Unit,
@@ -726,6 +737,51 @@ fun HiddenFolderSheetDialog(
     var pendingDeleteTargets by remember { mutableStateOf<List<ComicEntity>>(emptyList()) }
     var showChangePasswordDialog by remember { mutableStateOf(false) }
     var isGridView by remember { mutableStateOf(true) }
+    var groupByFolders by remember { mutableStateOf(true) }
+    var currentHiddenPath by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val activeHiddenNode = remember(hiddenFolderNodes, currentHiddenPath, groupByFolders) {
+        if (groupByFolders) {
+            LibraryViewModel.resolveFolderNodeByPath(hiddenFolderNodes, currentHiddenPath)
+        } else {
+            null
+        }
+    }
+    val effectiveHiddenPath = activeHiddenNode?.pathSegments ?: emptyList()
+
+    LaunchedEffect(hiddenFolderNodes, activeHiddenNode) {
+        if (currentHiddenPath != effectiveHiddenPath && activeHiddenNode != null) {
+            currentHiddenPath = effectiveHiddenPath
+        } else if (currentHiddenPath.isNotEmpty() && activeHiddenNode == null) {
+            currentHiddenPath = emptyList()
+        }
+    }
+
+    val visibleSubfolders: List<ComicFolderNode> = remember(groupByFolders, activeHiddenNode, hiddenFolderNodes) {
+        when {
+            !groupByFolders -> emptyList()
+            activeHiddenNode != null -> activeHiddenNode.subfolders
+            else -> hiddenFolderNodes
+        }
+    }
+    val visibleComics: List<ComicEntity> = remember(groupByFolders, activeHiddenNode, hiddenComics) {
+        when {
+            !groupByFolders -> hiddenComics
+            activeHiddenNode != null -> activeHiddenNode.directComics
+            hiddenFolderNodes.isEmpty() -> hiddenComics
+            else -> emptyList()
+        }
+    }
+    val visibleScopeComics: List<ComicEntity> = remember(groupByFolders, activeHiddenNode, hiddenComics) {
+        if (groupByFolders && activeHiddenNode != null) {
+            activeHiddenNode.allComics
+        } else {
+            hiddenComics
+        }
+    }
+    val visibleScopeIds: Set<Long> = remember(visibleScopeComics) {
+        visibleScopeComics.map { it.id }.toSet()
+    }
 
     val selectedComics = remember(hiddenComics, selectedIds) {
         hiddenComics.filter { it.id in selectedIds }
@@ -735,17 +791,19 @@ fun HiddenFolderSheetDialog(
             .filter { (it.lastReadAt ?: 0L) > 0L || it.currentPage > 0 }
             .maxByOrNull { it.lastReadAt ?: 0L }
     }
-    val allSelected = hiddenComics.isNotEmpty() && selectedIds.size == hiddenComics.size
+    val allSelected = visibleScopeIds.isNotEmpty() && visibleScopeIds.all { it in selectedIds }
 
     Dialog(
         onDismissRequest = onCloseAndLock,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         BackHandler {
-            if (showChangePasswordDialog) {
-                showChangePasswordDialog = false
-            } else {
-                onCloseAndLock()
+            when {
+                showChangePasswordDialog -> showChangePasswordDialog = false
+                groupByFolders && effectiveHiddenPath.isNotEmpty() -> {
+                    currentHiddenPath = effectiveHiddenPath.dropLast(1)
+                }
+                else -> onCloseAndLock()
             }
         }
 
@@ -775,12 +833,22 @@ fun HiddenFolderSheetDialog(
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             IconButton(
-                                onClick = onCloseAndLock,
+                                onClick = {
+                                    if (groupByFolders && effectiveHiddenPath.isNotEmpty()) {
+                                        currentHiddenPath = effectiveHiddenPath.dropLast(1)
+                                    } else {
+                                        onCloseAndLock()
+                                    }
+                                },
                                 modifier = Modifier.testTag("hidden_folder_close_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Bloquear e voltar"
+                                    contentDescription = if (groupByFolders && effectiveHiddenPath.isNotEmpty()) {
+                                        "Voltar para pasta anterior"
+                                    } else {
+                                        "Bloquear e voltar"
+                                    }
                                 )
                             }
                             Icon(
@@ -794,14 +862,19 @@ fun HiddenFolderSheetDialog(
                                     .padding(start = 4.dp)
                             ) {
                                 Text(
-                                    text = "Pasta Secreta (${hiddenComics.size})",
+                                    text = activeHiddenNode?.let { "${it.name} (${it.totalCount})" }
+                                        ?: "Pasta Secreta (${hiddenComics.size})",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "Sincronizada em todos os seus dispositivos",
+                                    text = if (activeHiddenNode != null) {
+                                        effectiveHiddenPath.joinToString(" › ")
+                                    } else {
+                                        "Organizada por pastas • Sincronizada na sua conta"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -818,7 +891,7 @@ fun HiddenFolderSheetDialog(
                             }
                         }
 
-                        // Action strip accessible strictly after unlocking: Change Password + View Mode + Select All
+                        // Action strip accessible strictly after unlocking: Change Password + Pastas + View Mode + Select All
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -826,42 +899,73 @@ fun HiddenFolderSheetDialog(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            AssistChip(
-                                onClick = { showChangePasswordDialog = true },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Key,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                },
-                                label = { Text("Trocar senha") },
+                            Row(
                                 modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("hidden_folder_change_password_button")
-                            )
-
-                            if (hiddenComics.isNotEmpty()) {
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 AssistChip(
-                                    onClick = { isGridView = !isGridView },
+                                    onClick = { showChangePasswordDialog = true },
                                     leadingIcon = {
                                         Icon(
-                                            imageVector = if (isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                                            imageVector = Icons.Default.Key,
                                             contentDescription = null,
                                             modifier = Modifier.size(18.dp)
                                         )
                                     },
-                                    label = { Text(if (isGridView) "Lista" else "Grade") },
+                                    label = { Text("Trocar senha") },
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
-                                        .testTag("hidden_folder_toggle_view_mode")
+                                        .testTag("hidden_folder_change_password_button")
                                 )
 
-                                Spacer(modifier = Modifier.weight(1f))
+                                if (hiddenComics.isNotEmpty()) {
+                                    FilterChip(
+                                        selected = groupByFolders,
+                                        onClick = {
+                                            groupByFolders = !groupByFolders
+                                            if (!groupByFolders) currentHiddenPath = emptyList()
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.FolderCopy,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        label = { Text("Pastas (${hiddenFolderNodes.size})") },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("hidden_folder_toggle_group")
+                                    )
 
+                                    AssistChip(
+                                        onClick = { isGridView = !isGridView },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = if (isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        label = { Text(if (isGridView) "Lista" else "Grade") },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("hidden_folder_toggle_view_mode")
+                                    )
+                                }
+                            }
+
+                            if (hiddenComics.isNotEmpty()) {
                                 IconButton(
                                     onClick = {
-                                        selectedIds = if (allSelected) emptySet() else hiddenComics.map { it.id }.toSet()
+                                        selectedIds = if (allSelected) {
+                                            selectedIds - visibleScopeIds
+                                        } else {
+                                            selectedIds + visibleScopeIds
+                                        }
                                     },
                                     modifier = Modifier.testTag("hidden_folder_select_all_button")
                                 ) {
@@ -869,6 +973,52 @@ fun HiddenFolderSheetDialog(
                                         imageVector = Icons.Default.SelectAll,
                                         contentDescription = if (allSelected) "Desmarcar tudo" else "Selecionar tudo",
                                         tint = if (allSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+
+                        // Clickable nested folder breadcrumbs inside Secret Folder
+                        if (groupByFolders && effectiveHiddenPath.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                AssistChip(
+                                    onClick = { currentHiddenPath = emptyList() },
+                                    label = { Text("Pasta Secreta") },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("hidden_folder_breadcrumb_root")
+                                )
+                                effectiveHiddenPath.forEachIndexed { idx, segment ->
+                                    val isCurrent = idx == effectiveHiddenPath.lastIndex
+                                    Text(
+                                        text = "›",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    FilterChip(
+                                        selected = isCurrent,
+                                        onClick = {
+                                            if (!isCurrent) {
+                                                currentHiddenPath = effectiveHiddenPath.take(idx + 1)
+                                            }
+                                        },
+                                        label = {
+                                            Text(
+                                                text = segment,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("hidden_folder_breadcrumb_$idx")
                                     )
                                 }
                             }
@@ -900,7 +1050,7 @@ fun HiddenFolderSheetDialog(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Use o menu lateral direito na Estante e toque em \"Ocultar Visualização\" para guardar itens aqui.",
+                                text = "Toque nos 3 pontos de qualquer pasta ou use \"Ocultar Visualização\" no menu lateral para guardar aqui mantendo a organização em pastas.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -917,7 +1067,7 @@ fun HiddenFolderSheetDialog(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            if (lastReadHiddenComic != null) {
+                            if (lastReadHiddenComic != null && effectiveHiddenPath.isEmpty()) {
                                 item(key = "hidden_last_read_header", span = { GridItemSpan(maxLineSpan) }) {
                                     HiddenLastReadCard(
                                         comic = lastReadHiddenComic,
@@ -925,7 +1075,194 @@ fun HiddenFolderSheetDialog(
                                     )
                                 }
                             }
-                            gridItems(hiddenComics, key = { it.id }) { comic ->
+                            if (visibleSubfolders.isNotEmpty()) {
+                                gridItems(visibleSubfolders, key = { "hidden_tree_${it.fullPathKey}" }) { node ->
+                                    val folderIds = node.allComicIds.toSet()
+                                    val isFolderSelected = folderIds.isNotEmpty() && folderIds.all { it in selectedIds }
+                                    val hasSubfolders = node.hasSubfolders
+                                    Surface(
+                                        shape = MaterialTheme.shapes.large,
+                                        color = if (isFolderSelected) {
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainer
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(
+                                                width = if (isFolderSelected) 2.dp else if (hasSubfolders) 1.5.dp else 1.dp,
+                                                color = when {
+                                                    isFolderSelected -> MaterialTheme.colorScheme.primary
+                                                    hasSubfolders -> MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                                                    else -> MaterialTheme.colorScheme.outlineVariant
+                                                },
+                                                shape = MaterialTheme.shapes.large
+                                            )
+                                            .clip(MaterialTheme.shapes.large)
+                                            .clickable { currentHiddenPath = node.pathSegments }
+                                            .testTag("hidden_folder_grid_node_${node.fullPathKey}")
+                                    ) {
+                                        Column {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(
+                                                        MaterialTheme.colorScheme.primaryContainer.copy(
+                                                            alpha = if (hasSubfolders) 0.72f else 0.44f
+                                                        )
+                                                    )
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (hasSubfolders) Icons.Default.FolderCopy else Icons.Default.Folder,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Text(
+                                                    text = if (hasSubfolders) {
+                                                        "${node.subfolders.size} pastas • ${node.totalCount} HQs"
+                                                    } else {
+                                                        "${node.totalCount} HQ(s)"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .aspectRatio(0.78f)
+                                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                            ) {
+                                                if (hasSubfolders) {
+                                                    ParentFolderTypographicCover(
+                                                        folderName = node.name,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                } else {
+                                                    ComicArtworkCover(
+                                                        comic = node.coverComic,
+                                                        contentDescription = "Pasta ${node.name}",
+                                                        compact = true,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(56.dp)
+                                                            .align(Alignment.BottomCenter)
+                                                            .background(
+                                                                Brush.verticalGradient(
+                                                                    colors = listOf(Color.Transparent, Color(0xD90D1017))
+                                                                )
+                                                            )
+                                                    )
+                                                }
+
+                                                IconButton(
+                                                    onClick = {
+                                                        selectedIds = if (isFolderSelected) {
+                                                            selectedIds - folderIds
+                                                        } else {
+                                                            selectedIds + folderIds
+                                                        }
+                                                    },
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopStart)
+                                                        .testTag("hidden_folder_select_${node.fullPathKey}")
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(30.dp)
+                                                            .clip(CircleShape)
+                                                            .background(Color(0x990B0D14)),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = if (isFolderSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                                            contentDescription = if (isFolderSelected) "Desmarcar pasta" else "Marcar pasta",
+                                                            tint = if (isFolderSelected) MaterialTheme.colorScheme.primary else Color.White,
+                                                            modifier = Modifier.size(20.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Column(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Text(
+                                                    text = node.name,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = if (hasSubfolders) {
+                                                        node.subfolders.take(2).joinToString(" • ") { it.name }
+                                                    } else {
+                                                        node.issueRangeLabel.ifBlank { "${node.totalCount} edição(ões)" }
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (node.averageProgress > 0f) {
+                                                    LinearProgressIndicator(
+                                                        progress = { node.averageProgress },
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(4.dp)
+                                                            .clip(RoundedCornerShape(3.dp)),
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                            }
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 4.dp),
+                                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                IconButton(
+                                                    onClick = {
+                                                        onUnhideComics(node.allComics)
+                                                        selectedIds = selectedIds - folderIds
+                                                    },
+                                                    modifier = Modifier.testTag("hidden_folder_unhide_${node.fullPathKey}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Visibility,
+                                                        contentDescription = "Desocultar pasta ${node.name}",
+                                                        tint = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = { pendingDeleteTargets = node.allComics },
+                                                    modifier = Modifier.testTag("hidden_folder_delete_${node.fullPathKey}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.DeleteForever,
+                                                        contentDescription = "Apagar pasta ${node.name}",
+                                                        tint = MaterialTheme.colorScheme.error
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            gridItems(visibleComics, key = { it.id }) { comic ->
                                 val isSelected = comic.id in selectedIds
                                 val progressLabel = formatHiddenComicProgressLabel(comic)
                                 Surface(
@@ -1027,7 +1364,7 @@ fun HiddenFolderSheetDialog(
                                                     color = MaterialTheme.colorScheme.primary
                                                 )
                                             }
-                                            if (comic.folderPath.isNotBlank()) {
+                                            if (!groupByFolders && comic.folderPath.isNotBlank()) {
                                                 Text(
                                                     text = comic.folderPath,
                                                     style = MaterialTheme.typography.labelSmall,
@@ -1078,7 +1415,7 @@ fun HiddenFolderSheetDialog(
                             contentPadding = PaddingValues(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            if (lastReadHiddenComic != null) {
+                            if (lastReadHiddenComic != null && effectiveHiddenPath.isEmpty()) {
                                 item(key = "hidden_last_read_header_list") {
                                     HiddenLastReadCard(
                                         comic = lastReadHiddenComic,
@@ -1086,7 +1423,143 @@ fun HiddenFolderSheetDialog(
                                     )
                                 }
                             }
-                            items(hiddenComics, key = { it.id }) { comic ->
+                            if (visibleSubfolders.isNotEmpty()) {
+                                items(visibleSubfolders, key = { "hidden_tree_row_${it.fullPathKey}" }) { node ->
+                                    val folderIds = node.allComicIds.toSet()
+                                    val isFolderSelected = folderIds.isNotEmpty() && folderIds.all { it in selectedIds }
+                                    val hasSubfolders = node.hasSubfolders
+                                    Surface(
+                                        shape = MaterialTheme.shapes.medium,
+                                        color = if (isFolderSelected) {
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainer
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(
+                                                width = if (isFolderSelected) 2.dp else 1.dp,
+                                                color = when {
+                                                    isFolderSelected -> MaterialTheme.colorScheme.primary
+                                                    hasSubfolders -> MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)
+                                                    else -> MaterialTheme.colorScheme.outlineVariant
+                                                },
+                                                shape = MaterialTheme.shapes.medium
+                                            )
+                                            .clip(MaterialTheme.shapes.medium)
+                                            .clickable { currentHiddenPath = node.pathSegments }
+                                            .testTag("hidden_folder_list_node_${node.fullPathKey}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 4.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            IconButton(
+                                                onClick = {
+                                                    selectedIds = if (isFolderSelected) {
+                                                        selectedIds - folderIds
+                                                    } else {
+                                                        selectedIds + folderIds
+                                                    }
+                                                },
+                                                modifier = Modifier.testTag("hidden_folder_select_${node.fullPathKey}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (isFolderSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                                    contentDescription = if (isFolderSelected) "Desmarcar pasta" else "Marcar pasta",
+                                                    tint = if (isFolderSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(40.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(
+                                                        if (hasSubfolders) {
+                                                            MaterialTheme.colorScheme.primaryContainer
+                                                        } else {
+                                                            MaterialTheme.colorScheme.surfaceContainerHigh
+                                                        }
+                                                    ),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (hasSubfolders) Icons.Default.FolderCopy else Icons.Default.Folder,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(21.dp)
+                                                )
+                                            }
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = node.name,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = if (hasSubfolders) {
+                                                        "${node.subfolders.size} subpasta(s) • ${node.totalCount} HQ(s)"
+                                                    } else {
+                                                        "${node.totalCount} HQ(s) • ${node.issueRangeLabel}"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (node.averageProgress > 0f) {
+                                                    LinearProgressIndicator(
+                                                        progress = { node.averageProgress },
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(3.dp)
+                                                            .clip(RoundedCornerShape(2.dp)),
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    onUnhideComics(node.allComics)
+                                                    selectedIds = selectedIds - folderIds
+                                                },
+                                                modifier = Modifier.testTag("hidden_folder_unhide_${node.fullPathKey}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Visibility,
+                                                    contentDescription = "Desocultar pasta ${node.name}",
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { pendingDeleteTargets = node.allComics },
+                                                modifier = Modifier.testTag("hidden_folder_delete_${node.fullPathKey}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.DeleteForever,
+                                                    contentDescription = "Apagar pasta ${node.name}",
+                                                    tint = MaterialTheme.colorScheme.error
+                                                )
+                                            }
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                                contentDescription = "Abrir pasta",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            items(visibleComics, key = { it.id }) { comic ->
                                 val isSelected = comic.id in selectedIds
                                 val progressLabel = formatHiddenComicProgressLabel(comic)
                                 Surface(
@@ -1166,7 +1639,7 @@ fun HiddenFolderSheetDialog(
                                                     } else if (comic.isCloudOnly) {
                                                         append(" • Nuvem")
                                                     }
-                                                    if (comic.folderPath.isNotBlank()) {
+                                                    if (!groupByFolders && comic.folderPath.isNotBlank()) {
                                                         append(" • ")
                                                         append(comic.folderPath)
                                                     }
@@ -1241,7 +1714,7 @@ fun HiddenFolderSheetDialog(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    val targets = if (selectedComics.isNotEmpty()) selectedComics else hiddenComics
+                                    val targets = if (selectedComics.isNotEmpty()) selectedComics else visibleScopeComics
                                     onUnhideComics(targets)
                                     selectedIds = emptySet()
                                 },
@@ -1253,7 +1726,11 @@ fun HiddenFolderSheetDialog(
                                 Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (selectedComics.isNotEmpty()) "Desocultar (${selectedComics.size})" else "Desocultar Tudo",
+                                    text = when {
+                                        selectedComics.isNotEmpty() -> "Desocultar (${selectedComics.size})"
+                                        activeHiddenNode != null -> "Desocultar Pasta"
+                                        else -> "Desocultar Tudo"
+                                    },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )

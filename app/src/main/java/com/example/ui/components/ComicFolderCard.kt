@@ -25,8 +25,10 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -72,6 +74,7 @@ fun FolderTreeCard(
     node: ComicFolderNode,
     onOpenFolder: () -> Unit,
     onDownloadFolderOffline: (() -> Unit)? = null,
+    onHideFolder: (() -> Unit)? = null,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
     onToggleSelect: (() -> Unit)? = null,
@@ -243,7 +246,8 @@ fun FolderTreeCard(
                             )
                         }
                     }
-                } else if (node.cloudCount > 0 && onDownloadFolderOffline != null) {
+                } else if ((node.cloudCount > 0 && onDownloadFolderOffline != null) || onHideFolder != null) {
+                    val canDownload = node.cloudCount > 0 && onDownloadFolderOffline != null
                     Box(modifier = Modifier.align(Alignment.TopEnd)) {
                         IconButton(
                             onClick = { menuExpanded = true },
@@ -257,8 +261,8 @@ fun FolderTreeCard(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Outlined.CloudDownload,
-                                    contentDescription = "Baixar pasta ${node.name}",
+                                    imageVector = Icons.Default.MoreVert,
+                                    contentDescription = "Opções da pasta ${node.name}",
                                     tint = Color.White,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -268,16 +272,31 @@ fun FolderTreeCard(
                             expanded = menuExpanded,
                             onDismissRequest = { menuExpanded = false }
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("Baixar pasta toda (${node.cloudCount})") },
-                                leadingIcon = {
-                                    Icon(Icons.Outlined.CloudDownload, contentDescription = null)
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    onDownloadFolderOffline()
-                                }
-                            )
+                            if (canDownload) {
+                                DropdownMenuItem(
+                                    text = { Text("Baixar pasta toda (${node.cloudCount})") },
+                                    leadingIcon = {
+                                        Icon(Icons.Outlined.CloudDownload, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onDownloadFolderOffline?.invoke()
+                                    }
+                                )
+                            }
+                            if (onHideFolder != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Ocultar pasta (${node.totalCount})") },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.VisibilityOff, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onHideFolder()
+                                    },
+                                    modifier = Modifier.testTag("tree_folder_hide_item_${node.fullPathKey}")
+                                )
+                            }
                         }
                     }
                 }
@@ -596,7 +615,7 @@ fun FranchiseFolderCard(
 }
 
 @Composable
-private fun ParentFolderTypographicCover(
+internal fun ParentFolderTypographicCover(
     folderName: String,
     modifier: Modifier = Modifier
 ) {

@@ -311,14 +311,12 @@ object DriveLinkAndHtmlParser {
             }
         }
 
-        // 2. Secondary: AF_initDataCallback data arrays if _DRIVE_ivd had nothing (linear bracket scan)
-        if (mergedById.isEmpty()) {
-            extractAfInitDataArrays(html).forEach { rawArr ->
-                val tree = parseLenientJson(rawArr)
-                if (tree != null) {
-                    extractDriveItemsFromJsonTree(tree, parentFolderId).forEach { item ->
-                        mergedById.putIfAbsent(item.id, item)
-                    }
+        // 2. Secondary: ALWAYS merge AF_initDataCallback data arrays because _DRIVE_ivd SSR can truncate large folders
+        extractAfInitDataArrays(html).forEach { rawArr ->
+            val tree = parseLenientJson(rawArr)
+            if (tree != null) {
+                extractDriveItemsFromJsonTree(tree, parentFolderId).forEach { item ->
+                    mergedById.putIfAbsent(item.id, item)
                 }
             }
         }
@@ -610,7 +608,7 @@ object DriveLinkAndHtmlParser {
         val result = linkedMapOf<String, ParsedDrivePageItem>()
 
         fun visit(node: Any?, depth: Int) {
-            if (node == null || depth > 8) return
+            if (node == null || depth > 16) return
             if (node !is List<*>) return
 
             // Check if this list represents a Drive file/folder tuple: [id, [parentId], name, mimeType, ...]

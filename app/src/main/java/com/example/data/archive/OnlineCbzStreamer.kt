@@ -61,7 +61,8 @@ class OnlineCbzStreamer {
         archiveUrl: String,
         archiveIdentifier: String? = null,
         authHeader: String? = null,
-        directPageUrls: List<String>? = null
+        directPageUrls: List<String>? = null,
+        refreshAuthHeader: (suspend () -> String?)? = null
     ): OnlineStreamIndex = withContext(Dispatchers.IO) {
         if (!directPageUrls.isNullOrEmpty()) {
             val safeUrls = directPageUrls.filter { NetworkModule.isSafeHttpsUrl(it) }
@@ -86,7 +87,9 @@ class OnlineCbzStreamer {
             !lowerClean.endsWith(".epub")
 
         if (likelyZipCbz) {
-            val rangeZip = runCatching { indexRemoteZipViaRange(normalizedUrl, authHeader) }.getOrNull()
+            val rangeZip = runCatching {
+                indexRemoteZipWithFallback(normalizedUrl, authHeader, refreshAuthHeader)
+            }.getOrNull()
             if (rangeZip != null && rangeZip.entries.isNotEmpty()) {
                 return@withContext rangeZip
             }
@@ -176,11 +179,13 @@ class OnlineCbzStreamer {
         archiveUrl: String,
         authHeader: String? = null,
         maxPagesToTry: Int = 5,
-        targetWidthPx: Int = 460
+        targetWidthPx: Int = 460,
+        refreshAuthHeader: (suspend () -> String?)? = null
     ): Bitmap? = withContext(Dispatchers.IO) {
         if (!NetworkModule.isSafeHttpsUrl(archiveUrl)) return@withContext null
-        val rangeZip = runCatching { indexRemoteZipViaRange(archiveUrl, authHeader) }.getOrNull()
-            ?: return@withContext null
+        val rangeZip = runCatching {
+            indexRemoteZipWithFallback(archiveUrl, authHeader, refreshAuthHeader)
+        }.getOrNull() ?: return@withContext null
         val candidates = rangeZip.entries.take(maxPagesToTry.coerceIn(1, 5))
         for (entry in candidates) {
             val bytes = runCatching {
@@ -199,7 +204,38 @@ class OnlineCbzStreamer {
         streamCache.evictAll()
     }
 
-    private fun indexRemoteZipViaRange(url: String, authHeader: String?): OnlineStreamIndex.RangeZip? {
+    private suspend fun indexRemoteZipWithFallback(
+        url: String,
+        authHeader: String?,
+        refreshAuthHeader: (suspend () -> String?)?
+    ): OnlineStreamIndex.RangeZip? {
+        val (firstZip, statusCode) = indexRemoteZipViaRangeWithStatus(url, authHeader)
+        if (firstZip != null) return firstZip
+
+        if ((statusCode == 401 || statusCode == 403) && refreshAuthHeader != null) {
+            val refreshed = runCatching { refreshAuthHeader() }.getOrNull()?.takeIf { it.isNotBlank() }
+            if (refreshed != null && refreshed != authHeader) {
+                val retryUrl = normalizeDirectDownloadUrl(url, refreshed)
+                val (retryZip, _) = indexRemoteZipViaRangeWithStatus(retryUrl, refreshed)
+                if (retryZip != null) return retryZip
+            }
+        }
+
+        val publicFallback = normalizeDirectDownloadUrl(url, null)
+        if (publicFallback != url && NetworkModule.isSafeHttpsUrl(publicFallback)) {
+            val (pubZip, _) = indexRemoteZipViaRangeWithStatus(publicFallback, null)
+            if (pubZip != null) return pubZip
+        }
+        return null
+    }
+
+    private fun indexRemoteZipViaRange(url: String, authHeader: String?): OnlineStreamIndex.RangeZip? =
+        indexRemoteZipViaRangeWithStatus(url, authHeader).first
+
+    private fun indexRemoteZipViaRangeWithStatus(
+        url: String,
+        authHeader: String?
+    ): Pair<OnlineStreamIndex.RangeZip?, Int> {
         // 1. Determine total content length via HEAD or tiny 1-byte Range request
         val probeReq = Request.Builder()
             .url(url)
@@ -207,37 +243,39 @@ class OnlineCbzStreamer {
             .apply { if (!authHeader.isNullOrBlank()) header("Authorization", authHeader) }
             .build()
 
-        val totalLength: Long = NetworkModule.okHttpClient.newCall(probeReq).execute().use { resp ->
+        val probeResult: Pair<Long, Int> = NetworkModule.okHttpClient.newCall(probeReq).execute().use { resp ->
             val contentType = resp.header("Content-Type").orEmpty().lowercase()
-            if (contentType.contains("text/html")) return null
-            if (resp.code != 206) return null
-            val contentRange = resp.header("Content-Range") ?: return null
+            if (contentType.contains("text/html")) return null to 403
+            if (resp.code != 206) return null to resp.code
+            val contentRange = resp.header("Content-Range") ?: return null to resp.code
             // Format: bytes 0-1/12345678
-            contentRange.substringAfter('/', "").toLongOrNull() ?: return null
+            val len = contentRange.substringAfter('/', "").toLongOrNull() ?: return null to resp.code
+            len to resp.code
         }
+        val totalLength = probeResult.first
 
-        if (totalLength < 22L) return null
+        if (totalLength < 22L) return null to 200
 
         // 2. Fetch last 65 KB to locate ZIP End of Central Directory (EOCD)
         val tailSize = minOf(totalLength, 65_557L)
         val tailStart = totalLength - tailSize
-        val tailBytes = fetchByteRange(url, authHeader, tailStart, totalLength - 1) ?: return null
+        val tailBytes = fetchByteRange(url, authHeader, tailStart, totalLength - 1) ?: return null to 403
 
         val eocdPos = findEocdOffset(tailBytes)
-        if (eocdPos < 0) return null
+        if (eocdPos < 0) return null to 200
 
         val eocdBuf = ByteBuffer.wrap(tailBytes, eocdPos, tailBytes.size - eocdPos)
             .order(ByteOrder.LITTLE_ENDIAN)
         val cdSize = eocdBuf.getInt(12).toLong() and 0xFFFFFFFFL
         val cdOffset = eocdBuf.getInt(16).toLong() and 0xFFFFFFFFL
-        if (cdSize <= 0L || cdSize > 16L * 1024L * 1024L || cdOffset + cdSize > totalLength) return null
+        if (cdSize <= 0L || cdSize > 16L * 1024L * 1024L || cdOffset + cdSize > totalLength) return null to 200
 
         // 3. Fetch Central Directory (reuse tailBytes if already inside tail, else fetch exact range)
         val cdBytes = if (cdOffset >= tailStart) {
             val relStart = (cdOffset - tailStart).toInt()
             tailBytes.copyOfRange(relStart, (relStart + cdSize.toInt()).coerceAtMost(tailBytes.size))
         } else {
-            fetchByteRange(url, authHeader, cdOffset, cdOffset + cdSize - 1) ?: return null
+            fetchByteRange(url, authHeader, cdOffset, cdOffset + cdSize - 1) ?: return null to 403
         }
 
         val entries = parseCentralDirectory(cdBytes)
@@ -245,8 +283,8 @@ class OnlineCbzStreamer {
             .sortedWith { a, b -> NaturalOrderComparator.compare(a.name, b.name) }
 
         return if (entries.isNotEmpty()) {
-            OnlineStreamIndex.RangeZip(url = url, authHeader = authHeader, entries = entries)
-        } else null
+            OnlineStreamIndex.RangeZip(url = url, authHeader = authHeader, entries = entries) to 200
+        } else null to 200
     }
 
     private fun fetchZipEntryBytes(

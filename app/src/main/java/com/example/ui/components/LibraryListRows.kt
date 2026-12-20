@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -64,6 +65,7 @@ fun FolderTreeListRow(
     node: ComicFolderNode,
     onOpenFolder: () -> Unit,
     onDownloadFolderOffline: (() -> Unit)? = null,
+    onHideFolder: (() -> Unit)? = null,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
     onToggleSelect: (() -> Unit)? = null,
@@ -201,30 +203,44 @@ fun FolderTreeListRow(
                     )
                 }
             } else {
-                if (node.cloudCount > 0 && onDownloadFolderOffline != null) {
+                val canDownload = node.cloudCount > 0 && onDownloadFolderOffline != null
+                if (canDownload || onHideFolder != null) {
                     Box {
                         IconButton(
                             onClick = { menuExpanded = true },
                             modifier = Modifier.testTag("tree_folder_row_download_menu_${node.fullPathKey}")
                         ) {
                             Icon(
-                                imageVector = Icons.Outlined.CloudDownload,
-                                contentDescription = "Baixar pasta ${node.name}",
-                                tint = MaterialTheme.colorScheme.primary
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Opções da pasta ${node.name}",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         DropdownMenu(
                             expanded = menuExpanded,
                             onDismissRequest = { menuExpanded = false }
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("Baixar pasta toda (${node.cloudCount})") },
-                                leadingIcon = { Icon(Icons.Outlined.CloudDownload, contentDescription = null) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onDownloadFolderOffline()
-                                }
-                            )
+                            if (canDownload) {
+                                DropdownMenuItem(
+                                    text = { Text("Baixar pasta toda (${node.cloudCount})") },
+                                    leadingIcon = { Icon(Icons.Outlined.CloudDownload, contentDescription = null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onDownloadFolderOffline?.invoke()
+                                    }
+                                )
+                            }
+                            if (onHideFolder != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Ocultar pasta (${node.totalCount})") },
+                                    leadingIcon = { Icon(Icons.Default.VisibilityOff, contentDescription = null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onHideFolder()
+                                    },
+                                    modifier = Modifier.testTag("tree_folder_row_hide_${node.fullPathKey}")
+                                )
+                            }
                         }
                     }
                 }

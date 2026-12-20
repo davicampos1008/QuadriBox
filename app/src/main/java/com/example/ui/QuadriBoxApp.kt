@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.widget.Toast
@@ -166,6 +168,7 @@ fun QuadriBoxApp(
     discoverViewModel: DiscoverViewModel,
     readerViewModel: ReaderViewModel,
     readerPreferences: ReaderPreferences,
+    initialTabRoute: String = QuadriBoxRoutes.ROUTE_LIBRARY,
     darkTheme: Boolean,
     androidExportFolderLabel: String?,
     savedGithubRepo: String,
@@ -178,6 +181,10 @@ fun QuadriBoxApp(
     incomingOpenComicId: Long? = null,
     onConsumedOpenComicId: () -> Unit = {}
 ) {
+    val resolvedStartDestination = remember {
+        initialTabRoute.takeIf { route -> topDestinations.any { it.route == route } }
+            ?: QuadriBoxRoutes.ROUTE_LIBRARY
+    }
     val navController = rememberNavController()
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -185,6 +192,12 @@ fun QuadriBoxApp(
     val currentRoute = backStackEntry?.destination?.route
     val isReaderScreen = currentRoute?.startsWith("reader/") == true ||
         currentRoute == QuadriBoxRoutes.ROUTE_ONLINE_READER
+
+    LaunchedEffect(currentRoute) {
+        if (currentRoute != null && topDestinations.any { it.route == currentRoute }) {
+            readerPreferences.setLastActiveTabRoute(currentRoute)
+        }
+    }
 
     val backgroundProgress by BackgroundImportService.progress.collectAsStateWithLifecycle()
 
@@ -200,11 +213,15 @@ fun QuadriBoxApp(
             libraryViewModel.setCloudSyncStatus("Modo offline • sincronização indisponível")
             return@LaunchedEffect
         }
+        // Let Frame 1 render from local snapshot / Room before background cloud work begins
+        delay(600L)
         launch(Dispatchers.IO) {
             runCatching { firestoreSyncRepository.upsertUserProfile(currentUser) }
         }
         launch(Dispatchers.IO) {
-            runCatching { comicRepository.ensureFreshDriveToken(currentUser.email, forceRefresh = false) }
+            if (isDeviceOnline(context)) {
+                runCatching { comicRepository.ensureFreshDriveToken(currentUser.email, forceRefresh = false) }
+            }
         }
         launch(Dispatchers.IO) {
             try {
@@ -228,20 +245,59 @@ fun QuadriBoxApp(
             }
         }
         var didInitialMissingUpload = false
+        var didAuthoritativePrune = false
+        val initialUploadDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        var lastDataFingerprint: String? = null
         try {
-            firestoreSyncRepository.observeUserComics(currentUser.uid)
-                .debounce(1_200L)
+            firestoreSyncRepository.observeUserComicsSnapshots(currentUser.uid)
+                .debounce(1_500L)
                 .catch { error ->
                     if (error is CancellationException) throw error
-                    val message = when (error) {
-                        is FirebaseFirestoreException -> "Sincronização pausada (${error.code.name})"
-                        else -> "Sincronização temporariamente indisponível"
+                    val message = if (!isDeviceOnline(context)) {
+                        "Modo offline • seus downloads abrem normalmente"
+                    } else {
+                        when (error) {
+                            is FirebaseFirestoreException -> "Sincronização pausada (${error.code.name})"
+                            else -> "Sincronização temporariamente indisponível"
+                        }
                     }
                     libraryViewModel.setCloudSyncStatus(message)
                 }
-                .collect { cloudComics ->
-                    // Pull any comics from Firebase missing locally (batched on Dispatchers.IO, completely silent)
-                    comicRepository.mergeCloudComicsIntoLocal(cloudComics)
+                .collect { snapshot ->
+                    val cloudComics = snapshot.comics
+                    val dataFingerprint = buildString {
+                        append(cloudComics.size).append('|')
+                        var acc = 17L
+                        for (c in cloudComics) {
+                            acc = acc * 31L + c.id.hashCode()
+                            acc = acc * 31L + (c.hidden?.hashCode() ?: 0)
+                            acc = acc * 31L + c.currentPage
+                            acc = acc * 31L + c.lastReadAtMs
+                            acc = acc * 31L + c.folderPath.hashCode()
+                            acc = acc * 31L + c.title.hashCode()
+                        }
+                        append(acc)
+                    }
+                    val canPruneDeleted = !snapshot.isFromCache &&
+                        !snapshot.hasPendingWrites &&
+                        initialUploadDone.get()
+
+                    if (dataFingerprint == lastDataFingerprint &&
+                        didInitialMissingUpload &&
+                        (!canPruneDeleted || didAuthoritativePrune)
+                    ) {
+                        return@collect
+                    }
+                    lastDataFingerprint = dataFingerprint
+                    if (canPruneDeleted) {
+                        didAuthoritativePrune = true
+                    }
+
+                    // Reconcile additions, updates, and (on authoritative server snapshots after initial upload) removals
+                    comicRepository.mergeCloudComicsIntoLocal(
+                        cloudComics = cloudComics,
+                        pruneDeletedCloudItems = canPruneDeleted
+                    )
                     libraryViewModel.setCloudSyncStatus(
                         "Firebase sincronizado • ${cloudComics.size} HQ(s) na conta"
                     )
@@ -256,6 +312,16 @@ fun QuadriBoxApp(
                                     forceFullUpload = false,
                                     knownCloudDocIds = existingCloudIds
                                 )
+                            }
+                            initialUploadDone.set(true)
+                            // If the first snapshot was already server-authoritative, reconcile any remote deletions now
+                            if (!snapshot.isFromCache && !snapshot.hasPendingWrites) {
+                                runCatching {
+                                    comicRepository.mergeCloudComicsIntoLocal(
+                                        cloudComics = cloudComics,
+                                        pruneDeletedCloudItems = true
+                                    )
+                                }
                             }
                         }
                     }
@@ -481,14 +547,28 @@ fun QuadriBoxApp(
     }
 
     val openOnlineStream: (OnlineStreamRequest, Boolean) -> Unit = { request, autoBgDownload ->
-        readerViewModel.openOnlineStream(request, autoStartBackgroundDownload = autoBgDownload)
-        navController.navigate(QuadriBoxRoutes.ROUTE_ONLINE_READER)
+        if (!isDeviceOnline(context)) {
+            Toast.makeText(
+                context,
+                "Você está offline. Conecte-se para ler da nuvem — os HQs baixados offline abrem normalmente.",
+                Toast.LENGTH_LONG
+            ).show()
+        } else {
+            readerViewModel.openOnlineStream(request, autoStartBackgroundDownload = autoBgDownload)
+            navController.navigate(QuadriBoxRoutes.ROUTE_ONLINE_READER)
+        }
     }
 
-    // Unified handler for tapping ANY comic (offline opens directly; online opens CloudComicActionSheet!)
+    // Unified handler for tapping ANY comic (offline opens directly even without internet; cloud-only requires connection)
     val openComicOrCloud: (ComicEntity) -> Unit = { comic ->
         if (!comic.isCloudOnly) {
             navController.navigate(QuadriBoxRoutes.readerRoute(comic.id))
+        } else if (!isDeviceOnline(context)) {
+            Toast.makeText(
+                context,
+                "Sem internet no momento. Os HQs baixados offline abrem normalmente; conecte-se para ler ou baixar \"${comic.title}\".",
+                Toast.LENGTH_LONG
+            ).show()
         } else {
             selectedCloudComic = comic
         }
@@ -602,7 +682,7 @@ fun QuadriBoxApp(
                     Box(modifier = Modifier.weight(1f)) {
                         NavHost(
                             navController = navController,
-                            startDestination = QuadriBoxRoutes.ROUTE_LIBRARY
+                            startDestination = resolvedStartDestination
                         ) {
                             composable(QuadriBoxRoutes.ROUTE_LIBRARY) {
                                 LibraryScreen(
@@ -890,6 +970,13 @@ fun QuadriBoxApp(
             onDismiss = { selectedCloudComic = null }
         )
     }
+}
+
+private fun isDeviceOnline(context: Context): Boolean {
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+    val network = cm.activeNetwork ?: return false
+    val caps = cm.getNetworkCapabilities(network) ?: return false
+    return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
 }
 
 private tailrec fun Context.findHostActivity(): Activity? = when (this) {

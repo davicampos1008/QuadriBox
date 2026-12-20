@@ -7,14 +7,21 @@ import com.example.data.local.ComicEntity
 import com.example.data.remote.DriveFileDto
 import com.example.data.remote.NetworkModule
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import retrofit2.HttpException
 import java.net.URLEncoder
-import java.util.ArrayDeque
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class DriveBrowseResult(
     val folders: List<DriveFileDto>,
@@ -24,12 +31,13 @@ data class DriveBrowseResult(
 /**
  * Recursively crawls Google Drive folders (via authenticated Drive REST API v3 OR public shared links),
  * resolves Google Drive shortcuts, follows embedded link lists (Google Docs/Sheets/.txt/.url),
- * and catalogs EVERY recognized comic/ebook/archive (.CBR, .CBZ, .PDF, .MOBI, .EPUB, .ZIP, .RAR)
- * into Room as online-only entries (0 bytes downloaded) so device memory stays free until opened.
+ * and catalogs EVERY recognized comic/ebook/archive (.CBR, .CBZ, .CB7, .PDF, .MOBI, .EPUB, .ZIP, .RAR)
+ * into Room as online-only entries (0 bytes downloaded) using delta-only rescanning and batched writes.
  */
 class DriveCatalogScanner(
     private val comicDao: ComicDao,
     private val onComicCataloged: suspend (ComicEntity) -> Unit = {},
+    private val onComicsBatchCataloged: suspend (List<ComicEntity>) -> Unit = {},
     private val getDismissedDriveIds: suspend () -> Set<String> = { emptySet() }
 ) {
 
@@ -126,7 +134,7 @@ class DriveCatalogScanner(
                 } catch (e: HttpException) {
                     lastErr = e
                     val code = e.code()
-                    if (code == 401 && !triedTokenRefresh && refreshTokenProvider != null) {
+                    if ((code == 401 || code == 403) && !triedTokenRefresh && refreshTokenProvider != null) {
                         triedTokenRefresh = true
                         val refreshed = runCatching { refreshTokenProvider() }.getOrNull()?.trim().orEmpty()
                         if (refreshed.isNotBlank()) {
@@ -166,10 +174,10 @@ class DriveCatalogScanner(
             data class FolderNode(val id: String, val name: String, val path: String, val depth: Int, val resourceKey: String? = null)
             data class FoundEntry(val dto: DriveFileDto, val effectiveId: String, val seriesFolder: String, val fullFolderPath: String, val format: String)
 
-            val queue = ArrayDeque<FolderNode>()
-            val visited = mutableSetOf<String>()
-            val discovered = linkedMapOf<String, FoundEntry>()
-            val extraDirectUrls = linkedMapOf<String, Pair<String, String>>() // url -> (folderName, folderPath)
+            val frontier = mutableListOf<FolderNode>()
+            val visited = Collections.synchronizedSet(mutableSetOf<String>())
+            val discovered = ConcurrentHashMap<String, FoundEntry>()
+            val extraDirectUrls = ConcurrentHashMap<String, Pair<String, String>>() // url -> (folderName, folderPath)
 
             val initialPath = if (isVirtualRoot ||
                 resolvedRootName.equals("Meu Drive", ignoreCase = true) ||
@@ -180,7 +188,7 @@ class DriveCatalogScanner(
             } else {
                 resolvedRootName
             }
-            queue.add(FolderNode(folderId, resolvedRootName, initialPath, 0, resourceKey))
+            frontier.add(FolderNode(folderId, resolvedRootName, initialPath, 0, resourceKey))
             visited.add(folderId)
 
             seedFolderRefs.forEach { ref ->
@@ -200,12 +208,12 @@ class DriveCatalogScanner(
                     } else {
                         val subName = meta?.name?.takeIf { it.isNotBlank() } ?: resolvedRootName
                         val subPath = if (initialPath.isBlank()) subName else "$initialPath / $subName"
-                        queue.add(FolderNode(meta?.resolvedTargetId ?: ref.id, subName, subPath, 0, ref.resourceKey))
+                        frontier.add(FolderNode(meta?.resolvedTargetId ?: ref.id, subName, subPath, 0, ref.resourceKey))
                     }
                 }
             }
             seedFileRefs.forEach { ref ->
-                if (SAFE_DRIVE_ID_REGEX.matches(ref.id) && ref.id !in discovered) {
+                if (SAFE_DRIVE_ID_REGEX.matches(ref.id) && !discovered.containsKey(ref.id)) {
                     val meta = runCatching {
                         val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
                         executeDriveApiWithRetry { auth ->
@@ -232,209 +240,240 @@ class DriveCatalogScanner(
                 }
             }
 
-            var foldersScanned = 0
-            var linkDocsScanned = 0
-            var anyApiPageSucceeded = false
+            val foldersScanned = AtomicInteger(0)
+            val linkDocsScanned = AtomicInteger(0)
+            val anyApiPageSucceeded = java.util.concurrent.atomic.AtomicBoolean(false)
             val maxDepth = 20
-            val maxItems = 15000
+            val maxItems = 50000
             val maxLinkDocs = 150
+            val semaphore = Semaphore(6)
 
-            while (queue.isNotEmpty() && discovered.size < maxItems) {
+            while (frontier.isNotEmpty() && discovered.size < maxItems) {
                 currentCoroutineContext().ensureActive()
-                val node = queue.removeFirst()
-                foldersScanned++
-                onProgress(
-                    "Analisando pasta \"${node.name}\" ($foldersScanned pastas • ${discovered.size} títulos encontrados)…",
-                    -1f
-                )
+                val currentWave = frontier.toList()
+                frontier.clear()
 
-                val query = when (node.id) {
-                    "shared" -> "sharedWithMe = true and trashed = false"
-                    "root" -> "'root' in parents and trashed = false"
-                    else -> "'${node.id}' in parents and trashed = false"
-                }
-                val rkHeader = node.resourceKey?.takeIf { it.isNotBlank() }?.let { "${node.id}/$it" }
-
-                var pageToken: String? = null
-                var folderApiFailed = false
-                do {
-                    currentCoroutineContext().ensureActive()
-                    val pageResult = runCatching {
-                        executeDriveApiWithRetry { auth ->
-                            NetworkModule.googleDriveApi.listComicFiles(
-                                authorization = auth,
-                                query = query,
-                                orderBy = null,
-                                pageSize = 1000,
-                                pageToken = pageToken,
-                                resourceKeys = rkHeader
-                            )
-                        }
-                    }
-                    val resp = pageResult.getOrNull()
-                    if (resp == null) {
-                        folderApiFailed = true
-                        break
-                    }
-                    anyApiPageSucceeded = true
-
-                    for (entry in resp.files) {
-                        val effectiveId = entry.resolvedTargetId
-                        val effectiveMime = entry.resolvedMimeType
-                        val childRk = entry.shortcutDetails?.targetResourceKey ?: entry.resourceKey
-
-                        if (entry.isFolderOrFolderShortcut) {
-                            if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(effectiveId) && visited.add(effectiveId)) {
-                                val nextPath = if (node.path.isBlank()) entry.name else "${node.path} / ${entry.name}"
-                                queue.add(FolderNode(effectiveId, entry.name, nextPath, node.depth + 1, childRk))
-                            }
-                            continue
-                        }
-
-                        val fmt = resolveDriveApiComicFormat(entry.name, effectiveMime)
-                        if (fmt != null && discovered.size < maxItems) {
-                            discovered.putIfAbsent(
-                                effectiveId,
-                                FoundEntry(
-                                    dto = entry,
-                                    effectiveId = effectiveId,
-                                    seriesFolder = node.name,
-                                    fullFolderPath = node.path,
-                                    format = fmt
-                                )
-                            )
-                            continue
-                        }
-
-                        // Inspect link documents (.txt, .url, .html, Google Docs/Sheets) inside folders for embedded Drive/HQ links
-                        val lowerMime = effectiveMime.orEmpty().lowercase()
-                        val lowerName = entry.name.lowercase()
-                        val isLinkDoc = lowerMime == "application/vnd.google-apps.document"
-                        val isLinkSheet = lowerMime == "application/vnd.google-apps.spreadsheet"
-                        val isSmallLinkText = (lowerMime == "text/plain" || lowerMime == "text/html" ||
-                            lowerName.endsWith(".txt") || lowerName.endsWith(".url") || lowerName.endsWith(".html") || lowerName.endsWith(".webloc")) &&
-                            entry.sizeBytes <= 512L * 1024L
-
-                        if ((isLinkDoc || isLinkSheet || isSmallLinkText) && linkDocsScanned < maxLinkDocs) {
-                            linkDocsScanned++
-                            val text = fetchDriveLinkDocumentText(
-                                fileId = effectiveId,
-                                kind = when {
-                                    isLinkDoc -> DriveParsedItemKind.LINK_DOC
-                                    isLinkSheet -> DriveParsedItemKind.LINK_SHEET
-                                    else -> DriveParsedItemKind.LINK_TEXT_FILE
-                                },
-                                resourceKey = childRk,
-                                authHeader = currentAuthHeader
-                            )
-                            if (text.isNotBlank()) {
-                                val links = DriveLinkAndHtmlParser.extractLinksFromText(text)
-                                links.driveFolders.forEach { ref ->
-                                    if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(ref.id) && visited.add(ref.id)) {
-                                        val subName = runCatching {
-                                            val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
-                                            executeDriveApiWithRetry { auth ->
-                                                NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh).name
-                                            }
-                                        }.getOrDefault(node.name)
-                                        val nextPath = if (subName.equals(node.name, ignoreCase = true)) node.path else "${node.path} / $subName"
-                                        queue.add(FolderNode(ref.id, subName, nextPath, node.depth + 1, ref.resourceKey))
-                                    }
+                val nextWaveLists = coroutineScope {
+                    currentWave.map { node ->
+                        async {
+                            semaphore.withPermit {
+                                currentCoroutineContext().ensureActive()
+                                val childFolders = mutableListOf<FolderNode>()
+                                val scannedNow = foldersScanned.incrementAndGet()
+                                if (scannedNow == 1 || scannedNow % 4 == 0) {
+                                    onProgress(
+                                        "Analisando pasta \"${node.name}\" ($scannedNow pastas • ${discovered.size} títulos)…",
+                                        -1f
+                                    )
                                 }
-                                links.driveOpenIds.forEach { ref ->
-                                    if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(ref.id) && visited.add(ref.id)) {
-                                        val meta = runCatching {
-                                            val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
-                                            executeDriveApiWithRetry { auth ->
-                                                NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh)
-                                            }
-                                        }.getOrNull()
-                                        if (meta != null && meta.isFolderOrFolderShortcut) {
-                                            val nextPath = if (node.path.isBlank()) meta.name else "${node.path} / ${meta.name}"
-                                            queue.add(FolderNode(meta.resolvedTargetId, meta.name, nextPath, node.depth + 1, ref.resourceKey))
-                                        } else if (meta != null) {
-                                            val f = resolveDriveApiComicFormat(meta.name, meta.resolvedMimeType) ?: "CBZ"
-                                            discovered.putIfAbsent(
-                                                meta.resolvedTargetId,
-                                                FoundEntry(meta, meta.resolvedTargetId, node.name, node.path, f)
+
+                                val query = when (node.id) {
+                                    "shared" -> "sharedWithMe = true and trashed = false"
+                                    "root" -> "'root' in parents and trashed = false"
+                                    else -> "'${node.id}' in parents and trashed = false"
+                                }
+                                val rkHeader = node.resourceKey?.takeIf { it.isNotBlank() }?.let { "${node.id}/$it" }
+
+                                var pageToken: String? = null
+                                var folderApiFailed = false
+                                do {
+                                    currentCoroutineContext().ensureActive()
+                                    val pageResult = runCatching {
+                                        executeDriveApiWithRetry { auth ->
+                                            NetworkModule.googleDriveApi.listComicFiles(
+                                                authorization = auth,
+                                                query = query,
+                                                orderBy = null,
+                                                pageSize = 1000,
+                                                pageToken = pageToken,
+                                                resourceKeys = rkHeader
                                             )
                                         }
                                     }
-                                }
-                                links.driveFiles.forEach { ref ->
-                                    if (discovered.size < maxItems && ref.id !in discovered) {
-                                        val meta = runCatching {
-                                            val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
-                                            executeDriveApiWithRetry { auth ->
-                                                NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh)
-                                            }
-                                        }.getOrNull()
-                                        val fName = meta?.name ?: "Quadrinho_${ref.id}.cbz"
-                                        val fFmt = resolveDriveApiComicFormat(fName, meta?.resolvedMimeType) ?: "CBZ"
-                                        discovered.putIfAbsent(
-                                            ref.id,
-                                            FoundEntry(
-                                                dto = meta ?: DriveFileDto(id = ref.id, name = fName),
-                                                effectiveId = ref.id,
-                                                seriesFolder = node.name,
-                                                fullFolderPath = node.path,
-                                                format = fFmt
-                                            )
-                                        )
+                                    val resp = pageResult.getOrNull()
+                                    if (resp == null) {
+                                        folderApiFailed = true
+                                        break
                                     }
-                                }
-                                links.directComicUrls.forEach { directUrl ->
-                                    if (NetworkModule.isSafeHttpsUrl(directUrl)) {
-                                        extraDirectUrls.putIfAbsent(directUrl, node.name to node.path)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    pageToken = resp.nextPageToken
-                } while (!pageToken.isNullOrBlank() && discovered.size < maxItems)
+                                    anyApiPageSucceeded.set(true)
 
-                // If a specific shared subfolder failed via Drive API (e.g. 403 on a public friend link),
-                // gracefully fall back to public HTML parsing ONLY for that subfolder instead of aborting the whole scan!
-                if (folderApiFailed && node.id != "shared" && node.id != "root") {
-                    val publicPage = fetchAndParsePublicDriveFolder(node.id, node.resourceKey)
-                    for (pubItem in publicPage.items) {
-                        when (pubItem.kind) {
-                            DriveParsedItemKind.FOLDER -> {
-                                if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(pubItem.id) && visited.add(pubItem.id)) {
-                                    val subName = pubItem.name.ifBlank { node.name }
-                                    val nextPath = if (node.path.isBlank()) subName else "${node.path} / $subName"
-                                    queue.add(FolderNode(pubItem.id, subName, nextPath, node.depth + 1, pubItem.resourceKey ?: node.resourceKey))
+                                    for (entry in resp.files) {
+                                        var effectiveId = entry.resolvedTargetId
+                                        var effectiveMime = entry.resolvedMimeType
+                                        var effectiveIsFolder = entry.isFolderOrFolderShortcut
+                                        val childRk = entry.shortcutDetails?.targetResourceKey ?: entry.resourceKey
+
+                                        // Probe ambiguous shortcuts missing targetMimeType
+                                        if (entry.isShortcut && entry.shortcutDetails?.targetMimeType.isNullOrBlank()) {
+                                            val targetMeta = runCatching {
+                                                val trk = childRk?.let { "$effectiveId/$it" }
+                                                executeDriveApiWithRetry { auth ->
+                                                    NetworkModule.googleDriveApi.getFileMetadata(auth, effectiveId, resourceKeys = trk)
+                                                }
+                                            }.getOrNull()
+                                            if (targetMeta != null) {
+                                                effectiveId = targetMeta.resolvedTargetId
+                                                effectiveMime = targetMeta.resolvedMimeType
+                                                effectiveIsFolder = targetMeta.isFolderOrFolderShortcut
+                                            }
+                                        }
+
+                                        if (effectiveIsFolder) {
+                                            if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(effectiveId) && visited.add(effectiveId)) {
+                                                val nextPath = if (node.path.isBlank()) entry.name else "${node.path} / ${entry.name}"
+                                                childFolders.add(FolderNode(effectiveId, entry.name, nextPath, node.depth + 1, childRk))
+                                            }
+                                            continue
+                                        }
+
+                                        val fmt = resolveDriveApiComicFormat(entry.name, effectiveMime)
+                                        if (fmt != null && discovered.size < maxItems) {
+                                            discovered.putIfAbsent(
+                                                effectiveId,
+                                                FoundEntry(
+                                                    dto = entry,
+                                                    effectiveId = effectiveId,
+                                                    seriesFolder = node.name,
+                                                    fullFolderPath = node.path,
+                                                    format = fmt
+                                                )
+                                            )
+                                            continue
+                                        }
+
+                                        // Inspect link documents (.txt, .url, .html, Google Docs/Sheets) inside folders
+                                        val lowerMime = effectiveMime.orEmpty().lowercase()
+                                        val lowerName = entry.name.lowercase()
+                                        val isLinkDoc = lowerMime == "application/vnd.google-apps.document"
+                                        val isLinkSheet = lowerMime == "application/vnd.google-apps.spreadsheet"
+                                        val isSmallLinkText = (lowerMime == "text/plain" || lowerMime == "text/html" ||
+                                            lowerName.endsWith(".txt") || lowerName.endsWith(".url") || lowerName.endsWith(".html") || lowerName.endsWith(".webloc")) &&
+                                            entry.sizeBytes <= 512L * 1024L
+
+                                        if ((isLinkDoc || isLinkSheet || isSmallLinkText) && linkDocsScanned.incrementAndGet() <= maxLinkDocs) {
+                                            val text = fetchDriveLinkDocumentText(
+                                                fileId = effectiveId,
+                                                kind = when {
+                                                    isLinkDoc -> DriveParsedItemKind.LINK_DOC
+                                                    isLinkSheet -> DriveParsedItemKind.LINK_SHEET
+                                                    else -> DriveParsedItemKind.LINK_TEXT_FILE
+                                                },
+                                                resourceKey = childRk,
+                                                authHeader = currentAuthHeader
+                                            )
+                                            if (text.isNotBlank()) {
+                                                val links = DriveLinkAndHtmlParser.extractLinksFromText(text)
+                                                links.driveFolders.forEach { ref ->
+                                                    if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(ref.id) && visited.add(ref.id)) {
+                                                        val subName = runCatching {
+                                                            val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
+                                                            executeDriveApiWithRetry { auth ->
+                                                                NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh).name
+                                                            }
+                                                        }.getOrDefault(node.name)
+                                                        val nextPath = if (subName.equals(node.name, ignoreCase = true)) node.path else "${node.path} / $subName"
+                                                        childFolders.add(FolderNode(ref.id, subName, nextPath, node.depth + 1, ref.resourceKey))
+                                                    }
+                                                }
+                                                links.driveOpenIds.forEach { ref ->
+                                                    if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(ref.id) && visited.add(ref.id)) {
+                                                        val meta = runCatching {
+                                                            val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
+                                                            executeDriveApiWithRetry { auth ->
+                                                                NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh)
+                                                            }
+                                                        }.getOrNull()
+                                                        if (meta != null && meta.isFolderOrFolderShortcut) {
+                                                            val nextPath = if (node.path.isBlank()) meta.name else "${node.path} / ${meta.name}"
+                                                            childFolders.add(FolderNode(meta.resolvedTargetId, meta.name, nextPath, node.depth + 1, ref.resourceKey))
+                                                        } else if (meta != null) {
+                                                            val f = resolveDriveApiComicFormat(meta.name, meta.resolvedMimeType) ?: "CBZ"
+                                                            discovered.putIfAbsent(
+                                                                meta.resolvedTargetId,
+                                                                FoundEntry(meta, meta.resolvedTargetId, node.name, node.path, f)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                links.driveFiles.forEach { ref ->
+                                                    if (discovered.size < maxItems && !discovered.containsKey(ref.id)) {
+                                                        val meta = runCatching {
+                                                            val rkh = ref.resourceKey?.let { "${ref.id}/$it" }
+                                                            executeDriveApiWithRetry { auth ->
+                                                                NetworkModule.googleDriveApi.getFileMetadata(auth, ref.id, resourceKeys = rkh)
+                                                            }
+                                                        }.getOrNull()
+                                                        val fName = meta?.name ?: "Quadrinho_${ref.id}.cbz"
+                                                        val fFmt = resolveDriveApiComicFormat(fName, meta?.resolvedMimeType) ?: "CBZ"
+                                                        discovered.putIfAbsent(
+                                                            ref.id,
+                                                            FoundEntry(
+                                                                dto = meta ?: DriveFileDto(id = ref.id, name = fName),
+                                                                effectiveId = ref.id,
+                                                                seriesFolder = node.name,
+                                                                fullFolderPath = node.path,
+                                                                format = fFmt
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                                links.directComicUrls.forEach { directUrl ->
+                                                    if (NetworkModule.isSafeHttpsUrl(directUrl)) {
+                                                        extraDirectUrls.putIfAbsent(directUrl, node.name to node.path)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    pageToken = resp.nextPageToken
+                                } while (!pageToken.isNullOrBlank() && discovered.size < maxItems)
+
+                                // Fall back to public HTML parsing if a specific shared subfolder failed via Drive API
+                                if (folderApiFailed && node.id != "shared" && node.id != "root") {
+                                    val publicPage = fetchAndParsePublicDriveFolder(node.id, node.resourceKey)
+                                    for (pubItem in publicPage.items) {
+                                        when (pubItem.kind) {
+                                            DriveParsedItemKind.FOLDER -> {
+                                                if (node.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(pubItem.id) && visited.add(pubItem.id)) {
+                                                    val subName = pubItem.name.ifBlank { node.name }
+                                                    val nextPath = if (node.path.isBlank()) subName else "${node.path} / $subName"
+                                                    childFolders.add(FolderNode(pubItem.id, subName, nextPath, node.depth + 1, pubItem.resourceKey ?: node.resourceKey))
+                                                }
+                                            }
+                                            DriveParsedItemKind.FILE -> {
+                                                if (discovered.size < maxItems && SAFE_DRIVE_ID_REGEX.matches(pubItem.id)) {
+                                                    val fmt = pubItem.format ?: resolveDriveApiComicFormat(pubItem.name, pubItem.mimeType) ?: "CBZ"
+                                                    discovered.putIfAbsent(
+                                                        pubItem.id,
+                                                        FoundEntry(
+                                                            dto = DriveFileDto(
+                                                                id = pubItem.id,
+                                                                name = pubItem.name.ifBlank { "Quadrinho_${pubItem.id}.$fmt" },
+                                                                mimeType = pubItem.mimeType,
+                                                                size = pubItem.sizeBytes.takeIf { it > 0L }?.toString()
+                                                            ),
+                                                            effectiveId = pubItem.id,
+                                                            seriesFolder = node.name,
+                                                            fullFolderPath = node.path,
+                                                            format = fmt
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                            else -> Unit
+                                        }
+                                    }
                                 }
+                                childFolders
                             }
-                            DriveParsedItemKind.FILE -> {
-                                if (discovered.size < maxItems && SAFE_DRIVE_ID_REGEX.matches(pubItem.id)) {
-                                    val fmt = pubItem.format ?: resolveDriveApiComicFormat(pubItem.name, pubItem.mimeType) ?: "CBZ"
-                                    discovered.putIfAbsent(
-                                        pubItem.id,
-                                        FoundEntry(
-                                            dto = DriveFileDto(
-                                                id = pubItem.id,
-                                                name = pubItem.name.ifBlank { "Quadrinho_${pubItem.id}.$fmt" },
-                                                mimeType = pubItem.mimeType,
-                                                size = pubItem.sizeBytes.takeIf { it > 0L }?.toString()
-                                            ),
-                                            effectiveId = pubItem.id,
-                                            seriesFolder = node.name,
-                                            fullFolderPath = node.path,
-                                            format = fmt
-                                        )
-                                    )
-                                }
-                            }
-                            else -> Unit
                         }
-                    }
+                    }.awaitAll()
                 }
+                nextWaveLists.forEach { frontier.addAll(it) }
             }
 
             if (discovered.isEmpty() && extraDirectUrls.isEmpty()) {
-                if (!anyApiPageSucceeded) {
+                if (!anyApiPageSucceeded.get()) {
                     throw ComicArchiveException("Não foi possível listar esta pasta pela API do Google Drive.")
                 }
                 throw ComicArchiveException(
@@ -442,23 +481,33 @@ class DriveCatalogScanner(
                 )
             }
 
+            // Delta-only cataloging: preload all existing comics + dismissed IDs ONCE in memory
             val dismissedIds = runCatching { getDismissedDriveIds() }.getOrDefault(emptySet())
-            var addedCount = 0
+            val existingByDriveId = HashMap<String, ComicEntity>()
+            val existingByRemoteUrl = HashMap<String, ComicEntity>()
+            comicDao.getAllComicsOnce().forEach { c ->
+                c.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { existingByDriveId[it] = c }
+                c.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { existingByRemoteUrl[it] = c }
+            }
+
+            val toInsert = mutableListOf<ComicEntity>()
+            val toUpdate = mutableListOf<ComicEntity>()
             var skippedCount = 0
             val discoveredList = discovered.values.toList()
-            discoveredList.forEachIndexed { idx, item ->
-                currentCoroutineContext().ensureActive()
-                val pct = (idx + 1).toFloat() / (discoveredList.size + extraDirectUrls.size).coerceAtLeast(1).toFloat()
-                if (idx % 5 == 0 || idx == discoveredList.lastIndex) {
-                    onProgress(
-                        "Catalogando online ${idx + 1}/${discoveredList.size} ($foldersScanned pastas) • 0 MB baixados",
-                        pct
-                    )
-                }
+            val totalScannedCount = discoveredList.size + extraDirectUrls.size
+            val scannedFoldersTotal = foldersScanned.get()
 
+            onProgress(
+                "Comparando $totalScannedCount títulos ($scannedFoldersTotal pastas) para importar só o que falta…",
+                0.75f
+            )
+
+            val nowBase = System.currentTimeMillis()
+            for ((idx, item) in discoveredList.withIndex()) {
+                currentCoroutineContext().ensureActive()
                 if (item.effectiveId in dismissedIds) {
                     skippedCount++
-                    return@forEachIndexed
+                    continue
                 }
 
                 val parsed = ComicMetadataParser.parseFilename(item.dto.name)
@@ -480,7 +529,7 @@ class DriveCatalogScanner(
                     } ?: realFolderName
                 val displayTitle = ComicMetadataParser.formatDisplayTitleForFolder(realFolderName, parsed.title)
 
-                val existing = comicDao.getComicByDriveFileId(item.effectiveId)
+                val existing = existingByDriveId[item.effectiveId]
                 if (existing != null) {
                     val refreshedTitle = if (
                         ComicMetadataParser.isVolumeOrNumberOnlyTitle(existing.title) ||
@@ -499,15 +548,13 @@ class DriveCatalogScanner(
                         thumbnailUrl = existing.thumbnailUrl ?: item.dto.thumbnailLink
                     )
                     if (refreshed != existing) {
-                        comicDao.updateComic(refreshed)
-                        runCatching { onComicCataloged(refreshed) }
+                        toUpdate.add(refreshed)
                     }
                     skippedCount++
-                    return@forEachIndexed
+                    continue
                 }
 
                 val isBundle = item.format == "ZIP" || item.format == "RAR"
-
                 val entity = ComicEntity(
                     title = displayTitle,
                     seriesName = realFolderName,
@@ -520,7 +567,7 @@ class DriveCatalogScanner(
                     currentPage = 0,
                     sourceLabel = if (accountEmail != null) "Drive (${accountEmail.substringBefore('@')})" else "Google Drive (Online)",
                     driveFileId = item.effectiveId,
-                    addedAt = System.currentTimeMillis(),
+                    addedAt = nowBase + idx,
                     isDownloaded = false,
                     remoteUrl = "https://www.googleapis.com/drive/v3/files/${item.effectiveId}?alt=media&supportsAllDrives=true",
                     folderPath = realFolderPath,
@@ -532,23 +579,51 @@ class DriveCatalogScanner(
                     isDriveAuthRequired = true,
                     isCompressedBundle = isBundle
                 )
-                val insertedId = comicDao.insertComic(entity)
-                runCatching { onComicCataloged(entity.copy(id = insertedId)) }
-                addedCount++
+                toInsert.add(entity)
+                existingByDriveId[item.effectiveId] = entity
             }
 
             for ((directUrl, folderPair) in extraDirectUrls) {
-                if (catalogDirectComicUrlOnline(directUrl, folderPair.first, folderPair.second)) {
-                    addedCount++
-                } else {
+                if (existingByRemoteUrl.containsKey(directUrl)) {
                     skippedCount++
+                } else {
+                    val entity = buildDirectUrlComicEntity(directUrl, folderPair.first, folderPair.second)
+                    toInsert.add(entity)
+                    existingByRemoteUrl[directUrl] = entity
                 }
             }
 
+            // Batch Room updates + inserts + batch Firestore sync (only missing/changed items!)
+            if (toUpdate.isNotEmpty()) {
+                for (chunk in toUpdate.chunked(250)) {
+                    comicDao.updateComics(chunk)
+                }
+                runCatching { onComicsBatchCataloged(toUpdate) }
+            }
+
+            if (toInsert.isNotEmpty()) {
+                var insertedSoFar = 0
+                val insertedAll = ArrayList<ComicEntity>(toInsert.size)
+                for (chunk in toInsert.chunked(250)) {
+                    currentCoroutineContext().ensureActive()
+                    val ids = comicDao.insertComics(chunk)
+                    chunk.forEachIndexed { i, entity ->
+                        val rowId = ids.getOrNull(i) ?: 0L
+                        insertedAll.add(if (rowId > 0L) entity.copy(id = rowId) else entity)
+                    }
+                    insertedSoFar += chunk.size
+                    onProgress(
+                        "Importando novos $insertedSoFar/${toInsert.size} ($scannedFoldersTotal pastas) • 0 MB baixados",
+                        0.75f + 0.25f * (insertedSoFar.toFloat() / toInsert.size.toFloat())
+                    )
+                }
+                runCatching { onComicsBatchCataloged(insertedAll) }
+            }
+
             BatchImportResult(
-                importedCount = addedCount,
+                importedCount = toInsert.size,
                 skippedCount = skippedCount,
-                foldersScanned = foldersScanned
+                foldersScanned = scannedFoldersTotal
             )
         }
     }
@@ -591,19 +666,19 @@ class DriveCatalogScanner(
                 val resourceKey: String? = null
             )
 
-            val queue = ArrayDeque<FolderQueueItem>()
-            val visitedFolders = mutableSetOf<String>()
-            val discoveredFiles = linkedMapOf<String, DiscoveredPublicFile>()
-            val discoveredDirectUrls = linkedMapOf<String, Pair<String, String>>() // url -> (folderName, folderPath)
-            val scannedLinkDocIds = mutableSetOf<String>()
+            val frontier = mutableListOf<FolderQueueItem>()
+            val visitedFolders = Collections.synchronizedSet(mutableSetOf<String>())
+            val discoveredFiles = ConcurrentHashMap<String, DiscoveredPublicFile>()
+            val discoveredDirectUrls = ConcurrentHashMap<String, Pair<String, String>>() // url -> (folderName, folderPath)
+            val scannedLinkDocIds = Collections.synchronizedSet(mutableSetOf<String>())
 
             if (rootFolderId.isNotBlank()) {
-                queue.add(FolderQueueItem(rootFolderId, seedFolderName, seedFolderName, 0, rootResourceKey))
+                frontier.add(FolderQueueItem(rootFolderId, seedFolderName, seedFolderName, 0, rootResourceKey))
                 visitedFolders.add(rootFolderId)
             }
             seedFolderRefs.forEach { ref ->
                 if (SAFE_DRIVE_ID_REGEX.matches(ref.id) && visitedFolders.add(ref.id)) {
-                    queue.add(FolderQueueItem(ref.id, seedFolderName, seedFolderName, 0, ref.resourceKey))
+                    frontier.add(FolderQueueItem(ref.id, seedFolderName, seedFolderName, 0, ref.resourceKey))
                 }
             }
             seedFileRefs.forEach { ref ->
@@ -630,188 +705,201 @@ class DriveCatalogScanner(
                 }
             }
 
-            var foldersScanned = 0
+            val foldersScanned = AtomicInteger(0)
             val maxDepth = 20
-            val maxFilesCap = 10000
+            val maxFilesCap = 50000
             val maxLinkDocsCap = 150
+            val semaphore = Semaphore(5)
 
-            while (queue.isNotEmpty() && discoveredFiles.size < maxFilesCap) {
+            while (frontier.isNotEmpty() && discoveredFiles.size < maxFilesCap) {
                 currentCoroutineContext().ensureActive()
-                val current = queue.removeFirst()
-                foldersScanned++
-                onProgress(
-                    "Varrendo pasta \"${current.name}\" ($foldersScanned pastas • ${discoveredFiles.size + discoveredDirectUrls.size} títulos)…",
-                    -1f
-                )
+                val currentWave = frontier.toList()
+                frontier.clear()
 
-                val pageResult = fetchAndParsePublicDriveFolder(current.id, current.resourceKey)
+                val nextWaveLists = coroutineScope {
+                    currentWave.map { current ->
+                        async {
+                            semaphore.withPermit {
+                                currentCoroutineContext().ensureActive()
+                                val childFolders = mutableListOf<FolderQueueItem>()
+                                val scannedNow = foldersScanned.incrementAndGet()
+                                if (scannedNow == 1 || scannedNow % 4 == 0) {
+                                    onProgress(
+                                        "Varrendo pasta \"${current.name}\" ($scannedNow pastas • ${discoveredFiles.size + discoveredDirectUrls.size} títulos)…",
+                                        -1f
+                                    )
+                                }
 
-                // If this ID was probed from `open?id=` or an unknown shortcut and returned NO folder items, treat it as a file!
-                if (pageResult.items.isEmpty() && current.treatAsFileIfEmptyFolder) {
-                    val probedName = probePublicDriveFilename(current.id, current.resourceKey)
-                        ?: current.name.takeIf { it.isNotBlank() && it != "Pasta Compartilhada" }
-                        ?: "Quadrinho_${current.id}.cbz"
-                    val fmt = ComicMetadataParser.extractFormatFromNameOrMime(probedName) ?: "CBZ"
-                    discoveredFiles.putIfAbsent(
-                        current.id,
-                        DiscoveredPublicFile(
-                            id = current.id,
-                            name = probedName,
-                            format = fmt,
-                            sizeBytes = 0L,
-                            folderSeries = current.name,
-                            folderPath = current.path,
-                            resourceKey = current.resourceKey
-                        )
-                    )
-                    continue
-                }
+                                val pageResult = fetchAndParsePublicDriveFolder(current.id, current.resourceKey)
 
-                if (pageResult.items.isEmpty()) continue
+                                // If this ID was probed from `open?id=` or an unknown shortcut and returned NO folder items, treat it as a file!
+                                if (pageResult.items.isEmpty() && current.treatAsFileIfEmptyFolder) {
+                                    val probedName = probePublicDriveFilename(current.id, current.resourceKey)
+                                        ?: current.name.takeIf { it.isNotBlank() && it != "Pasta Compartilhada" }
+                                        ?: "Quadrinho_${current.id}.cbz"
+                                    val fmt = ComicMetadataParser.extractFormatFromNameOrMime(probedName) ?: "CBZ"
+                                    discoveredFiles.putIfAbsent(
+                                        current.id,
+                                        DiscoveredPublicFile(
+                                            id = current.id,
+                                            name = probedName,
+                                            format = fmt,
+                                            sizeBytes = 0L,
+                                            folderSeries = current.name,
+                                            folderPath = current.path,
+                                            resourceKey = current.resourceKey
+                                        )
+                                    )
+                                    return@withPermit emptyList()
+                                }
 
-                val resolvedTitle = pageResult.folderTitle?.takeIf { it.isNotBlank() }
-                val effectiveFolderName = if (current.name == "Pasta Compartilhada" && resolvedTitle != null) {
-                    resolvedTitle
-                } else {
-                    current.name
-                }
-                val effectiveFolderPath = if (current.path == "Pasta Compartilhada" && resolvedTitle != null) {
-                    resolvedTitle
-                } else if (current.name == "Pasta Compartilhada" && resolvedTitle != null) {
-                    "${current.path} / $resolvedTitle"
-                } else {
-                    current.path
-                }
+                                if (pageResult.items.isEmpty()) return@withPermit emptyList()
 
-                for (item in pageResult.items) {
-                    when (item.kind) {
-                        DriveParsedItemKind.FOLDER -> {
-                            if (current.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(item.id) && visitedFolders.add(item.id)) {
-                                val subName = item.name.ifBlank { "Pasta Compartilhada" }
-                                val subPath = if (effectiveFolderPath == "Pasta Compartilhada") {
-                                    subName
+                                val resolvedTitle = pageResult.folderTitle?.takeIf { it.isNotBlank() }
+                                val effectiveFolderName = if (current.name == "Pasta Compartilhada" && resolvedTitle != null) {
+                                    resolvedTitle
                                 } else {
-                                    "$effectiveFolderPath / $subName"
+                                    current.name
                                 }
-                                queue.add(
-                                    FolderQueueItem(
-                                        id = item.id,
-                                        name = subName,
-                                        path = subPath,
-                                        depth = current.depth + 1,
-                                        resourceKey = item.resourceKey ?: current.resourceKey
-                                    )
-                                )
-                            }
-                        }
+                                val effectiveFolderPath = if (current.path == "Pasta Compartilhada" && resolvedTitle != null) {
+                                    resolvedTitle
+                                } else if (current.name == "Pasta Compartilhada" && resolvedTitle != null) {
+                                    "${current.path} / $resolvedTitle"
+                                } else {
+                                    current.path
+                                }
 
-                        DriveParsedItemKind.FILE -> {
-                            if (discoveredFiles.size < maxFilesCap && SAFE_DRIVE_ID_REGEX.matches(item.id)) {
-                                val fmt = item.format
-                                    ?: ComicMetadataParser.extractFormatFromNameOrMime(item.name, item.mimeType)
-                                    ?: "CBZ"
-                                discoveredFiles.putIfAbsent(
-                                    item.id,
-                                    DiscoveredPublicFile(
-                                        id = item.id,
-                                        name = item.name.ifBlank { "Quadrinho_${item.id}.$fmt" },
-                                        format = fmt,
-                                        sizeBytes = item.sizeBytes,
-                                        folderSeries = effectiveFolderName,
-                                        folderPath = effectiveFolderPath,
-                                        resourceKey = item.resourceKey ?: current.resourceKey
-                                    )
-                                )
-                            }
-                        }
+                                for (item in pageResult.items) {
+                                    when (item.kind) {
+                                        DriveParsedItemKind.FOLDER -> {
+                                            if (current.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(item.id) && visitedFolders.add(item.id)) {
+                                                val subName = item.name.ifBlank { "Pasta Compartilhada" }
+                                                val subPath = if (effectiveFolderPath == "Pasta Compartilhada") {
+                                                    subName
+                                                } else {
+                                                    "$effectiveFolderPath / $subName"
+                                                }
+                                                childFolders.add(
+                                                    FolderQueueItem(
+                                                        id = item.id,
+                                                        name = subName,
+                                                        path = subPath,
+                                                        depth = current.depth + 1,
+                                                        resourceKey = item.resourceKey ?: current.resourceKey
+                                                    )
+                                                )
+                                            }
+                                        }
 
-                        DriveParsedItemKind.UNKNOWN_DRIVE_ID -> {
-                            if (current.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(item.id) && visitedFolders.add(item.id)) {
-                                val subName = item.name.ifBlank { effectiveFolderName }
-                                val subPath = if (effectiveFolderPath == "Pasta Compartilhada") subName else "$effectiveFolderPath / $subName"
-                                queue.add(
-                                    FolderQueueItem(
-                                        id = item.id,
-                                        name = subName,
-                                        path = subPath,
-                                        depth = current.depth + 1,
-                                        resourceKey = item.resourceKey ?: current.resourceKey,
-                                        treatAsFileIfEmptyFolder = true
-                                    )
-                                )
-                            }
-                        }
+                                        DriveParsedItemKind.FILE -> {
+                                            if (discoveredFiles.size < maxFilesCap && SAFE_DRIVE_ID_REGEX.matches(item.id)) {
+                                                val fmt = item.format
+                                                    ?: ComicMetadataParser.extractFormatFromNameOrMime(item.name, item.mimeType)
+                                                    ?: "CBZ"
+                                                discoveredFiles.putIfAbsent(
+                                                    item.id,
+                                                    DiscoveredPublicFile(
+                                                        id = item.id,
+                                                        name = item.name.ifBlank { "Quadrinho_${item.id}.$fmt" },
+                                                        format = fmt,
+                                                        sizeBytes = item.sizeBytes,
+                                                        folderSeries = effectiveFolderName,
+                                                        folderPath = effectiveFolderPath,
+                                                        resourceKey = item.resourceKey ?: current.resourceKey
+                                                    )
+                                                )
+                                            }
+                                        }
 
-                        DriveParsedItemKind.LINK_DOC,
-                        DriveParsedItemKind.LINK_SHEET,
-                        DriveParsedItemKind.LINK_TEXT_FILE -> {
-                            if (scannedLinkDocIds.size < maxLinkDocsCap && scannedLinkDocIds.add(item.id)) {
-                                onProgress(
-                                    "Lendo lista de links \"${item.name.ifBlank { "Links" }}\" ($foldersScanned pastas • ${discoveredFiles.size} títulos)…",
-                                    -1f
-                                )
-                                val docText = fetchDriveLinkDocumentText(
-                                    fileId = item.id,
-                                    kind = item.kind,
-                                    resourceKey = item.resourceKey ?: current.resourceKey
-                                )
-                                if (docText.isNotBlank()) {
-                                    val extracted = DriveLinkAndHtmlParser.extractLinksFromText(docText)
-                                    extracted.driveFolders.forEach { ref ->
-                                        if (current.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(ref.id) && visitedFolders.add(ref.id)) {
-                                            queue.add(
-                                                FolderQueueItem(
-                                                    id = ref.id,
-                                                    name = "Pasta Compartilhada",
-                                                    path = effectiveFolderPath,
-                                                    depth = current.depth + 1,
-                                                    resourceKey = ref.resourceKey
+                                        DriveParsedItemKind.UNKNOWN_DRIVE_ID -> {
+                                            if (current.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(item.id) && visitedFolders.add(item.id)) {
+                                                val subName = item.name.ifBlank { effectiveFolderName }
+                                                val subPath = if (effectiveFolderPath == "Pasta Compartilhada") subName else "$effectiveFolderPath / $subName"
+                                                childFolders.add(
+                                                    FolderQueueItem(
+                                                        id = item.id,
+                                                        name = subName,
+                                                        path = subPath,
+                                                        depth = current.depth + 1,
+                                                        resourceKey = item.resourceKey ?: current.resourceKey,
+                                                        treatAsFileIfEmptyFolder = true
+                                                    )
                                                 )
-                                            )
+                                            }
                                         }
-                                    }
-                                    extracted.driveOpenIds.forEach { ref ->
-                                        if (current.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(ref.id) && visitedFolders.add(ref.id)) {
-                                            queue.add(
-                                                FolderQueueItem(
-                                                    id = ref.id,
-                                                    name = "Pasta Compartilhada",
-                                                    path = effectiveFolderPath,
-                                                    depth = current.depth + 1,
-                                                    resourceKey = ref.resourceKey,
-                                                    treatAsFileIfEmptyFolder = true
+
+                                        DriveParsedItemKind.LINK_DOC,
+                                        DriveParsedItemKind.LINK_SHEET,
+                                        DriveParsedItemKind.LINK_TEXT_FILE -> {
+                                            if (scannedLinkDocIds.size < maxLinkDocsCap && scannedLinkDocIds.add(item.id)) {
+                                                val docText = fetchDriveLinkDocumentText(
+                                                    fileId = item.id,
+                                                    kind = item.kind,
+                                                    resourceKey = item.resourceKey ?: current.resourceKey
                                                 )
-                                            )
-                                        }
-                                    }
-                                    extracted.driveFiles.forEach { ref ->
-                                        if (discoveredFiles.size < maxFilesCap && ref.id !in discoveredFiles && SAFE_DRIVE_ID_REGEX.matches(ref.id)) {
-                                            val probedName = probePublicDriveFilename(ref.id, ref.resourceKey) ?: "Quadrinho_${ref.id}.cbz"
-                                            val fmt = ComicMetadataParser.extractFormatFromNameOrMime(probedName) ?: "CBZ"
-                                            discoveredFiles.putIfAbsent(
-                                                ref.id,
-                                                DiscoveredPublicFile(
-                                                    id = ref.id,
-                                                    name = probedName,
-                                                    format = fmt,
-                                                    sizeBytes = 0L,
-                                                    folderSeries = effectiveFolderName,
-                                                    folderPath = effectiveFolderPath,
-                                                    resourceKey = ref.resourceKey
-                                                )
-                                            )
-                                        }
-                                    }
-                                    extracted.directComicUrls.forEach { directUrl ->
-                                        if (NetworkModule.isSafeHttpsUrl(directUrl)) {
-                                            discoveredDirectUrls.putIfAbsent(directUrl, effectiveFolderName to effectiveFolderPath)
+                                                if (docText.isNotBlank()) {
+                                                    val extracted = DriveLinkAndHtmlParser.extractLinksFromText(docText)
+                                                    extracted.driveFolders.forEach { ref ->
+                                                        if (current.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(ref.id) && visitedFolders.add(ref.id)) {
+                                                            childFolders.add(
+                                                                FolderQueueItem(
+                                                                    id = ref.id,
+                                                                    name = "Pasta Compartilhada",
+                                                                    path = effectiveFolderPath,
+                                                                    depth = current.depth + 1,
+                                                                    resourceKey = ref.resourceKey
+                                                                )
+                                                            )
+                                                        }
+                                                    }
+                                                    extracted.driveOpenIds.forEach { ref ->
+                                                        if (current.depth < maxDepth && SAFE_DRIVE_ID_REGEX.matches(ref.id) && visitedFolders.add(ref.id)) {
+                                                            childFolders.add(
+                                                                FolderQueueItem(
+                                                                    id = ref.id,
+                                                                    name = "Pasta Compartilhada",
+                                                                    path = effectiveFolderPath,
+                                                                    depth = current.depth + 1,
+                                                                    resourceKey = ref.resourceKey,
+                                                                    treatAsFileIfEmptyFolder = true
+                                                                )
+                                                            )
+                                                        }
+                                                    }
+                                                    extracted.driveFiles.forEach { ref ->
+                                                        if (discoveredFiles.size < maxFilesCap && !discoveredFiles.containsKey(ref.id) && SAFE_DRIVE_ID_REGEX.matches(ref.id)) {
+                                                            val probedName = probePublicDriveFilename(ref.id, ref.resourceKey) ?: "Quadrinho_${ref.id}.cbz"
+                                                            val fmt = ComicMetadataParser.extractFormatFromNameOrMime(probedName) ?: "CBZ"
+                                                            discoveredFiles.putIfAbsent(
+                                                                ref.id,
+                                                                DiscoveredPublicFile(
+                                                                    id = ref.id,
+                                                                    name = probedName,
+                                                                    format = fmt,
+                                                                    sizeBytes = 0L,
+                                                                    folderSeries = effectiveFolderName,
+                                                                    folderPath = effectiveFolderPath,
+                                                                    resourceKey = ref.resourceKey
+                                                                )
+                                                            )
+                                                        }
+                                                    }
+                                                    extracted.directComicUrls.forEach { directUrl ->
+                                                        if (NetworkModule.isSafeHttpsUrl(directUrl)) {
+                                                            discoveredDirectUrls.putIfAbsent(directUrl, effectiveFolderName to effectiveFolderPath)
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                                childFolders
                             }
                         }
-                    }
+                    }.awaitAll()
                 }
+                nextWaveLists.forEach { frontier.addAll(it) }
             }
 
             if (discoveredFiles.isEmpty() && discoveredDirectUrls.isEmpty()) {
@@ -821,22 +909,33 @@ class DriveCatalogScanner(
                 )
             }
 
+            // Delta-only cataloging: preload all existing comics + dismissed IDs ONCE in memory
             val dismissedIds = runCatching { getDismissedDriveIds() }.getOrDefault(emptySet())
-            var added = 0
+            val existingByDriveId = HashMap<String, ComicEntity>()
+            val existingByRemoteUrl = HashMap<String, ComicEntity>()
+            comicDao.getAllComicsOnce().forEach { c ->
+                c.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { existingByDriveId[it] = c }
+                c.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { existingByRemoteUrl[it] = c }
+            }
+
+            val toInsert = mutableListOf<ComicEntity>()
+            val toUpdate = mutableListOf<ComicEntity>()
             var skipped = 0
             val list = discoveredFiles.values.toList()
-            val totalToCatalog = (list.size + discoveredDirectUrls.size).coerceAtLeast(1)
+            val totalScanned = (list.size + discoveredDirectUrls.size).coerceAtLeast(1)
+            val scannedFoldersTotal = foldersScanned.get()
 
-            list.forEachIndexed { idx, item ->
+            onProgress(
+                "Comparando $totalScanned títulos ($scannedFoldersTotal pastas) para importar só o que falta…",
+                0.75f
+            )
+
+            val nowBase = System.currentTimeMillis()
+            for ((idx, item) in list.withIndex()) {
                 currentCoroutineContext().ensureActive()
-                val pct = (idx + 1).toFloat() / totalToCatalog.toFloat()
-                if (idx % 5 == 0 || idx == list.lastIndex) {
-                    onProgress("Catalogando online ${idx + 1}/$totalToCatalog ($foldersScanned pastas) • 0 MB baixados", pct)
-                }
-
                 if (item.id in dismissedIds) {
                     skipped++
-                    return@forEachIndexed
+                    continue
                 }
 
                 val parsed = ComicMetadataParser.parseFilename(item.name)
@@ -850,7 +949,7 @@ class DriveCatalogScanner(
                     ?: realFolderName
                 val displayTitle = ComicMetadataParser.formatDisplayTitleForFolder(realFolderName, parsed.title)
 
-                val existing = comicDao.getComicByDriveFileId(item.id)
+                val existing = existingByDriveId[item.id]
                 if (existing != null) {
                     val refreshedTitle = if (
                         ComicMetadataParser.isVolumeOrNumberOnlyTitle(existing.title) ||
@@ -867,11 +966,10 @@ class DriveCatalogScanner(
                         volumeNumber = existing.volumeNumber ?: parsed.volumeNumber
                     )
                     if (refreshed != existing) {
-                        comicDao.updateComic(refreshed)
-                        runCatching { onComicCataloged(refreshed) }
+                        toUpdate.add(refreshed)
                     }
                     skipped++
-                    return@forEachIndexed
+                    continue
                 }
 
                 val isBundle = item.format == "ZIP" || item.format == "RAR"
@@ -889,7 +987,7 @@ class DriveCatalogScanner(
                     currentPage = 0,
                     sourceLabel = "Drive Link (Online)",
                     driveFileId = item.id,
-                    addedAt = System.currentTimeMillis(),
+                    addedAt = nowBase + idx,
                     isDownloaded = false,
                     remoteUrl = "https://drive.usercontent.google.com/download?id=${item.id}&export=download&confirm=t$rkQuery",
                     folderPath = realFolderPath,
@@ -900,31 +998,57 @@ class DriveCatalogScanner(
                     isDriveAuthRequired = false,
                     isCompressedBundle = isBundle
                 )
-                val insertedId = comicDao.insertComic(entity)
-                runCatching { onComicCataloged(entity.copy(id = insertedId)) }
-                added++
+                toInsert.add(entity)
+                existingByDriveId[item.id] = entity
             }
 
             for ((directUrl, folderPair) in discoveredDirectUrls) {
-                currentCoroutineContext().ensureActive()
-                if (catalogDirectComicUrlOnline(directUrl, folderPair.first, folderPair.second)) {
-                    added++
-                } else {
+                if (existingByRemoteUrl.containsKey(directUrl)) {
                     skipped++
+                } else {
+                    val entity = buildDirectUrlComicEntity(directUrl, folderPair.first, folderPair.second)
+                    toInsert.add(entity)
+                    existingByRemoteUrl[directUrl] = entity
                 }
             }
 
+            if (toUpdate.isNotEmpty()) {
+                for (chunk in toUpdate.chunked(250)) {
+                    comicDao.updateComics(chunk)
+                }
+                runCatching { onComicsBatchCataloged(toUpdate) }
+            }
+
+            if (toInsert.isNotEmpty()) {
+                var insertedSoFar = 0
+                val insertedAll = ArrayList<ComicEntity>(toInsert.size)
+                for (chunk in toInsert.chunked(250)) {
+                    currentCoroutineContext().ensureActive()
+                    val ids = comicDao.insertComics(chunk)
+                    chunk.forEachIndexed { i, entity ->
+                        val rowId = ids.getOrNull(i) ?: 0L
+                        insertedAll.add(if (rowId > 0L) entity.copy(id = rowId) else entity)
+                    }
+                    insertedSoFar += chunk.size
+                    onProgress(
+                        "Importando novos $insertedSoFar/${toInsert.size} ($scannedFoldersTotal pastas) • 0 MB baixados",
+                        0.75f + 0.25f * (insertedSoFar.toFloat() / toInsert.size.toFloat())
+                    )
+                }
+                runCatching { onComicsBatchCataloged(insertedAll) }
+            }
+
             BatchImportResult(
-                importedCount = added,
+                importedCount = toInsert.size,
                 skippedCount = skipped,
-                foldersScanned = foldersScanned
+                foldersScanned = scannedFoldersTotal
             )
         }
     }
 
     /**
-     * Fetches a public Drive folder via BOTH `/drive/folders/<ID>` (complete `_DRIVE_ivd` JSON
-     * with shortcuts, MIME types, sizes) and `embeddedfolderview?id=<ID>#list` fallback, merging results.
+     * Fetches a public Drive folder via BOTH `/drive/folders/<ID>` (`_DRIVE_ivd` + `AF_initDataCallback`)
+     * AND `embeddedfolderview?id=<ID>#list`, always merging results so SSR truncation never drops items.
      */
     internal fun fetchAndParsePublicDriveFolder(folderId: String, resourceKey: String?): ParsedDrivePageResult {
         val rkParam = resourceKey?.takeIf { it.isNotBlank() }?.let { URLEncoder.encode(it, "UTF-8") }
@@ -942,12 +1066,6 @@ class DriveCatalogScanner(
             ParsedDrivePageResult()
         }
 
-        // If structured `_DRIVE_ivd` JSON succeeded with items, we already have the complete list with exact MIME types & shortcuts.
-        if (primaryResult.usedStructuredJson && primaryResult.items.isNotEmpty()) {
-            return primaryResult
-        }
-
-        // Otherwise also fetch `embeddedfolderview` (which works great on classic/shared folders) and merge!
         val embeddedUrl = buildString {
             append("https://drive.google.com/embeddedfolderview?id=")
             append(folderId)
@@ -1075,14 +1193,11 @@ class DriveCatalogScanner(
         return quotedMatch?.groupValues?.get(1)?.trim()
     }
 
-    private suspend fun catalogDirectComicUrlOnline(
+    private fun buildDirectUrlComicEntity(
         directUrl: String,
         folderName: String,
         folderPath: String
-    ): Boolean {
-        val existing = comicDao.getComicByRemoteUrl(directUrl)
-        if (existing != null) return false
-
+    ): ComicEntity {
         val cleanPath = directUrl.substringBefore('?').substringBefore('#')
         val rawName = runCatching {
             java.net.URLDecoder.decode(cleanPath.substringAfterLast('/'), "UTF-8")
@@ -1095,7 +1210,7 @@ class DriveCatalogScanner(
             ?: realFolderName
         val displayTitle = ComicMetadataParser.formatDisplayTitleForFolder(realFolderName, parsed.title)
 
-        val entity = ComicEntity(
+        return ComicEntity(
             title = displayTitle,
             seriesName = realFolderName,
             volumeNumber = parsed.volumeNumber,
@@ -1109,24 +1224,37 @@ class DriveCatalogScanner(
             folderPath = realFolderPath,
             isCompressedBundle = fmt == "ZIP" || fmt == "RAR"
         )
+    }
+
+    private suspend fun catalogDirectComicUrlOnline(
+        directUrl: String,
+        folderName: String,
+        folderPath: String
+    ): Boolean {
+        val existing = comicDao.getComicByRemoteUrl(directUrl)
+        if (existing != null) return false
+        val entity = buildDirectUrlComicEntity(directUrl, folderName, folderPath)
         val insertedId = comicDao.insertComic(entity)
         runCatching { onComicCataloged(entity.copy(id = insertedId)) }
         return true
     }
 
-    private fun resolveDriveApiComicFormat(fileName: String, mimeType: String?): String? {
+    internal fun resolveDriveApiComicFormat(fileName: String, mimeType: String?): String? {
         val explicit = ComicMetadataParser.extractFormatFromNameOrMime(fileName, mimeType)
         if (explicit != null) return explicit
 
         val lowerMime = mimeType.orEmpty().lowercase().trim()
-        if (lowerMime == "application/x-zip" || lowerMime == "application/x-compressed") return "ZIP"
+        val lowerName = fileName.lowercase().trim()
+        val ext = lowerName.substringAfterLast('.', "").takeIf { lowerName.contains('.') && it.length in 2..6 }
+        if (ext == "cb7" || ext == "7z" || lowerMime.contains("7z")) return "ZIP"
+        if (ext == "cbt") return "CBZ"
+        if (lowerMime == "application/x-zip" || lowerMime == "application/x-zip-compressed" || lowerMime == "application/x-compressed") return "ZIP"
+        if (lowerMime == "application/x-rar" || lowerMime == "application/x-rar-compressed" || lowerMime == "application/vnd.rar") return "RAR"
         if (lowerMime.startsWith("image/") || lowerMime.startsWith("video/") || lowerMime.startsWith("audio/")) return null
         if (lowerMime.startsWith("application/vnd.google-apps.")) return null
 
         // Recognize binary comic files uploaded to Drive without file extension (e.g. "01", "Vol 02")
         if (lowerMime == "application/octet-stream" || lowerMime == "binary/octet-stream" || lowerMime.isBlank()) {
-            val lowerName = fileName.lowercase().trim()
-            val ext = lowerName.substringAfterLast('.', "").takeIf { lowerName.contains('.') && it.length in 2..6 }
             if (ext == null || ext !in NON_COMIC_EXTENSIONS) {
                 return "CBZ"
             }

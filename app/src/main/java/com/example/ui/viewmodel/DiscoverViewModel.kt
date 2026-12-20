@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -42,6 +43,7 @@ data class DiscoverUiState(
     val repositories: List<ComicRepositorySource> = BuiltInRepositories.officialAndOpenSources,
     val adultRepositories: List<ComicRepositorySource> = BuiltInRepositories.adultAndHentaiSources,
     val adultUnlocked: Boolean = false,
+    val lowBandwidthDownloadMode: Boolean = false,
     val saveDestination: SaveDestination = SaveDestination.ANDROID_LOCAL,
     val androidExportFolderLabel: String? = null,
     val hasDriveToken: Boolean = false,
@@ -102,6 +104,7 @@ class DiscoverViewModel(
             repositories = (downloadSites + onlineSites).distinctBy { it.id },
             adultRepositories = BuiltInRepositories.adultAndHentaiSources,
             adultUnlocked = settings.adultContentUnlocked,
+            lowBandwidthDownloadMode = settings.lowBandwidthDownloadMode,
             saveDestination = settings.saveDestination,
             androidExportFolderLabel = settings.androidExportFolderLabel,
             hasDriveToken = driveToken.isNotBlank(),
@@ -114,8 +117,11 @@ class DiscoverViewModel(
         initialValue = DiscoverUiState()
     )
 
-    init {
-        runSearch("superhero adventure", DiscoverMode.DOWNLOADABLE)
+    fun ensureInitialLoaded() {
+        val current = localState.value
+        if (current.downloadableComics.isEmpty() && !current.isLoading && current.error == null) {
+            runSearch(current.query.ifBlank { "superhero adventure" }, DiscoverMode.DOWNLOADABLE)
+        }
     }
 
     fun onQueryChange(value: String) {
@@ -183,6 +189,22 @@ class DiscoverViewModel(
             readerPreferences.setSaveDestination(destination)
             localState.update {
                 it.copy(snackbarMessage = "Salvamento automático definido para: ${destination.labelPt}")
+            }
+        }
+    }
+
+    fun toggleLowBandwidthDownloadMode() {
+        val next = !uiState.value.lowBandwidthDownloadMode
+        viewModelScope.launch {
+            readerPreferences.setLowBandwidthDownloadMode(next)
+            localState.update {
+                it.copy(
+                    snackbarMessage = if (next) {
+                        "Modo Economia ativado: compacta páginas (data-saver) e retoma downloads via HTTP Range."
+                    } else {
+                        "Modo Economia desativado: priorizando resolução máxima (mantendo retomada automática)."
+                    }
+                )
             }
         }
     }
@@ -265,8 +287,12 @@ class DiscoverViewModel(
             localState.update {
                 it.copy(snackbarMessage = "Preparando .CBZ de \"${chapter.seriesTitle} — ${chapter.displayLabel}\"…")
             }
+            val lowBandwidth = readerPreferences.settingsFlow.first().lowBandwidthDownloadMode
             val pageUrls = runCatching {
-                discoveryRepository.resolveMangaDexChapterPageUrls(chapter.chapterId)
+                discoveryRepository.resolveMangaDexChapterPageUrls(
+                    chapterId = chapter.chapterId,
+                    preferDataSaver = lowBandwidth
+                )
             }.getOrDefault(emptyList())
 
             if (pageUrls.isEmpty()) {

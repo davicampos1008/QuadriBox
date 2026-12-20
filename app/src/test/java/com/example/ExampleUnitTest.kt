@@ -5,11 +5,15 @@ import com.example.data.archive.NaturalOrderComparator
 import com.example.data.archive.SmartFolderMatcher
 import com.example.data.local.BuiltInRepositories
 import com.example.data.local.ComicEntity
+import com.example.data.local.LastSectionSnapshot
+import com.example.data.local.LastSectionSnapshotStore
+import com.example.data.local.LibraryViewMode
 import com.example.data.local.ReaderPreferences
 import com.example.data.local.ReadingTrailDao
 import com.example.data.local.ReadingTrailEntity
 import com.example.data.local.ReadingTrailStepEntity
 import com.example.data.local.ReadingTrailWithSteps
+import com.example.data.local.SnapshotComicItem
 import com.example.data.remote.ApkAssetCandidate
 import com.example.data.remote.AppUpdateChecker
 import com.example.data.remote.NetworkModule
@@ -20,6 +24,7 @@ import com.example.data.repository.DriveParsedItemKind
 import com.example.data.repository.TrailDiscoveryRepository
 import com.example.ui.components.isLikelyBrokenDriveArchiveThumb
 import com.example.ui.viewmodel.ComicFolderGroup
+import com.example.ui.viewmodel.LibraryFilter
 import com.example.ui.viewmodel.LibrarySort
 import com.example.ui.viewmodel.LibraryViewModel
 import com.example.util.CrashGuard
@@ -733,6 +738,199 @@ class ExampleUnitTest {
         )
         assertTrue(normalizedShare.contains("drive.usercontent.google.com/download"))
         assertTrue(normalizedShare.contains("resourcekey=0-Rk99"))
+    }
+
+    @Test
+    fun savedSessionFolderPath_andFastFolderTreeAggregates_workCorrectly() {
+        val path = listOf("Marvel", "Individual", "Homem-Aranha")
+        val serialized = ReaderPreferences.serializeFolderPath(path)
+        assertEquals(path, ReaderPreferences.deserializeFolderPath(serialized))
+        assertEquals(emptyList<String>(), ReaderPreferences.deserializeFolderPath(""))
+
+        val olderComic = ComicEntity(
+            id = 101L,
+            title = "Batman 01",
+            seriesName = "Batman",
+            volumeNumber = 1,
+            format = "CBZ",
+            filePath = "",
+            folderPath = "DC / Batman",
+            addedAt = 1_000L
+        )
+        val newerComic = ComicEntity(
+            id = 202L,
+            title = "Homem-Aranha 01",
+            seriesName = "Homem-Aranha",
+            volumeNumber = 1,
+            format = "CBZ",
+            filePath = "",
+            folderPath = "Marvel / Individual / Homem-Aranha",
+            addedAt = 5_000L,
+            lastReadAt = 9_000L
+        )
+
+        val recentRoots = LibraryViewModel.buildFolderTree(
+            comics = listOf(olderComic, newerComic),
+            sort = LibrarySort.RECENT
+        )
+        assertEquals(2, recentRoots.size)
+        assertEquals("Marvel", recentRoots[0].name)
+        assertEquals(9_000L, recentRoots[0].latestTimestamp)
+        assertEquals(listOf(202L), recentRoots[0].allComicIds)
+        assertEquals("DC", recentRoots[1].name)
+        assertEquals(1_000L, recentRoots[1].latestTimestamp)
+        assertEquals(listOf(101L), recentRoots[1].allComicIds)
+    }
+
+    @Test
+    fun lastSectionSnapshotStore_gzipRoundTrip_andInitialUiStateRestore() {
+        val visibleComic = ComicEntity(
+            id = 55L,
+            title = "Homem-Aranha 01",
+            seriesName = "Homem-Aranha",
+            volumeNumber = 1,
+            format = "CBZ",
+            filePath = "/tmp/spidey01.cbz",
+            isDownloaded = true,
+            isHidden = false,
+            folderPath = "Marvel / Individual / Homem-Aranha",
+            addedAt = 10_000L,
+            lastReadAt = 20_000L,
+            currentPage = 4,
+            totalPages = 22
+        )
+        val snapshot = LastSectionSnapshot(
+            version = LastSectionSnapshot.SNAPSHOT_VERSION,
+            savedAtMs = 99_999L,
+            lastActiveTabRoute = "library",
+            darkTheme = false,
+            libraryFilter = LibraryFilter.OFFLINE.name,
+            librarySort = LibrarySort.TITLE.name,
+            groupBySeries = true,
+            viewMode = LibraryViewMode.LIST.name,
+            folderPath = listOf("Marvel", "Individual"),
+            hasHiddenPassword = true,
+            continueReadingComicId = 55L,
+            comics = listOf(SnapshotComicItem.fromComicEntity(visibleComic))
+        )
+
+        val compressed = LastSectionSnapshotStore.serializeSnapshotToBytes(snapshot)
+        assertTrue(compressed.isNotEmpty())
+
+        val restored = LastSectionSnapshotStore.deserializeSnapshotFromBytes(compressed)
+        assertEquals(snapshot.libraryFilter, restored?.libraryFilter)
+        assertEquals(snapshot.folderPath, restored?.folderPath)
+        assertEquals(1, restored?.comics?.size)
+        assertNull(LastSectionSnapshotStore.deserializeSnapshotFromBytes(byteArrayOf(1, 2, 3, 4)))
+
+        val initialState = LibraryViewModel.buildInitialUiState(restored)
+        assertTrue(initialState.isLibraryLoaded)
+        assertEquals(LibraryFilter.OFFLINE, initialState.filter)
+        assertEquals(LibrarySort.TITLE, initialState.sort)
+        assertEquals(LibraryViewMode.LIST, initialState.viewMode)
+        assertEquals(listOf("Marvel", "Individual"), initialState.currentFolderPath)
+        assertEquals("Individual", initialState.activeFolderNode?.name)
+        assertEquals(55L, initialState.continueReadingComic?.id)
+        assertTrue(initialState.hiddenComics.isEmpty())
+    }
+
+    @Test
+    fun hiddenComicsTree_preservesFullFolderHierarchy() {
+        val hiddenA = ComicEntity(
+            id = 11L,
+            title = "Homem-Aranha #01",
+            seriesName = "Homem-Aranha",
+            volumeNumber = 1,
+            format = "CBZ",
+            filePath = "",
+            isHidden = true,
+            folderPath = "Marvel / Individual / Homem-Aranha"
+        )
+        val hiddenB = ComicEntity(
+            id = 12L,
+            title = "X-Men #01",
+            seriesName = "X-Men",
+            volumeNumber = 1,
+            format = "CBR",
+            filePath = "",
+            isHidden = true,
+            folderPath = "Marvel / Equipes / X-Men"
+        )
+
+        val hiddenRoots = LibraryViewModel.buildFolderTree(
+            comics = listOf(hiddenA, hiddenB),
+            sort = LibrarySort.TITLE
+        )
+        assertEquals(1, hiddenRoots.size)
+        val marvelHidden = hiddenRoots.first()
+        assertEquals("Marvel", marvelHidden.name)
+        assertEquals(listOf(12L, 11L), marvelHidden.allComicIds)
+        assertEquals(2, marvelHidden.subfolders.size)
+
+        val deepNode = LibraryViewModel.resolveFolderNodeByPath(
+            roots = hiddenRoots,
+            path = listOf("Marvel", "Individual", "Homem-Aranha")
+        )
+        assertEquals("Homem-Aranha", deepNode?.name)
+        assertEquals(listOf(11L), deepNode?.allComicIds)
+    }
+
+    @Test
+    fun builtInRepositories_includesAllRequestedPlatformsAndGatesAdultMangaHere() {
+        val publicSources = BuiltInRepositories.officialAndOpenSources
+        val publicIds = publicSources.map { it.id }.toSet()
+        val expectedPublicIds = setOf(
+            "internet_archive",
+            "digital_comic_museum",
+            "mec_livros",
+            "biblioteca_quintana",
+            "digital_comics",
+            "comikey_brasil",
+            "webtoon",
+            "tapas",
+            "globalcomix",
+            "comixology",
+            "marvel_unlimited",
+            "dc_universe_infinite",
+            "readcomiconline",
+            "gibiverso",
+            "manga_livre",
+            "mangatoon",
+            "mangaplus",
+            "batoto",
+            "mangafox",
+            "mangapark",
+            "mangakakalot",
+            "mangareader",
+            "otakusmash",
+            "mangdoom",
+            "social_comics",
+            "funktoon",
+            "fliptru"
+        )
+        assertTrue(publicIds.containsAll(expectedPublicIds))
+        assertFalse("mangahere_adult" in publicIds)
+
+        val adultIds = BuiltInRepositories.adultAndHentaiSources.map { it.id }.toSet()
+        assertTrue("mangahere_adult" in adultIds)
+
+        (publicSources + BuiltInRepositories.adultAndHentaiSources).forEach { source ->
+            assertTrue("Unsafe URL in ${source.id}", NetworkModule.isSafeHttpsUrl(source.baseUrl))
+        }
+    }
+
+    @Test
+    fun driveHtmlParser_mergesDriveIvdAndAfInitDataCallbackWithoutTruncation() {
+        val html = """
+            <html><head><title>Colecao Completa - Google Drive</title><script>
+            window['_DRIVE_ivd'] = '[[["1FolderA1234567890123",["1RootFolderId1234567"],"Pasta Alfa","application/vnd.google-apps.folder"],["1FileIvd123456789012",["1RootFolderId1234567"],"Batman 01.cbz","application/x-cbz"]]]';
+            AF_initDataCallback({key: 'ds:0', data: [[[["1FileAf1234567890123",["1RootFolderId1234567"],"Superman 02.cbr","application/x-cbr"]]]]});
+            </script></head><body></body></html>
+        """.trimIndent()
+        val parsed = DriveLinkAndHtmlParser.parseDriveFolderPageHtml(html, "1RootFolderId1234567")
+        assertTrue(parsed.items.any { it.id == "1FolderA1234567890123" && it.kind == DriveParsedItemKind.FOLDER })
+        assertTrue(parsed.items.any { it.id == "1FileIvd123456789012" && it.kind == DriveParsedItemKind.FILE })
+        assertTrue(parsed.items.any { it.id == "1FileAf1234567890123" && it.kind == DriveParsedItemKind.FILE })
     }
 }
 

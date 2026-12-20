@@ -92,7 +92,13 @@ data class ReaderSettings(
     val connectedDriveAccounts: List<String> = emptyList(),
     val activeDriveAccountEmail: String? = null,
     val githubUpdateRepo: String = "",
-    val libraryViewMode: LibraryViewMode = LibraryViewMode.GRID
+    val libraryViewMode: LibraryViewMode = LibraryViewMode.GRID,
+    val lastActiveTabRoute: String = "library",
+    val lastLibraryFilter: String = "ALL",
+    val lastLibrarySort: String = "RECENT",
+    val lastLibraryGroupBySeries: Boolean = true,
+    val lastLibraryFolderPath: List<String> = emptyList(),
+    val lowBandwidthDownloadMode: Boolean = false
 )
 
 class ReaderPreferences(private val context: Context) {
@@ -130,6 +136,12 @@ class ReaderPreferences(private val context: Context) {
         val LIBRARY_VIEW_MODE = stringPreferencesKey("library_view_mode_v1")
         val HIDDEN_FOLDER_PASSWORD_HASH = stringPreferencesKey("hidden_folder_password_hash_v1")
         val DISMISSED_DRIVE_FILE_IDS = stringPreferencesKey("dismissed_drive_file_ids_v1")
+        val LAST_ACTIVE_TAB_ROUTE = stringPreferencesKey("last_active_tab_route_v1")
+        val LAST_LIBRARY_FILTER = stringPreferencesKey("last_library_filter_v1")
+        val LAST_LIBRARY_SORT = stringPreferencesKey("last_library_sort_v1")
+        val LAST_LIBRARY_GROUP_BY_SERIES = booleanPreferencesKey("last_library_group_by_series_v1")
+        val LAST_LIBRARY_FOLDER_PATH = stringPreferencesKey("last_library_folder_path_v1")
+        val LOW_BANDWIDTH_DOWNLOAD_MODE = booleanPreferencesKey("low_bandwidth_download_mode_v1")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.quadriBoxDataStore.data.map { prefs ->
@@ -169,7 +181,13 @@ class ReaderPreferences(private val context: Context) {
             activeDriveAccountEmail = prefs[Keys.ACTIVE_DRIVE_ACCOUNT]?.takeIf { it.isNotBlank() }
                 ?: accounts.firstOrNull(),
             githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO].orEmpty(),
-            libraryViewMode = LibraryViewMode.fromString(prefs[Keys.LIBRARY_VIEW_MODE])
+            libraryViewMode = LibraryViewMode.fromString(prefs[Keys.LIBRARY_VIEW_MODE]),
+            lastActiveTabRoute = prefs[Keys.LAST_ACTIVE_TAB_ROUTE]?.takeIf { it.isNotBlank() } ?: "library",
+            lastLibraryFilter = prefs[Keys.LAST_LIBRARY_FILTER]?.takeIf { it.isNotBlank() } ?: "ALL",
+            lastLibrarySort = prefs[Keys.LAST_LIBRARY_SORT]?.takeIf { it.isNotBlank() } ?: "RECENT",
+            lastLibraryGroupBySeries = prefs[Keys.LAST_LIBRARY_GROUP_BY_SERIES] ?: true,
+            lastLibraryFolderPath = deserializeFolderPath(prefs[Keys.LAST_LIBRARY_FOLDER_PATH].orEmpty()),
+            lowBandwidthDownloadMode = prefs[Keys.LOW_BANDWIDTH_DOWNLOAD_MODE] ?: false
         )
     }
 
@@ -390,6 +408,58 @@ class ReaderPreferences(private val context: Context) {
         context.quadriBoxDataStore.edit { it[Keys.LIBRARY_VIEW_MODE] = mode.name }
     }
 
+    suspend fun setLastActiveTabRoute(route: String) {
+        val clean = route.trim().takeIf { it in setOf("library", "trails", "drive", "discover") } ?: return
+        context.quadriBoxDataStore.edit { prefs ->
+            if (prefs[Keys.LAST_ACTIVE_TAB_ROUTE] != clean) {
+                prefs[Keys.LAST_ACTIVE_TAB_ROUTE] = clean
+            }
+        }
+    }
+
+    suspend fun setLastLibraryFilter(filterName: String) {
+        val clean = filterName.trim().ifBlank { "ALL" }
+        context.quadriBoxDataStore.edit { prefs ->
+            if (prefs[Keys.LAST_LIBRARY_FILTER] != clean) {
+                prefs[Keys.LAST_LIBRARY_FILTER] = clean
+            }
+        }
+    }
+
+    suspend fun setLastLibrarySort(sortName: String) {
+        val clean = sortName.trim().ifBlank { "RECENT" }
+        context.quadriBoxDataStore.edit { prefs ->
+            if (prefs[Keys.LAST_LIBRARY_SORT] != clean) {
+                prefs[Keys.LAST_LIBRARY_SORT] = clean
+            }
+        }
+    }
+
+    suspend fun setLastLibraryGroupBySeries(grouped: Boolean) {
+        context.quadriBoxDataStore.edit { prefs ->
+            if (prefs[Keys.LAST_LIBRARY_GROUP_BY_SERIES] != grouped) {
+                prefs[Keys.LAST_LIBRARY_GROUP_BY_SERIES] = grouped
+            }
+        }
+    }
+
+    suspend fun setLastLibraryFolderPath(segments: List<String>) {
+        val serialized = serializeFolderPath(segments)
+        context.quadriBoxDataStore.edit { prefs ->
+            if (prefs[Keys.LAST_LIBRARY_FOLDER_PATH].orEmpty() != serialized) {
+                prefs[Keys.LAST_LIBRARY_FOLDER_PATH] = serialized
+            }
+        }
+    }
+
+    suspend fun setLowBandwidthDownloadMode(enabled: Boolean) {
+        context.quadriBoxDataStore.edit { prefs ->
+            if (prefs[Keys.LOW_BANDWIDTH_DOWNLOAD_MODE] != enabled) {
+                prefs[Keys.LOW_BANDWIDTH_DOWNLOAD_MODE] = enabled
+            }
+        }
+    }
+
     suspend fun addConnectedDriveAccount(email: String) {
         val clean = email.trim()
         if (clean.isBlank()) return
@@ -507,6 +577,15 @@ class ReaderPreferences(private val context: Context) {
                 expectedHex.toByteArray(Charsets.UTF_8)
             )
         }
+
+        fun serializeFolderPath(segments: List<String>): String =
+            segments.map { it.trim().replace("\n", " ") }
+                .filter { it.isNotBlank() }
+                .joinToString("\n")
+
+        fun deserializeFolderPath(raw: String): List<String> =
+            if (raw.isBlank()) emptyList()
+            else raw.lines().map { it.trim() }.filter { it.isNotBlank() }
 
         private fun sha256Hex(input: String): String {
             val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))

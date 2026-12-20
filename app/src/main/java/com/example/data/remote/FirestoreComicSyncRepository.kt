@@ -21,8 +21,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.security.MessageDigest
+
+data class CloudComicsSnapshot(
+    val comics: List<CloudComic>,
+    val isFromCache: Boolean,
+    val hasPendingWrites: Boolean
+)
 
 @Keep
 @IgnoreExtraProperties
@@ -209,10 +216,11 @@ class FirestoreComicSyncRepository(
     }
 
     /**
-     * Streams all cloud comics for the authenticated user in real time.
-     * Caller MUST only collect this flow when `userId` is authenticated (gated by `key(user.uid)`).
+     * Streams all cloud comics for the authenticated user in real time, including Firestore metadata
+     * (`isFromCache` / `hasPendingWrites`) so local reconciliation only prunes removed items on
+     * authoritative server-confirmed snapshots.
      */
-    fun observeUserComics(userId: String): Flow<List<CloudComic>> = callbackFlow {
+    fun observeUserComicsSnapshots(userId: String): Flow<CloudComicsSnapshot> = callbackFlow {
         val path = "users/$userId/comics"
         val query = firestore.collection("users")
             .document(userId)
@@ -229,10 +237,25 @@ class FirestoreComicSyncRepository(
             val comics = snapshot
                 ?.toObjects(CloudComic::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 .orEmpty()
-            trySend(comics)
+            val isFromCache = snapshot?.metadata?.isFromCache ?: true
+            val hasPendingWrites = snapshot?.metadata?.hasPendingWrites() ?: false
+            trySend(
+                CloudComicsSnapshot(
+                    comics = comics,
+                    isFromCache = isFromCache,
+                    hasPendingWrites = hasPendingWrites
+                )
+            )
         }
         awaitClose { registration.remove() }
     }
+
+    /**
+     * Streams all cloud comics for the authenticated user in real time.
+     * Caller MUST only collect this flow when `userId` is authenticated (gated by `key(user.uid)`).
+     */
+    fun observeUserComics(userId: String): Flow<List<CloudComic>> =
+        observeUserComicsSnapshots(userId).map { it.comics }
 
     /**
      * Fetches existing cloud document IDs once so startup sync only uploads comics that are

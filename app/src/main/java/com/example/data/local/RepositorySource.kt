@@ -224,6 +224,186 @@ object BuiltInRepositories {
             category = "Leitor Aberto",
             description = "Abra e folheie quadrinhos históricos diretamente no leitor online do aplicativo.",
             supportsDirectArchive = true
+        ),
+        ComicRepositorySource(
+            id = "mec_livros",
+            name = "MEC Livros (Gov.br)",
+            domain = "livros.mec.gov.br",
+            baseUrl = "https://livros.mec.gov.br/",
+            searchUrlTemplate = "https://livros.mec.gov.br/?s={query}",
+            category = "Oficial PT-BR",
+            description = "Plataforma gratuita do Ministério da Educação com empréstimo de 14 dias (Vingadores, X-Men, Miles Morales)."
+        ),
+        ComicRepositorySource(
+            id = "biblioteca_quintana",
+            name = "Biblioteca Virtual de Quintana",
+            domain = "quintana.sp.gov.br",
+            baseUrl = "https://www.quintana.sp.gov.br/",
+            searchUrlTemplate = "https://www.quintana.sp.gov.br/?s={query}",
+            category = "Acervo Educativo PT-BR",
+            description = "Acervo educativo aberto online com edições clássicas de Batman, Homem-Aranha, Liga da Justiça e Turma da Mônica."
+        ),
+        ComicRepositorySource(
+            id = "comikey_brasil",
+            name = "Comikey Brasil",
+            domain = "comikey.com",
+            baseUrl = "https://comikey.com/",
+            searchUrlTemplate = "https://comikey.com/comics/?q={query}",
+            category = "Oficial PT-BR",
+            description = "Mangás e manhwas licenciados em português com parte do catálogo gratuita."
+        ),
+        ComicRepositorySource(
+            id = "comixology",
+            name = "ComiXology (Amazon / Kindle)",
+            domain = "amazon.com",
+            baseUrl = "https://www.amazon.com/kindle-dbs/comics-store/free",
+            searchUrlTemplate = "https://www.amazon.com/s?k={query}&i=comics-manga",
+            category = "Marvel / DC / Dark Horse",
+            description = "Milhares de edições gratuitas e prévias da Marvel, DC e Dark Horse."
+        ),
+        ComicRepositorySource(
+            id = "marvel_unlimited",
+            name = "Marvel Unlimited",
+            domain = "marvel.com",
+            baseUrl = "https://www.marvel.com/comics/unlimited",
+            searchUrlTemplate = "https://www.marvel.com/search?limit=20&query={query}&offset=0&content_type=comics",
+            category = "Oficial Marvel",
+            description = "Seleção rotativa gratuita de primeiras edições e arcos selecionados da Marvel."
+        ),
+        ComicRepositorySource(
+            id = "dc_universe_infinite",
+            name = "DC Universe Infinite",
+            domain = "dcuniverseinfinite.com",
+            baseUrl = "https://www.dcuniverseinfinite.com/",
+            searchUrlTemplate = "https://www.dc.com/search?keyword={query}",
+            category = "Oficial DC Comics",
+            description = "Catálogo oficial da DC Comics com edições inaugurais gratuitas."
+        ),
+        ComicRepositorySource(
+            id = "readcomiconline",
+            name = "ReadComicOnline",
+            domain = "readcomiconline.li",
+            baseUrl = "https://readcomiconline.li/",
+            searchUrlTemplate = "https://readcomiconline.li/Search/Comic?keyword={query}",
+            category = "HQs Marvel / DC",
+            description = "Grande acervo de quadrinhos da Marvel, DC e editoras independentes direto no navegador do app."
+        ),
+        ComicRepositorySource(
+            id = "gibiverso",
+            name = "Gibiverso",
+            domain = "gibiverso.com",
+            baseUrl = "https://gibiverso.com/",
+            searchUrlTemplate = "https://gibiverso.com/?s={query}",
+            category = "HQs & Mangás PT-BR",
+            description = "Leitura gratuita de primeiros capítulos de séries da DC, Marvel e mangás em português."
+        ),
+        ComicRepositorySource(
+            id = "manga_livre",
+            name = "Manga Livre",
+            domain = "mangalivre.to",
+            baseUrl = "https://mangalivre.to/",
+            searchUrlTemplate = "https://mangalivre.to/?s={query}&post_type=wp-manga",
+            category = "Mangás & Manhwas PT-BR",
+            description = "Mangás, manhwas e manhuas traduzidos para português organizados por gênero."
+        ),
+        ComicRepositorySource(
+            id = "mangatoon",
+            name = "MangaToon",
+            domain = "mangatoon.mobi",
+            baseUrl = "https://mangatoon.mobi/pt",
+            searchUrlTemplate = "https://mangatoon.mobi/pt/search?word={query}",
+            category = "Manhwas PT-BR",
+            description = "Manhwas e quadrinhos coreanos em português com passes gratuitos."
+        ),
+        ComicRepositorySource(
+            id = "batoto",
+            name = "BATO.TO",
+            domain = "bato.to",
+            baseUrl = "https://bato.to/",
+            searchUrlTemplate = "https://bato.to/search?word={query}",
+            category = "Mangás & Manhwas",
+            description = "Acervo multilíngue de mangás e manhwas com filtros avançados e suporte mobile."
+        ),
+        ComicRepositorySource(
+            id = "mangafox",
+            name = "MangaFox",
+            domain = "fanfox.net",
+            baseUrl = "https://fanfox.net/",
+            searchUrlTemplate = "https://fanfox.net/search?title={query}",
+            category = "Mangás Online",
+            description = "Catálogo gratuito de mangás focado em ação e romance compatível com celular."
+        ),
+        ComicRepositorySource(
+            id = "mangapark",
+            name = "MangaPark",
+            domain = "mangapark.io",
+            baseUrl = "https://mangapark.io/",
+            searchUrlTemplate = "https://mangapark.io/search?word={query}",
+            category = "Mangás Online",
+            description = "Grande variedade de séries e capítulos de mangás gratuitos para leitura contínua."
+        ),
+        ComicRepositorySource(
+            id = "mangakakalot",
+            name = "Manga Kakalot",
+            domain = "mangakakalot.gg",
+            baseUrl = "https://mangakakalot.gg/",
+            searchUrlTemplate = "https://mangakakalot.gg/search/story/{query}",
+            category = "Mangás Online",
+            description = "Interface leve e organizada com carregamento rápido de páginas de mangás."
+        ),
+        ComicRepositorySource(
+            id = "mangareader",
+            name = "MangaReader",
+            domain = "mangareader.to",
+            baseUrl = "https://mangareader.to/",
+            searchUrlTemplate = "https://mangareader.to/search?keyword={query}",
+            category = "Mangás Online",
+            description = "Leitor gratuito de mangás sem anúncios intrusivos com múltiplos idiomas."
+        ),
+        ComicRepositorySource(
+            id = "otakusmash",
+            name = "Otakusmash",
+            domain = "otakusmash.com",
+            baseUrl = "https://www.otakusmash.com/",
+            searchUrlTemplate = "https://www.otakusmash.com/?s={query}",
+            category = "Mangás Online",
+            description = "Acervo gratuito de mangás clássicos e modernos para leitura rápida."
+        ),
+        ComicRepositorySource(
+            id = "mangdoom",
+            name = "Mangdoom",
+            domain = "mangadoom.co",
+            baseUrl = "https://www.mangadoom.co/",
+            searchUrlTemplate = "https://www.mangadoom.co/search?q={query}",
+            category = "Mangás Online",
+            description = "Banco leve de mangás atualizado diariamente para leitura direta no app."
+        ),
+        ComicRepositorySource(
+            id = "social_comics",
+            name = "Social Comics",
+            domain = "socialcomics.com.br",
+            baseUrl = "https://www.socialcomics.com.br/",
+            searchUrlTemplate = "https://www.socialcomics.com.br/",
+            category = "Nacional & Editoras PT-BR",
+            description = "Plataforma brasileira que reúne HQs ocidentais e quadrinhos nacionais."
+        ),
+        ComicRepositorySource(
+            id = "funktoon",
+            name = "Funktoon",
+            domain = "funktoon.com",
+            baseUrl = "https://funktoon.com/",
+            searchUrlTemplate = "https://funktoon.com/explore?q={query}",
+            category = "Nacional & Indie PT-BR",
+            description = "Plataforma brasileira focada em webcomics, mangás e quadrinhos nacionais independentes."
+        ),
+        ComicRepositorySource(
+            id = "fliptru",
+            name = "Fliptru",
+            domain = "fliptru.com.br",
+            baseUrl = "https://fliptru.com.br/",
+            searchUrlTemplate = "https://fliptru.com.br/search?q={query}",
+            category = "Nacional & Indie PT-BR",
+            description = "Comunidade brasileira aberta para ler quadrinhos e mangás de autores independentes."
         )
     )
 
@@ -306,6 +486,15 @@ object BuiltInRepositories {
             searchUrlTemplate = "https://comics.8muses.com/search?q={query}",
             category = "HQs Ocidentais +18",
             description = "Quadrinhos ocidentais e tiras adultas ilustradas para leitura direta no app."
+        ),
+        ComicRepositorySource(
+            id = "mangahere_adult",
+            name = "MangaHere (+18)",
+            domain = "mangahere.cc",
+            baseUrl = "https://www.mangahere.cc/",
+            searchUrlTemplate = "https://www.mangahere.cc/search?title={query}",
+            category = "Mangás & Seção +18",
+            description = "Catálogo gratuito de mangás com seção adulta (+18) acessível apenas com o modo adulto liberado."
         )
     )
 

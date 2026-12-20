@@ -179,7 +179,7 @@ interface GoogleDriveApi {
     suspend fun listFolders(
         @Header("Authorization") authorization: String,
         @Query("q") query: String,
-        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType,parents,resourceKey,shortcutDetails(targetId,targetMimeType,targetResourceKey))",
+        @Query("fields") fields: String = "nextPageToken,files(id,name,mimeType,size,parents,resourceKey,shortcutDetails(targetId,targetMimeType,targetResourceKey))",
         @Query("orderBy") orderBy: String? = "name",
         @Query("pageSize") pageSize: Int = 1000,
         @Query("pageToken") pageToken: String? = null,

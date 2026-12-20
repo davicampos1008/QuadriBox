@@ -353,14 +353,20 @@ class DiscoveryRepository(
         preferred.distinctBy { "${it.language}_${it.chapterNumber ?: it.chapterId}" }
     }
 
-    suspend fun resolveMangaDexChapterPageUrls(chapterId: String): List<String> = withContext(Dispatchers.IO) {
+    suspend fun resolveMangaDexChapterPageUrls(
+        chapterId: String,
+        preferDataSaver: Boolean = true
+    ): List<String> = withContext(Dispatchers.IO) {
         val resp = mangaDexApi.getChapterAtHome(chapterId)
         val baseUrl = resp.baseUrl?.trimEnd('/') ?: return@withContext emptyList()
         val chapter = resp.chapter ?: return@withContext emptyList()
         val hash = chapter.hash?.takeIf { it.isNotBlank() } ?: return@withContext emptyList()
 
-        // Prefer dataSaver for fast mobile loading; fallback to full data
-        val useSaver = chapter.dataSaver.isNotEmpty()
+        val useSaver = if (preferDataSaver) {
+            chapter.dataSaver.isNotEmpty()
+        } else {
+            chapter.data.isEmpty() && chapter.dataSaver.isNotEmpty()
+        }
         val files = if (useSaver) chapter.dataSaver else chapter.data
         val qualityPath = if (useSaver) "data-saver" else "data"
 

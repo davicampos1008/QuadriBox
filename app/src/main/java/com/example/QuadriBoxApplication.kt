@@ -66,18 +66,18 @@ class QuadriBoxApplication : Application(), ImageLoaderFactory {
         return ImageLoader.Builder(this)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.18)
+                    .maxSizePercent(0.22)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(File(cacheDir, "coil_covers_cache"))
-                    .maxSizeBytes(64L * 1024L * 1024L)
+                    .maxSizeBytes(150L * 1024L * 1024L)
                     .build()
             }
             .allowRgb565(true)
             .respectCacheHeaders(false)
-            .crossfade(120)
+            .crossfade(false)
             .build()
     }
 

@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -175,6 +176,17 @@ fun LibraryScreen(
             snackbarHostState.showSnackbar(msg)
             viewModel.clearSnackbar()
         }
+    }
+
+    var previousFolderKey by remember { mutableStateOf<String?>(null) }
+    val currentFolderKey = remember(uiState.currentFolderPath) {
+        uiState.currentFolderPath.joinToString("/")
+    }
+    LaunchedEffect(currentFolderKey) {
+        if (previousFolderKey != null && previousFolderKey != currentFolderKey) {
+            gridState.scrollToItem(0)
+        }
+        previousFolderKey = currentFolderKey
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -499,13 +511,6 @@ fun LibraryScreen(
                 }
             }
 
-            // Live cover extraction/update progress bar
-            uiState.coverUpdateProgress?.let { coverProg ->
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    LibraryCoverProgressBanner(progress = coverProg)
-                }
-            }
-
             // Always-accessible smart search bar (searches local shelf + auto-fallback to Google repositories!)
             item(span = { GridItemSpan(maxLineSpan) }) {
                 OutlinedTextField(
@@ -528,8 +533,23 @@ fun LibraryScreen(
                 )
             }
 
-            // Empty Library Showcase (when library has no comics and user isn't searching)
-            if (uiState.allComics.isEmpty() && uiState.searchQuery.isBlank()) {
+            // Wait quietly for local cache before ever showing empty-library state (zero empty flash on launch)
+            if (!uiState.isLibraryLoaded) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(28.dp),
+                            strokeWidth = 2.5.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            } else if (uiState.allComics.isEmpty() && uiState.searchQuery.isBlank()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     EmptyLibraryShowcase(
                         onPickComicFiles = onPickComicFiles,
@@ -721,23 +741,48 @@ fun LibraryScreen(
                                     }
                                 }
 
-                                if (openedNode.cloudCount > 0) {
-                                    Button(
-                                        onClick = {
-                                            onDownloadFolderOffline(
-                                                openedNode.name,
-                                                openedNode.allComics
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (openedNode.cloudCount > 0) {
+                                        Button(
+                                            onClick = {
+                                                onDownloadFolderOffline(
+                                                    openedNode.name,
+                                                    openedNode.allComics
+                                                )
+                                            },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("library_download_subfolder_button")
+                                        ) {
+                                            Icon(Icons.Outlined.CloudDownload, contentDescription = null)
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "Baixar (${openedNode.cloudCount})",
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
-                                        },
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = { viewModel.hideFolderNode(openedNode) },
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 6.dp)
+                                            .weight(1f)
                                             .height(48.dp)
-                                            .testTag("library_download_subfolder_button")
+                                            .testTag("library_hide_opened_folder_button")
                                     ) {
-                                        Icon(Icons.Outlined.CloudDownload, contentDescription = null)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text("Baixar Pasta Toda (${openedNode.cloudCount})")
+                                        Icon(Icons.Default.VisibilityOff, contentDescription = null)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Ocultar Pasta",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
                                 }
                             }
@@ -752,7 +797,7 @@ fun LibraryScreen(
                             contentType = { if (isListMode) "tree_sub_list" else "tree_sub_grid" }
                         ) { childNode ->
                             val isSelectionMode = uiState.selectionMode != null
-                            val childComicIds = remember(childNode.allComics) { childNode.allComics.map { it.id } }
+                            val childComicIds = childNode.allComicIds
                             val isSelected = isSelectionMode && childComicIds.isNotEmpty() && childComicIds.all { it in uiState.selectedComicIds }
                             if (isListMode) {
                                 FolderTreeListRow(
@@ -761,6 +806,7 @@ fun LibraryScreen(
                                     onDownloadFolderOffline = {
                                         onDownloadFolderOffline(childNode.name, childNode.allComics)
                                     },
+                                    onHideFolder = { viewModel.hideFolderNode(childNode) },
                                     isSelectionMode = isSelectionMode,
                                     isSelected = isSelected,
                                     onToggleSelect = { viewModel.toggleFolderSelection(childComicIds) }
@@ -772,6 +818,7 @@ fun LibraryScreen(
                                     onDownloadFolderOffline = {
                                         onDownloadFolderOffline(childNode.name, childNode.allComics)
                                     },
+                                    onHideFolder = { viewModel.hideFolderNode(childNode) },
                                     isSelectionMode = isSelectionMode,
                                     isSelected = isSelected,
                                     onToggleSelect = { viewModel.toggleFolderSelection(childComicIds) }
@@ -826,7 +873,7 @@ fun LibraryScreen(
                         contentType = { if (isListMode) "tree_root_list" else "tree_root_grid" }
                     ) { rootNode ->
                         val isSelectionMode = uiState.selectionMode != null
-                        val rootComicIds = remember(rootNode.allComics) { rootNode.allComics.map { it.id } }
+                        val rootComicIds = rootNode.allComicIds
                         val isSelected = isSelectionMode && rootComicIds.isNotEmpty() && rootComicIds.all { it in uiState.selectedComicIds }
                         if (isListMode) {
                             FolderTreeListRow(
@@ -835,6 +882,7 @@ fun LibraryScreen(
                                 onDownloadFolderOffline = {
                                     onDownloadFolderOffline(rootNode.name, rootNode.allComics)
                                 },
+                                onHideFolder = { viewModel.hideFolderNode(rootNode) },
                                 isSelectionMode = isSelectionMode,
                                 isSelected = isSelected,
                                 onToggleSelect = { viewModel.toggleFolderSelection(rootComicIds) }
@@ -846,6 +894,7 @@ fun LibraryScreen(
                                 onDownloadFolderOffline = {
                                     onDownloadFolderOffline(rootNode.name, rootNode.allComics)
                                 },
+                                onHideFolder = { viewModel.hideFolderNode(rootNode) },
                                 isSelectionMode = isSelectionMode,
                                 isSelected = isSelected,
                                 onToggleSelect = { viewModel.toggleFolderSelection(rootComicIds) }
@@ -975,6 +1024,7 @@ fun LibraryScreen(
     if (uiState.isHiddenFolderUnlocked) {
         HiddenFolderSheetDialog(
             hiddenComics = uiState.hiddenComics,
+            hiddenFolderNodes = uiState.hiddenFolderNodes,
             onOpenComic = { comic ->
                 viewModel.lockHiddenFolder()
                 onOpenComic(comic)

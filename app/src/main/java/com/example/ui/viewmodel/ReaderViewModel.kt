@@ -169,8 +169,13 @@ class ReaderViewModel(
 
                 val resolvedPageUrls = when {
                     !request.directPageUrls.isNullOrEmpty() -> request.directPageUrls
-                    !request.mangaDexChapterId.isNullOrBlank() ->
-                        discoveryRepository.resolveMangaDexChapterPageUrls(request.mangaDexChapterId)
+                    !request.mangaDexChapterId.isNullOrBlank() -> {
+                        val lowBandwidth = readerPreferences.settingsFlow.first().lowBandwidthDownloadMode
+                        discoveryRepository.resolveMangaDexChapterPageUrls(
+                            chapterId = request.mangaDexChapterId,
+                            preferDataSaver = lowBandwidth
+                        )
+                    }
                     else -> null
                 }
                 if (!request.mangaDexChapterId.isNullOrBlank() && resolvedPageUrls.isNullOrEmpty()) {
@@ -183,7 +188,12 @@ class ReaderViewModel(
                         archiveUrl = request.archiveUrl,
                         archiveIdentifier = request.archiveIdentifier,
                         authHeader = authHeader,
-                        directPageUrls = resolvedPageUrls
+                        directPageUrls = resolvedPageUrls,
+                        refreshAuthHeader = {
+                            comicRepository.ensureFreshDriveToken(effectiveAccountEmail, forceRefresh = true)
+                                .takeIf { it.isNotBlank() }
+                                ?.let { "Bearer $it" }
+                        }
                     )
                 }.getOrNull()
 

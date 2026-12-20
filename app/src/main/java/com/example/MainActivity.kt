@@ -40,6 +40,8 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.LastSectionSnapshotStore
+import com.example.data.local.LibraryViewMode
 import com.example.data.local.ReaderSettings
 import com.example.data.notifications.DownloadNotificationHelper
 import com.example.data.remote.FirebaseAuthHelper
@@ -77,12 +79,19 @@ class MainActivity : ComponentActivity() {
         val discoveryRepository = app.discoveryRepository
         val trailRepository = app.trailRepository
         val readerPreferences = app.readerPreferences
+        val initialSnapshot = LastSectionSnapshotStore.readCachedOrLoad(applicationContext)
 
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T = when {
                 modelClass.isAssignableFrom(LibraryViewModel::class.java) ->
-                    LibraryViewModel(comicRepository, discoveryRepository, readerPreferences) as T
+                    LibraryViewModel(
+                        comicRepository = comicRepository,
+                        discoveryRepository = discoveryRepository,
+                        readerPreferences = readerPreferences,
+                        appContext = applicationContext,
+                        initialSnapshot = initialSnapshot
+                    ) as T
                 modelClass.isAssignableFrom(TrailsViewModel::class.java) ->
                     TrailsViewModel(trailRepository, comicRepository, readerPreferences) as T
                 modelClass.isAssignableFrom(DriveViewModel::class.java) ->
@@ -102,8 +111,22 @@ class MainActivity : ComponentActivity() {
         val readerViewModel = ViewModelProvider(this, factory)[ReaderViewModel::class.java]
 
         setContent {
+            val initialSettings = remember(initialSnapshot) {
+                initialSnapshot?.let { snap ->
+                    ReaderSettings(
+                        darkTheme = snap.darkTheme,
+                        hasHiddenPassword = snap.hasHiddenPassword,
+                        libraryViewMode = LibraryViewMode.fromString(snap.viewMode),
+                        lastActiveTabRoute = snap.lastActiveTabRoute,
+                        lastLibraryFilter = snap.libraryFilter,
+                        lastLibrarySort = snap.librarySort,
+                        lastLibraryGroupBySeries = snap.groupBySeries,
+                        lastLibraryFolderPath = snap.folderPath
+                    )
+                }
+            }
             val loadedSettings by readerPreferences.settingsFlow.collectAsStateWithLifecycle(
-                initialValue = null
+                initialValue = initialSettings
             )
             val settings = loadedSettings ?: ReaderSettings()
             val scope = rememberCoroutineScope()
@@ -139,7 +162,7 @@ class MainActivity : ComponentActivity() {
                             currentUser = FirebaseAuthHelper.currentUserOrNull(applicationContext)
                         }
                     )
-                } else {
+                } else if (loadedSettings != null) {
                     key(signedInUser.uid) {
                         QuadriBoxApp(
                             currentUser = signedInUser,
@@ -151,6 +174,7 @@ class MainActivity : ComponentActivity() {
                             discoverViewModel = discoverViewModel,
                             readerViewModel = readerViewModel,
                             readerPreferences = readerPreferences,
+                            initialTabRoute = loadedSettings!!.lastActiveTabRoute,
                             darkTheme = settings.darkTheme,
                             androidExportFolderLabel = settings.androidExportFolderLabel,
                             savedGithubRepo = settings.githubUpdateRepo,
@@ -172,6 +196,11 @@ class MainActivity : ComponentActivity() {
                             onConsumedOpenComicId = { incomingOpenComicId = null }
                         )
                     }
+                } else {
+                    Surface(
+                        color = MaterialTheme.colorScheme.background,
+                        modifier = Modifier
+                    ) {}
                 }
 
                 pendingCrashReport?.let { crash ->

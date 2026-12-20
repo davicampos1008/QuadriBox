@@ -109,6 +109,8 @@ class ComicRepository(
         get() = firestoreSyncRepositoryProvider()
     private val cloudSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cloudBatchUploadMutex = Mutex()
+    private val recentDeletedKeys = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val recentHiddenOverrides = java.util.concurrent.ConcurrentHashMap<Long, Pair<Boolean, Long>>()
     private val smartStorage = SmartStorageManager(context)
     private val remoteStreamer = OnlineCbzStreamer()
     private val driveScanner = DriveCatalogScanner(
@@ -155,6 +157,10 @@ class ComicRepository(
             local.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { byDriveId[it] = local }
         }
 
+        val nowMs = System.currentTimeMillis()
+        recentDeletedKeys.entries.removeIf { nowMs - it.value > 45_000L }
+        recentHiddenOverrides.entries.removeIf { nowMs - it.value.second > 45_000L }
+
         val dismissedDriveIds = runCatching { readerPreferences.getDismissedDriveFileIds() }.getOrDefault(emptySet())
         val toInsert = mutableListOf<ComicEntity>()
         val toUpdate = mutableListOf<ComicEntity>()
@@ -163,11 +169,15 @@ class ComicRepository(
         val matchedLocalIds = HashSet<Long>(cloudComics.size)
         for (cloud in cloudComics) {
             val extractedDriveId = cloud.remoteUrl?.let { extractDriveFileId(it) }
-            if (extractedDriveId != null && extractedDriveId in dismissedDriveIds) {
+            val trimmedRemote = cloud.remoteUrl?.trim()
+            if (recentDeletedKeys.containsKey(cloud.id) ||
+                (trimmedRemote != null && recentDeletedKeys.containsKey(trimmedRemote)) ||
+                (extractedDriveId != null && (extractedDriveId in dismissedDriveIds || recentDeletedKeys.containsKey(extractedDriveId)))
+            ) {
                 continue
             }
             val matchedLocal = byDocId[cloud.id]
-                ?: cloud.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { byRemoteUrl[it] }
+                ?: trimmedRemote?.takeIf { it.isNotBlank() }?.let { byRemoteUrl[it] }
                 ?: extractedDriveId?.let { byDriveId[it] }
 
             val cloudFolderSegments = ComicMetadataParser.extractFolderPathSegments(
@@ -249,9 +259,12 @@ class ComicRepository(
                     folderName = mergedFolderName,
                     rawTitle = matchedLocal.title
                 )
-                // Cross-device lock/hide sync: cloud's explicit hidden state wins across all devices;
-                // if legacy cloud doc had hidden == null while local was hidden, migrate local hidden=true up to Firestore.
-                val mergedHidden = cloud.hidden ?: matchedLocal.isHidden
+                // Cross-device lock/hide sync: honor any recent local hide/unhide override (45s window)
+                // so an in-flight Firestore snapshot never flips a freshly hidden comic back to visible.
+                val localOverride = recentHiddenOverrides[matchedLocal.id]
+                    ?.takeIf { nowMs - it.second <= 45_000L }
+                    ?.first
+                val mergedHidden = localOverride ?: (cloud.hidden ?: matchedLocal.isHidden)
                 if (cloud.hidden == null && matchedLocal.isHidden) {
                     legacyLocalHiddenToPush.add(matchedLocal)
                 }
@@ -3210,39 +3223,87 @@ class ComicRepository(
      */
     suspend fun deleteComicsFromAppAndFirebase(comics: List<ComicEntity>): Int = withContext(Dispatchers.IO) {
         if (comics.isEmpty()) return@withContext 0
+        val nowMs = System.currentTimeMillis()
         val idsToDelete = comics.map { it.id }.filter { it > 0L }.distinct()
+        val idSet = idsToDelete.toSet()
+        val titlesSet = comics.map { it.title }.toSet()
         val dismissedDriveIds = comics.mapNotNull { it.driveFileId?.trim()?.takeIf { id -> id.isNotBlank() } }
 
+        // Register immediate tombstones so no in-flight Firestore snapshot can resurrect deleted items
         for (comic in comics) {
-            deleteLocalFileForComic(comic)
-            comic.coverPath?.let { cover ->
-                val coverFile = File(cover)
-                if (coverFile.exists() && coverFile.canonicalPath.startsWith(archiveEngine.coversDir.canonicalPath)) {
-                    coverFile.delete()
-                }
+            firestoreSyncRepository?.computeCloudDocId(comic)?.let { recentDeletedKeys[it] = nowMs }
+            comic.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { recentDeletedKeys[it] = nowMs }
+            comic.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { recentDeletedKeys[it] = nowMs }
+            recentHiddenOverrides.remove(comic.id)
+        }
+
+        // Immediately wipe every visible trace (transfers, downloads history, notifications, snapshot)
+        _activeTransfers.update { current ->
+            current.filterKeys { key ->
+                val dlId = key.removePrefix("cloud_dl_").toLongOrNull()
+                dlId == null || dlId !in idSet
             }
         }
+        DownloadHistoryManager.purgeHiddenComics(
+            hiddenComicIds = idSet,
+            hiddenTitles = titlesSet,
+            context = context
+        )
+        DownloadNotificationHelper.cancelAllDownloadNotifications(context)
 
-        if (dismissedDriveIds.isNotEmpty()) {
-            readerPreferences.addDismissedDriveFileIds(dismissedDriveIds)
-        }
-
+        // Delete from Room FIRST so UI reflects the removal immediately without waiting on disk/network
         for (chunk in idsToDelete.chunked(500)) {
             comicDao.deleteComicsByIds(chunk)
         }
-        firestoreSyncRepository?.deleteComicsFromCloudBatch(comics)
+        runCatching { com.example.data.local.LastSectionSnapshotStore.purgeHiddenIds(context, idSet) }
+
+        if (dismissedDriveIds.isNotEmpty()) {
+            runCatching { readerPreferences.addDismissedDriveFileIds(dismissedDriveIds) }
+        }
+        val remaining = runCatching { comicDao.getAllComicsOnce() }.getOrDefault(emptyList())
+        val fallbackNonHiddenRead = remaining
+            .filter { !it.isHidden && it.lastReadAt != null }
+            .sortedWith(compareByDescending<ComicEntity> { !it.isCompleted }.thenByDescending { it.lastReadAt ?: 0L })
+            .firstOrNull()
+        runCatching {
+            readerPreferences.clearOrReplaceLastReadComicIdIfMatches(
+                hiddenIds = idSet,
+                fallbackNonHiddenId = fallbackNonHiddenRead?.id
+            )
+        }
+
+        // Clean up local files/covers and Firebase cloud docs asynchronously so UI never stalls
+        val comicsSnapshot = comics.toList()
+        cloudSyncScope.launch {
+            for (comic in comicsSnapshot) {
+                runCatching { deleteLocalFileForComic(comic) }
+                comic.coverPath?.let { cover ->
+                    runCatching {
+                        val coverFile = File(cover)
+                        if (coverFile.exists() && coverFile.canonicalPath.startsWith(archiveEngine.coversDir.canonicalPath)) {
+                            coverFile.delete()
+                        }
+                    }
+                }
+            }
+            runCatching { firestoreSyncRepository?.deleteComicsFromCloudBatch(comicsSnapshot) }
+        }
         comics.size
     }
 
     /**
      * Moves comics into or out of the protected Secret Folder (`isHidden = true/false`)
-     * AND syncs the lock state to Firebase Firestore so every device logged into the same
-     * Google account immediately reflects the exact same locked/unlocked state.
+     * AND syncs the lock state to Firebase Firestore asynchronously so the UI updates
+     * immediately without waiting on network latency.
      */
     suspend fun setComicsHiddenState(comicIds: List<Long>, isHidden: Boolean) = withContext(Dispatchers.IO) {
         val cleanIds = comicIds.filter { it > 0L }.distinct()
         if (cleanIds.isEmpty()) return@withContext
+        val nowMs = System.currentTimeMillis()
         val idSet = cleanIds.toSet()
+        for (id in cleanIds) {
+            recentHiddenOverrides[id] = isHidden to nowMs
+        }
         for (chunk in cleanIds.chunked(500)) {
             comicDao.updateHiddenForIds(chunk, isHidden)
         }
@@ -3250,7 +3311,7 @@ class ComicRepository(
         val affectedComics = allComicsAfter.filter { it.id in idSet }
         if (isHidden) {
             // Immediately wipe all visible traces: active transfer cards, Downloads Manager records,
-            // Android notifications, and public last-read pointer
+            // Android notifications, offline snapshot, and public last-read pointer
             _activeTransfers.update { current ->
                 current.filterKeys { key ->
                     val dlId = key.removePrefix("cloud_dl_").toLongOrNull()
@@ -3263,6 +3324,7 @@ class ComicRepository(
                 context = context
             )
             DownloadNotificationHelper.cancelAllDownloadNotifications(context)
+            runCatching { com.example.data.local.LastSectionSnapshotStore.purgeHiddenIds(context, idSet) }
             val fallbackNonHiddenRead = allComicsAfter
                 .filter { !it.isHidden && it.lastReadAt != null }
                 .sortedWith(compareByDescending<ComicEntity> { !it.isCompleted }.thenByDescending { it.lastReadAt ?: 0L })
@@ -3275,8 +3337,11 @@ class ComicRepository(
             }
         }
         if (affectedComics.isNotEmpty()) {
-            runCatching {
-                firestoreSyncRepository?.syncComicsHiddenStateToCloud(affectedComics, isHidden)
+            val snapshot = affectedComics.toList()
+            cloudSyncScope.launch {
+                runCatching {
+                    firestoreSyncRepository?.syncComicsHiddenStateToCloud(snapshot, isHidden)
+                }
             }
         }
     }

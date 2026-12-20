@@ -71,7 +71,7 @@ fun CloudComicActionSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = if (comic.isHidden && showPrivacyBlackout) Color.Black else MaterialTheme.colorScheme.surface
+        containerColor = MaterialTheme.colorScheme.surface
     ) {
         if (comic.isHidden) {
             val view = LocalView.current
@@ -82,15 +82,6 @@ fun CloudComicActionSheet(
                     dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
             }
-        }
-        if (comic.isHidden && showPrivacyBlackout) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(320.dp)
-                    .background(Color.Black)
-            )
-            return@ModalBottomSheet
         }
         Column(
             modifier = Modifier

@@ -167,7 +167,7 @@ class MainActivity : ComponentActivity() {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     }
                 }
-                val showPrivacyBlackout = isPrivateVaultActive && (!isWindowFocused || isActivityPaused)
+                val showPrivacyBlackout = isPrivateVaultActive && isActivityPaused
                 val signedInUser = currentUser
                 val effectiveSettings = loadedSettings ?: initialSettings ?: ReaderSettings()
                 Box(modifier = Modifier.fillMaxSize()) {

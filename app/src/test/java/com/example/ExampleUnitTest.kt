@@ -1312,4 +1312,22 @@ class ExampleUnitTest {
         assertTrue(stdCover.endsWith(".512.jpg"))
         assertTrue(BuiltInRepositories.adultAndHentaiSources.size >= 12)
     }
+
+    @Test
+    fun optimisticHideAndDeleteOverrides_removeAndFlipComicsImmediately() {
+        val c1 = ComicEntity(id = 1L, title = "Batman #01", seriesName = "Batman", format = "CBZ", filePath = "", isHidden = false)
+        val c2 = ComicEntity(id = 2L, title = "Sandman #01", seriesName = "Sandman", format = "CBZ", filePath = "", isHidden = false)
+        val c3 = ComicEntity(id = 3L, title = "Secreta #01", seriesName = "Secreta", format = "CBZ", filePath = "", isHidden = true)
+
+        val result = LibraryViewModel.applyOptimisticOverrides(
+            rawComics = listOf(c1, c2, c3),
+            deletedIds = setOf(1L),
+            hiddenOverrides = mapOf(2L to true, 3L to false)
+        )
+
+        assertEquals(2, result.size)
+        assertTrue(result.none { it.id == 1L })
+        assertTrue(result.first { it.id == 2L }.isHidden)
+        assertFalse(result.first { it.id == 3L }.isHidden)
+    }
 }

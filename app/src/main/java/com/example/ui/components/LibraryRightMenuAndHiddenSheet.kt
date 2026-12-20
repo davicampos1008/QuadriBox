@@ -1775,14 +1775,6 @@ fun HiddenFolderSheetDialog(
                 }
             }
             }
-            if (showPrivacyBlackout) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black)
-                        .testTag("hidden_folder_privacy_blackout")
-                )
-            }
         }
     }
 

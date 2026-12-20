@@ -247,16 +247,29 @@ fun QuadriBoxApp(
         }
     }
 
-    // Immediately wipe any in-app banners, Downloads Manager items, or open sheets if their comic was moved to the hidden folder
-    LaunchedEffect(hiddenComicIds) {
+    val existingComicIds by remember(libraryViewModel) {
+        libraryViewModel.uiState
+            .map { state ->
+                if (!state.isLibraryLoaded) null
+                else (state.allComics.map { it.id } + state.hiddenComics.map { it.id }).toSet()
+            }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = null)
+
+    // Immediately wipe any in-app banners, Downloads Manager items, or open sheets if their comic was hidden OR deleted
+    LaunchedEffect(hiddenComicIds, existingComicIds) {
         if (hiddenComicIds.isNotEmpty()) {
             DownloadHistoryManager.purgeHiddenComics(hiddenComicIds, context = context)
-            val promptId = completedDownloadPrompt?.comicId
-            if (promptId != null && promptId in hiddenComicIds) {
-                completedDownloadPrompt = null
-            }
-            val cloudId = selectedCloudComic?.id
-            if (cloudId != null && cloudId in hiddenComicIds && !isHiddenFolderUnlocked && !openingHiddenComic) {
+        }
+        val promptId = completedDownloadPrompt?.comicId
+        if (promptId != null && (promptId in hiddenComicIds || (existingComicIds != null && promptId !in existingComicIds!!))) {
+            completedDownloadPrompt = null
+        }
+        val cloudId = selectedCloudComic?.id
+        if (cloudId != null) {
+            val deleted = existingComicIds != null && cloudId !in existingComicIds!!
+            val newlyHiddenOutsideVault = cloudId in hiddenComicIds && !isHiddenFolderUnlocked && !openingHiddenComic
+            if (deleted || newlyHiddenOutsideVault) {
                 selectedCloudComic = null
             }
         }

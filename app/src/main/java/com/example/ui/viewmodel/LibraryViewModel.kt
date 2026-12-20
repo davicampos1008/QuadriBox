@@ -45,6 +45,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class LibraryFilter(val labelPt: String) {
     ALL("Todos"),
@@ -245,6 +246,8 @@ class LibraryViewModel(
     private val selectionActionMode = MutableStateFlow<LibrarySelectionActionMode?>(null)
     private val selectedComicIds = MutableStateFlow<Set<Long>>(emptySet())
     private val isHiddenFolderUnlocked = MutableStateFlow(false)
+    private val optimisticDeletedIds = MutableStateFlow<Set<Long>>(emptySet())
+    private val optimisticHiddenOverrides = MutableStateFlow<Map<Long, Boolean>>(emptyMap())
 
     @Volatile
     private var hasRoomCatalogEmitted = false
@@ -377,8 +380,14 @@ class LibraryViewModel(
     )
 
     // Stage 1: Folder-based organization with per-item regex memoization so 6,000+ comics reprocess in < 10ms.
-    private val collectionBaseFlow = comicRepository.allComicsFlow
-        .distinctUntilChanged()
+    // Combines Room with synchronous optimistic hide/delete overrides so items vanish immediately on tap (0ms).
+    private val collectionBaseFlow = combine(
+        comicRepository.allComicsFlow.distinctUntilChanged(),
+        optimisticDeletedIds,
+        optimisticHiddenOverrides
+    ) { rawComics, deletedIds, hiddenOverrides ->
+        applyOptimisticOverrides(rawComics, deletedIds, hiddenOverrides)
+    }
         .conflate()
         .map { rawComics ->
             hasRoomCatalogEmitted = true
@@ -1090,10 +1099,24 @@ class LibraryViewModel(
     }
 
     fun deleteComic(comic: ComicEntity) {
+        val targetSet = setOf(comic.id)
+        // Instant 0ms UI removal + trace wipe before Room/IO even start
+        optimisticDeletedIds.update { it + targetSet }
+        selectedComicIds.update { it - targetSet }
+        clearTransientUiTracesForHiddenIds(targetSet)
+        com.example.data.repository.DownloadHistoryManager.purgeHiddenComics(
+            hiddenComicIds = targetSet,
+            hiddenTitles = setOf(comic.title),
+            context = appContext
+        )
+        BackgroundImportService.dismissHiddenTraces(appContext, targetSet)
+        snackbarMessage.value = "\"${comic.title}\" apagado do app e do Firebase (Google Drive mantido intacto)."
         viewModelScope.launch {
-            comicRepository.deleteComic(comic)
-            if (editingComic.value?.id == comic.id) editingComic.value = null
-            snackbarMessage.value = "\"${comic.title}\" apagado do app e do Firebase (Google Drive mantido intacto)."
+            comicRepository.deleteComicsFromAppAndFirebase(listOf(comic))
+            withTimeoutOrNull(2_000L) {
+                comicRepository.allComicsFlow.first { list -> list.none { it.id in targetSet } }
+            }
+            optimisticDeletedIds.update { it - targetSet }
         }
     }
 
@@ -1159,11 +1182,25 @@ class LibraryViewModel(
         if (targetIds.isEmpty()) return
         val targets = uiState.value.allComics.filter { it.id in targetIds }
         if (targets.isEmpty()) return
+        val targetSet = targets.map { it.id }.toSet()
+        // Instant 0ms UI removal + exit selection mode + wipe every visible trace
+        optimisticDeletedIds.update { it + targetSet }
+        selectionActionMode.value = null
+        selectedComicIds.value = emptySet()
+        clearTransientUiTracesForHiddenIds(targetSet)
+        com.example.data.repository.DownloadHistoryManager.purgeHiddenComics(
+            hiddenComicIds = targetSet,
+            hiddenTitles = targets.map { it.title }.toSet(),
+            context = appContext
+        )
+        BackgroundImportService.dismissHiddenTraces(appContext, targetSet)
+        snackbarMessage.value = "${targets.size} item(ns) apagado(s) do app e do Firebase (Google Drive intacto)."
         viewModelScope.launch {
-            val count = comicRepository.deleteComicsFromAppAndFirebase(targets)
-            selectionActionMode.value = null
-            selectedComicIds.value = emptySet()
-            snackbarMessage.value = "$count item(ns) apagado(s) do app e do Firebase (Google Drive intacto)."
+            comicRepository.deleteComicsFromAppAndFirebase(targets)
+            withTimeoutOrNull(2_000L) {
+                comicRepository.allComicsFlow.first { list -> list.none { it.id in targetSet } }
+            }
+            optimisticDeletedIds.update { it - targetSet }
         }
     }
 
@@ -1171,17 +1208,27 @@ class LibraryViewModel(
         val targetIds = selectedComicIds.value.toList()
         if (targetIds.isEmpty()) return
         val targetSet = targetIds.toSet()
-        // Immediately wipe UI selection, open sheets, notifications, and snapshot traces
+        val targetTitles = uiState.value.allComics.filter { it.id in targetSet }.map { it.title }.toSet()
+        // Instant 0ms UI removal + wipe selection, open sheets, downloads, notifications, and snapshot traces
+        optimisticHiddenOverrides.update { current -> current + targetIds.associateWith { true } }
         selectionActionMode.value = null
         selectedComicIds.value = emptySet()
         clearTransientUiTracesForHiddenIds(targetSet)
+        com.example.data.repository.DownloadHistoryManager.purgeHiddenComics(
+            hiddenComicIds = targetSet,
+            hiddenTitles = targetTitles,
+            context = appContext
+        )
         BackgroundImportService.dismissHiddenTraces(appContext, targetSet)
+        snackbarMessage.value = "Movido para a pasta segura."
         viewModelScope.launch {
             comicRepository.setComicsHiddenState(targetIds, isHidden = true)
-            withContext(Dispatchers.IO) {
-                LastSectionSnapshotStore.purgeHiddenIds(appContext, targetSet)
+            withTimeoutOrNull(2_000L) {
+                comicRepository.allComicsFlow.first { list ->
+                    list.filter { it.id in targetSet }.all { it.isHidden }
+                }
             }
-            snackbarMessage.value = "Movido para a pasta segura."
+            optimisticHiddenOverrides.update { it - targetSet }
         }
     }
 
@@ -1189,9 +1236,16 @@ class LibraryViewModel(
         val targetIds = node.allComicIds
         if (targetIds.isEmpty()) return
         val targetSet = targetIds.toSet()
-        // Immediately leave the hidden folder & wipe all UI/notification/snapshot traces
+        val targetTitles = node.allComics.map { it.title }.toSet()
+        // Instant 0ms UI removal + leave hidden folder + wipe all UI/downloads/notification traces
+        optimisticHiddenOverrides.update { current -> current + targetIds.associateWith { true } }
         selectedComicIds.update { it - targetSet }
         clearTransientUiTracesForHiddenIds(targetSet)
+        com.example.data.repository.DownloadHistoryManager.purgeHiddenComics(
+            hiddenComicIds = targetSet,
+            hiddenTitles = targetTitles,
+            context = appContext
+        )
         val currentPathKey = currentFolderPath.value.joinToString("/").lowercase()
         var poppedPath: List<String>? = null
         if (currentPathKey.isNotBlank() &&
@@ -1203,15 +1257,18 @@ class LibraryViewModel(
             poppedPath = nextPath
         }
         BackgroundImportService.dismissHiddenTraces(appContext, targetSet)
+        snackbarMessage.value = "Pasta ocultada com segurança."
         viewModelScope.launch {
             comicRepository.setComicsHiddenState(targetIds, isHidden = true)
             if (poppedPath != null) {
                 readerPreferences.setLastLibraryFolderPath(poppedPath)
             }
-            withContext(Dispatchers.IO) {
-                LastSectionSnapshotStore.purgeHiddenIds(appContext, targetSet)
+            withTimeoutOrNull(2_000L) {
+                comicRepository.allComicsFlow.first { list ->
+                    list.filter { it.id in targetSet }.all { it.isHidden }
+                }
             }
-            snackbarMessage.value = "Pasta ocultada com segurança."
+            optimisticHiddenOverrides.update { it - targetSet }
         }
     }
 
@@ -1279,17 +1336,39 @@ class LibraryViewModel(
 
     fun unhideComics(comics: List<ComicEntity>) {
         if (comics.isEmpty()) return
+        val ids = comics.map { it.id }
+        val idSet = ids.toSet()
+        optimisticHiddenOverrides.update { current -> current + ids.associateWith { false } }
+        snackbarMessage.value = "${comics.size} HQ(s) restaurada(s) para a estante."
         viewModelScope.launch {
-            comicRepository.setComicsHiddenState(comics.map { it.id }, isHidden = false)
-            snackbarMessage.value = "${comics.size} HQ(s) restaurada(s) para a estante."
+            comicRepository.setComicsHiddenState(ids, isHidden = false)
+            withTimeoutOrNull(2_000L) {
+                comicRepository.allComicsFlow.first { list ->
+                    list.filter { it.id in idSet }.none { it.isHidden }
+                }
+            }
+            optimisticHiddenOverrides.update { it - idSet }
         }
     }
 
     fun deleteHiddenComicsFromAppAndFirebase(comics: List<ComicEntity>) {
         if (comics.isEmpty()) return
+        val targetSet = comics.map { it.id }.toSet()
+        optimisticDeletedIds.update { it + targetSet }
+        clearTransientUiTracesForHiddenIds(targetSet)
+        com.example.data.repository.DownloadHistoryManager.purgeHiddenComics(
+            hiddenComicIds = targetSet,
+            hiddenTitles = comics.map { it.title }.toSet(),
+            context = appContext
+        )
+        BackgroundImportService.dismissHiddenTraces(appContext, targetSet)
+        snackbarMessage.value = "${comics.size} HQ(s) oculta(s) apagada(s) do app e do Firebase (Google Drive intacto)."
         viewModelScope.launch {
-            val count = comicRepository.deleteComicsFromAppAndFirebase(comics)
-            snackbarMessage.value = "$count HQ(s) oculta(s) apagada(s) do app e do Firebase (Google Drive intacto)."
+            comicRepository.deleteComicsFromAppAndFirebase(comics)
+            withTimeoutOrNull(2_000L) {
+                comicRepository.allComicsFlow.first { list -> list.none { it.id in targetSet } }
+            }
+            optimisticDeletedIds.update { it - targetSet }
         }
     }
 
@@ -1830,6 +1909,25 @@ class LibraryViewModel(
             } else {
                 builtFolders
             }
+        }
+
+        internal fun applyOptimisticOverrides(
+            rawComics: List<ComicEntity>,
+            deletedIds: Set<Long>,
+            hiddenOverrides: Map<Long, Boolean>
+        ): List<ComicEntity> {
+            if (deletedIds.isEmpty() && hiddenOverrides.isEmpty()) return rawComics
+            val out = ArrayList<ComicEntity>(rawComics.size)
+            for (c in rawComics) {
+                if (c.id in deletedIds) continue
+                val hiddenOverride = hiddenOverrides[c.id]
+                if (hiddenOverride != null && hiddenOverride != c.isHidden) {
+                    out.add(c.copy(isHidden = hiddenOverride))
+                } else {
+                    out.add(c)
+                }
+            }
+            return out
         }
     }
 }

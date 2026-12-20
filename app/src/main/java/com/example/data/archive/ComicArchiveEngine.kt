@@ -43,11 +43,13 @@ class ComicArchiveEngine(private val context: Context) {
 
     private val bitmapCache: LruCache<String, Bitmap> by lazy {
         val maxMemoryKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
-        val cacheSizeKb = (maxMemoryKb / 8).coerceIn(8 * 1024, 48 * 1024)
+        val cacheSizeKb = (maxMemoryKb / 5).coerceIn(16 * 1024, 96 * 1024)
         object : LruCache<String, Bitmap>(cacheSizeKb) {
             override fun sizeOf(key: String, bitmap: Bitmap): Int = bitmap.byteCount / 1024
         }
     }
+
+    private val archiveIndexCache = object : LruCache<String, IndexedComicArchive>(12) {}
 
     val comicsDir: File
         get() = File(context.filesDir, "comics").apply { mkdirs() }
@@ -65,13 +67,65 @@ class ComicArchiveEngine(private val context: Context) {
         get() = File(context.cacheDir, "cbr_pages").apply { mkdirs() }
 
     private val pdfRenderLock = Any()
+    private val zipSessionLock = Any()
+
+    // Persistent open handles for the active offline comic so flipping pages never re-opens ZIP/PDF headers
+    private var openZipPath: String? = null
+    private var openZipFile: ZipFile? = null
+
+    private var openPdfPath: String? = null
+    private var openPdfDescriptor: ParcelFileDescriptor? = null
+    private var openPdfRenderer: PdfRenderer? = null
+
+    fun closeActiveSession() {
+        synchronized(zipSessionLock) {
+            runCatching { openZipFile?.close() }
+            openZipFile = null
+            openZipPath = null
+        }
+        synchronized(pdfRenderLock) {
+            runCatching { openPdfRenderer?.close() }
+            runCatching { openPdfDescriptor?.close() }
+            openPdfRenderer = null
+            openPdfDescriptor = null
+            openPdfPath = null
+        }
+    }
 
     fun clearOnlineStreamCache() {
+        val streamRootPath = runCatching { onlineStreamCacheDir.canonicalPath }.getOrNull()
+        if (streamRootPath != null) {
+            synchronized(zipSessionLock) {
+                if (openZipPath?.startsWith(streamRootPath) == true) {
+                    runCatching { openZipFile?.close() }
+                    openZipFile = null
+                    openZipPath = null
+                }
+            }
+            synchronized(pdfRenderLock) {
+                if (openPdfPath?.startsWith(streamRootPath) == true) {
+                    runCatching { openPdfRenderer?.close() }
+                    runCatching { openPdfDescriptor?.close() }
+                    openPdfRenderer = null
+                    openPdfDescriptor = null
+                    openPdfPath = null
+                }
+            }
+        }
         runCatching {
             onlineStreamCacheDir.listFiles()?.forEach { child ->
                 child.deleteRecursively()
             }
         }
+    }
+
+    /**
+     * Synchronous zero-latency memory cache lookup used by Compose pages to render
+     * already-decoded/prefetched offline pages on the very first frame without any spinner.
+     */
+    fun getCachedPageBitmap(file: File, pageIndex: Int, targetWidthPx: Int): Bitmap? {
+        val exactKey = buildCacheKey(file, pageIndex, targetWidthPx)
+        return bitmapCache.get(exactKey)?.takeIf { !it.isRecycled }
     }
 
     fun detectArchiveFormat(file: File): DetectedArchiveFormat {
@@ -127,10 +181,19 @@ class ComicArchiveEngine(private val context: Context) {
         if (!file.exists()) {
             throw ComicArchiveException("Arquivo offline não encontrado no dispositivo.")
         }
-        when (val detected = detectArchiveFormat(file)) {
+        val indexCacheKey = "${file.absolutePath}|${file.lastModified()}|${file.length()}"
+        archiveIndexCache.get(indexCacheKey)?.let { cached ->
+            val dirOk = cached.extractedCbrDir == null || cached.extractedCbrDir.exists()
+            if (dirOk && cached.pageEntries.isNotEmpty()) {
+                return@withContext cached
+            }
+        }
+
+        val indexed = when (val detected = detectArchiveFormat(file)) {
             DetectedArchiveFormat.ZIP_CBZ -> {
                 val pages = mutableListOf<String>()
-                ZipFile(file).use { zip ->
+                synchronized(zipSessionLock) {
+                    val zip = getOrOpenZipLocked(file)
                     val entries = zip.entries()
                     while (entries.hasMoreElements()) {
                         val entry = entries.nextElement()
@@ -166,9 +229,7 @@ class ComicArchiveEngine(private val context: Context) {
             DetectedArchiveFormat.PDF -> {
                 val pageCount = synchronized(pdfRenderLock) {
                     try {
-                        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                            PdfRenderer(pfd).use { renderer -> renderer.pageCount }
-                        }
+                        getOrOpenPdfRendererLocked(file).pageCount
                     } catch (sec: SecurityException) {
                         throw ComicArchiveException("Este PDF está protegido por senha e não pôde ser aberto.")
                     } catch (_: Throwable) {
@@ -216,6 +277,8 @@ class ComicArchiveEngine(private val context: Context) {
                 )
             }
         }
+        archiveIndexCache.put(indexCacheKey, indexed)
+        indexed
     }
 
     suspend fun extractCoverImage(file: File): Pair<String?, Int> = withContext(Dispatchers.IO) {
@@ -246,17 +309,20 @@ class ComicArchiveEngine(private val context: Context) {
         file: File,
         indexed: IndexedComicArchive,
         pageIndex: Int,
-        targetWidthPx: Int = 1440
-    ): Bitmap? = withContext(Dispatchers.IO) {
-        val entryName = indexed.pageEntries.getOrNull(pageIndex) ?: return@withContext null
-        val cacheKey = "${file.absolutePath}|$pageIndex|$targetWidthPx"
-        bitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }
+        targetWidthPx: Int = 1600
+    ): Bitmap? {
+        val entryName = indexed.pageEntries.getOrNull(pageIndex) ?: return null
+        val cacheKey = buildCacheKey(file, pageIndex, targetWidthPx)
+        bitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return it }
 
-        val decoded = decodePageBitmapInternal(file, indexed, entryName, targetWidthPx)
-        if (decoded != null) {
-            bitmapCache.put(cacheKey, decoded)
+        return withContext(Dispatchers.IO) {
+            bitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }
+            val decoded = decodePageBitmapInternal(file, indexed, entryName, targetWidthPx)
+            if (decoded != null) {
+                bitmapCache.put(cacheKey, decoded)
+            }
+            decoded
         }
-        decoded
     }
 
     suspend fun loadThumbnailBitmap(
@@ -292,6 +358,49 @@ class ComicArchiveEngine(private val context: Context) {
 
     fun clearMemoryCache() {
         bitmapCache.evictAll()
+        archiveIndexCache.evictAll()
+        closeActiveSession()
+    }
+
+    private fun buildCacheKey(file: File, pageIndex: Int, targetWidthPx: Int): String =
+        "${file.absolutePath}|$pageIndex|$targetWidthPx"
+
+    private fun getOrOpenZipLocked(file: File): ZipFile {
+        val path = file.absolutePath
+        val existing = openZipFile
+        if (existing != null && openZipPath == path) {
+            return existing
+        }
+        runCatching { existing?.close() }
+        val opened = ZipFile(file)
+        openZipFile = opened
+        openZipPath = path
+        return opened
+    }
+
+    private fun getOrOpenPdfRendererLocked(file: File): PdfRenderer {
+        val path = file.absolutePath
+        val existingRenderer = openPdfRenderer
+        if (existingRenderer != null && openPdfPath == path) {
+            return existingRenderer
+        }
+        runCatching { existingRenderer?.close() }
+        runCatching { openPdfDescriptor?.close() }
+        openPdfRenderer = null
+        openPdfDescriptor = null
+        openPdfPath = null
+
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        return try {
+            val renderer = PdfRenderer(pfd)
+            openPdfDescriptor = pfd
+            openPdfRenderer = renderer
+            openPdfPath = path
+            renderer
+        } catch (t: Throwable) {
+            runCatching { pfd.close() }
+            throw t
+        }
     }
 
     private fun getOrExtractCbrDir(cbrFile: File): File {
@@ -349,18 +458,22 @@ class ComicArchiveEngine(private val context: Context) {
         return try {
             when (indexed.format) {
                 DetectedArchiveFormat.ZIP_CBZ -> {
-                    ZipFile(file).use { zip ->
+                    // Single-pass extraction from persistent open ZipFile (avoids re-parsing ZIP & double DEFLATE decompression)
+                    val entryBytes = synchronized(zipSessionLock) {
+                        val zip = getOrOpenZipLocked(file)
                         val entry = zip.getEntry(entryName) ?: return null
-                        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        zip.getInputStream(entry).use { BitmapFactory.decodeStream(it, null, boundsOpts) }
-                        val sampleSize = computeInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, targetWidthPx)
-
-                        val decodeOpts = BitmapFactory.Options().apply {
-                            inSampleSize = sampleSize
-                            inPreferredConfig = Bitmap.Config.RGB_565
-                        }
-                        zip.getInputStream(entry).use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+                        zip.getInputStream(entry).use { it.readBytes() }
                     }
+                    if (entryBytes.isEmpty()) return null
+                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(entryBytes, 0, entryBytes.size, boundsOpts)
+                    val sampleSize = computeInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, targetWidthPx)
+
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+                    BitmapFactory.decodeByteArray(entryBytes, 0, entryBytes.size, decodeOpts)
                 }
 
                 DetectedArchiveFormat.RAR4_CBR -> {
@@ -401,24 +514,21 @@ class ComicArchiveEngine(private val context: Context) {
 
     private fun renderPdfPage(file: File, pageIndex: Int, targetWidthPx: Int): Bitmap? {
         return synchronized(pdfRenderLock) {
-            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { renderer ->
-                    if (pageIndex !in 0 until renderer.pageCount) return@synchronized null
-                    renderer.openPage(pageIndex).use { page ->
-                        val srcWidth = page.width.coerceAtLeast(1)
-                        val srcHeight = page.height.coerceAtLeast(1)
-                        val desiredWidth = targetWidthPx.coerceIn(180, 2200)
-                        val scale = desiredWidth.toFloat() / srcWidth.toFloat()
-                        val bmpWidth = (srcWidth * scale).toInt().coerceAtLeast(1)
-                        val bmpHeight = (srcHeight * scale).toInt().coerceIn(1, 4200)
+            val renderer = getOrOpenPdfRendererLocked(file)
+            if (pageIndex !in 0 until renderer.pageCount) return@synchronized null
+            renderer.openPage(pageIndex).use { page ->
+                val srcWidth = page.width.coerceAtLeast(1)
+                val srcHeight = page.height.coerceAtLeast(1)
+                val desiredWidth = targetWidthPx.coerceIn(180, 2000)
+                val scale = desiredWidth.toFloat() / srcWidth.toFloat()
+                val bmpWidth = (srcWidth * scale).toInt().coerceAtLeast(1)
+                val bmpHeight = (srcHeight * scale).toInt().coerceIn(1, 3800)
 
-                        val bitmap = Bitmap.createBitmap(bmpWidth, bmpHeight, Bitmap.Config.ARGB_8888)
-                        val canvas = Canvas(bitmap)
-                        canvas.drawColor(Color.WHITE)
-                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        bitmap
-                    }
-                }
+                val bitmap = Bitmap.createBitmap(bmpWidth, bmpHeight, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bitmap)
+                canvas.drawColor(Color.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bitmap
             }
         }
     }

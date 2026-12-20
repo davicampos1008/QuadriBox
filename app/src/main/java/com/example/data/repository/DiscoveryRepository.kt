@@ -144,19 +144,13 @@ class DiscoveryRepository(
             val effectiveArchiveQuery = buildString {
                 if (clean.isNotBlank()) append(clean)
                 else if (filters.generalCategory.defaultQuery.isNotBlank()) append(filters.generalCategory.defaultQuery)
-                if (filters.theme.keywordHint.isNotBlank() && !clean.contains(filters.theme.keywordHint, ignoreCase = true)) {
-                    if (isNotEmpty()) append(' ')
-                    append(filters.theme.keywordHint)
-                }
             }.trim()
             val translatedEn = translateCommonPtQueryToEn(baseSeriesQuery.ifBlank { effectiveArchiveQuery })
             val lowBandwidth = filters.lowBandwidthMode
 
-            val includedTagIds = resolveMangaDexTagIds(
-                filters.generalCategory.includedTagNames + filters.theme.includedTagNames
-            ).takeIf { it.isNotEmpty() }
-            val excludedTagIds = resolveMangaDexTagIds(filters.theme.excludedTagNames)
+            val includedTagIds = resolveMangaDexTagIds(filters.generalCategory.includedTagNames)
                 .takeIf { it.isNotEmpty() }
+            val excludedTagIds: List<String>? = null
 
             coroutineScope {
                 val mangaDexJob = async {
@@ -202,7 +196,7 @@ class DiscoveryRepository(
                     }
                     searchInternetArchiveComics(
                         cleanQuery = q,
-                        collectionHint = "(collection:digitalcomicmuseum OR collection:goldenagecomics OR collection:comics_inbox OR collection:undergroundcomix OR collection:indie_comics)",
+                        collectionHint = "(collection:digitalcomicmuseum OR collection:goldenagecomics OR collection:comics_inbox OR collection:indie_comics)",
                         languageClause = filters.language.archiveLanguageClause,
                         onlyCompletedStories = filters.onlyCompletedStories,
                         sourceLabel = "Acervo Era de Ouro",

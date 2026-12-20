@@ -233,9 +233,6 @@ data class DiscoverSearchFilters(
             if (clean.isBlank() && generalCategory.defaultQuery.isNotBlank()) {
                 parts.add(generalCategory.defaultQuery)
             }
-            if (theme.keywordHint.isNotBlank() && !clean.contains(theme.keywordHint, ignoreCase = true)) {
-                parts.add(theme.keywordHint)
-            }
             if (language == DiscoverLanguageFilter.PT_BR && !clean.contains("pt", ignoreCase = true)) {
                 parts.add("portugues")
             }

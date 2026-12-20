@@ -80,9 +80,9 @@ data class DiscoverUiState(
     val activeFilters: DiscoverSearchFilters
         get() = DiscoverSearchFilters(
             generalCategory = generalCategory,
-            adultCategory = adultCategory,
+            adultCategory = if (mode == DiscoverMode.ADULT_18) adultCategory else AdultCategory.ALL,
             language = languageFilter,
-            theme = themeFilter,
+            theme = if (mode == DiscoverMode.ADULT_18) themeFilter else DiscoverThemeFilter.ALL,
             onlyCompletedStories = onlyCompletedStories,
             lowBandwidthMode = lowBandwidthDownloadMode
         )
@@ -184,7 +184,9 @@ class DiscoverViewModel(
 
     fun onThemeFilterChange(theme: DiscoverThemeFilter) {
         localState.update { it.copy(themeFilter = theme, sourceFilter = null, error = null) }
-        triggerActiveModeSearch()
+        if (localState.value.mode == DiscoverMode.ADULT_18 && uiState.value.adultUnlocked) {
+            runSearch(localState.value.query, DiscoverMode.ADULT_18, forceAdultAllowed = true)
+        }
     }
 
     fun toggleOnlyCompletedStories() {
@@ -609,11 +611,12 @@ class DiscoverViewModel(
                 readerPreferences.settingsFlow.first().lowBandwidthDownloadMode
             }.getOrDefault(uiState.value.lowBandwidthDownloadMode)
             val s = localState.value
+            val isAdultSearch = mode == DiscoverMode.ADULT_18
             val filters = DiscoverSearchFilters(
                 generalCategory = s.generalCategory,
-                adultCategory = s.adultCategory,
+                adultCategory = if (isAdultSearch) s.adultCategory else AdultCategory.ALL,
                 language = s.languageFilter,
-                theme = s.themeFilter,
+                theme = if (isAdultSearch) s.themeFilter else DiscoverThemeFilter.ALL,
                 onlyCompletedStories = s.onlyCompletedStories,
                 lowBandwidthMode = lowBandwidth
             )

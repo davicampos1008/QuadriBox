@@ -1330,4 +1330,24 @@ class ExampleUnitTest {
         assertTrue(result.first { it.id == 2L }.isHidden)
         assertFalse(result.first { it.id == 3L }.isHidden)
     }
+
+    @Test
+    fun adultFilters_neverLeakIntoGeneralDiscoverQueries() {
+        val filtersWithAdultSelections = DiscoverSearchFilters(
+            adultCategory = AdultCategory.BRAZILIAN_HUMOR,
+            language = DiscoverLanguageFilter.PT_BR,
+            theme = DiscoverThemeFilter.LESBIAN_YURI,
+            onlyCompletedStories = true
+        )
+        val generalQuery = filtersWithAdultSelections.buildWebSearchQuery("Batman", isAdultMode = false)
+        assertFalse(generalQuery.contains("lesbian", ignoreCase = true))
+        assertFalse(generalQuery.contains("yuri", ignoreCase = true))
+        assertFalse(generalQuery.contains("tufos", ignoreCase = true))
+        assertTrue(generalQuery.contains("Batman"))
+        assertTrue(generalQuery.contains("portugues"))
+
+        val adultQuery = filtersWithAdultSelections.buildWebSearchQuery("", isAdultMode = true)
+        assertTrue(adultQuery.contains("lesbian", ignoreCase = true))
+        assertTrue(adultQuery.contains("tufos", ignoreCase = true))
+    }
 }

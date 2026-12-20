@@ -472,14 +472,6 @@ fun DiscoverScreen(
                                     label = { Text("Somente completas") },
                                     modifier = Modifier.testTag("discover_only_completed_toggle")
                                 )
-                                DiscoverThemeFilter.entries.forEach { theme ->
-                                    FilterChip(
-                                        selected = uiState.themeFilter == theme,
-                                        onClick = { viewModel.onThemeFilterChange(theme) },
-                                        label = { Text(theme.labelPt) },
-                                        modifier = Modifier.testTag("discover_theme_${theme.name.lowercase()}")
-                                    )
-                                }
                             }
                         }
                     }

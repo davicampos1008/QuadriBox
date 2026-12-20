@@ -399,8 +399,20 @@ fun ComicReaderScreen(
 
                 val comicSessionKey = current.comic?.id ?: current.title
                 val pagePaddingDp = if (isFullscreenMode) 0 else settings.pagePaddingDp
-                val singlePageTargetWidth = if (isFullscreenMode) 2048 else 1600
-                val webtoonTargetWidth = if (isFullscreenMode) 1600 else 1320
+                val singlePageTargetWidth = if (!current.isOnlineStream) {
+                    ReaderViewModel.OFFLINE_PAGE_TARGET_WIDTH_PX
+                } else if (isFullscreenMode) {
+                    2048
+                } else {
+                    1600
+                }
+                val webtoonTargetWidth = if (!current.isOnlineStream) {
+                    ReaderViewModel.OFFLINE_PAGE_TARGET_WIDTH_PX
+                } else if (isFullscreenMode) {
+                    1600
+                } else {
+                    1320
+                }
                 val toggleHudSafe = {
                     if (isTouchLocked) {
                         showUnlockOverlay = !showUnlockOverlay
@@ -435,10 +447,12 @@ fun ComicReaderScreen(
                             WebtoonReaderCanvas(
                                 totalPages = totalPages,
                                 currentPage = current.currentPage,
+                                isOnlineStream = current.isOnlineStream,
                                 userScrollEnabled = !isTouchLocked,
                                 pagePaddingDp = pagePaddingDp,
                                 animatePageTurn = settings.animatePageTurn,
                                 colorFilter = pageColorFilter,
+                                getCachedBitmap = { idx -> viewModel.getCachedPageBitmap(idx, webtoonTargetWidth) },
                                 loadBitmap = { idx -> viewModel.loadPageBitmap(idx, webtoonTargetWidth) },
                                 onPageVisible = viewModel::onPageChanged,
                                 onToggleHud = toggleHudSafe
@@ -501,17 +515,19 @@ fun ComicReaderScreen(
                                 state = pagerState,
                                 reverseLayout = isRtl,
                                 userScrollEnabled = !isCurrentPageZoomed && !isTouchLocked,
-                                beyondViewportPageCount = 1,
+                                beyondViewportPageCount = if (current.isOnlineStream) 1 else 2,
                                 modifier = Modifier.fillMaxSize()
                             ) { pageIndex ->
                                 ZoomableComicPage(
                                     pageIndex = pageIndex,
+                                    isOnlineStream = current.isOnlineStream,
                                     fitMode = settings.pageFitMode,
                                     isRtl = isRtl,
                                     splitDoublePages = settings.splitDoublePages,
                                     tapZonesEnabled = settings.tapZonesEnabled && !isTouchLocked,
                                     pagePaddingDp = pagePaddingDp,
                                     colorFilter = pageColorFilter,
+                                    getCachedBitmap = { viewModel.getCachedPageBitmap(pageIndex, singlePageTargetWidth) },
                                     loadBitmap = { viewModel.loadPageBitmap(pageIndex, singlePageTargetWidth) },
                                     onZoomStateChange = { zoomed ->
                                         if (pageIndex == pagerState.currentPage) {
@@ -754,10 +770,12 @@ fun ComicReaderScreen(
 private fun WebtoonReaderCanvas(
     totalPages: Int,
     currentPage: Int,
+    isOnlineStream: Boolean,
     userScrollEnabled: Boolean,
     pagePaddingDp: Int,
     animatePageTurn: Boolean,
     colorFilter: ColorFilter?,
+    getCachedBitmap: (Int) -> Bitmap?,
     loadBitmap: suspend (Int) -> Bitmap?,
     onPageVisible: (Int) -> Unit,
     onToggleHud: () -> Unit
@@ -851,7 +869,9 @@ private fun WebtoonReaderCanvas(
             items(count = totalPages, key = { it }) { pageIndex ->
                 WebtoonPageItem(
                     pageIndex = pageIndex,
+                    isOnlineStream = isOnlineStream,
                     colorFilter = colorFilter,
+                    getCachedBitmap = { getCachedBitmap(pageIndex) },
                     loadBitmap = { loadBitmap(pageIndex) }
                 )
             }
@@ -862,25 +882,53 @@ private fun WebtoonReaderCanvas(
 @Composable
 private fun ZoomableComicPage(
     pageIndex: Int,
+    isOnlineStream: Boolean,
     fitMode: PageFitMode,
     isRtl: Boolean,
     splitDoublePages: Boolean,
     tapZonesEnabled: Boolean,
     pagePaddingDp: Int,
     colorFilter: ColorFilter?,
+    getCachedBitmap: () -> Bitmap?,
     loadBitmap: suspend () -> Bitmap?,
     onZoomStateChange: (Boolean) -> Unit,
     onToggleHud: () -> Unit,
     onStepPage: (Int) -> Unit
 ) {
-    var rawBitmap by remember(pageIndex) { mutableStateOf<Bitmap?>(null) }
-    var isLoading by remember(pageIndex) { mutableStateOf(true) }
+    val cachedOnFirstFrame = remember(pageIndex) { getCachedBitmap() }
+    var rawBitmap by remember(pageIndex) { mutableStateOf(cachedOnFirstFrame) }
+    var isLoading by remember(pageIndex) { mutableStateOf(cachedOnFirstFrame == null) }
+    var showSpinner by remember(pageIndex) { mutableStateOf(cachedOnFirstFrame == null && isOnlineStream) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(pageIndex) {
+        val current = rawBitmap
+        if (current != null && !current.isRecycled) {
+            isLoading = false
+            showSpinner = false
+            return@LaunchedEffect
+        }
+        val freshCached = getCachedBitmap()
+        if (freshCached != null && !freshCached.isRecycled) {
+            rawBitmap = freshCached
+            isLoading = false
+            showSpinner = false
+            return@LaunchedEffect
+        }
         isLoading = true
+        val spinnerDelayJob = if (!isOnlineStream) {
+            launch {
+                delay(180L)
+                if (isLoading) showSpinner = true
+            }
+        } else {
+            showSpinner = true
+            null
+        }
         rawBitmap = loadBitmap()
+        spinnerDelayJob?.cancel()
         isLoading = false
+        showSpinner = false
     }
 
     val scaleAnim = remember(pageIndex) { Animatable(1f) }
@@ -1107,11 +1155,13 @@ private fun ZoomableComicPage(
                 }
             }
         } else if (isLoading) {
-            CircularProgressIndicator(
-                color = MaterialTheme.colorScheme.primary,
-                strokeWidth = 2.5.dp,
-                modifier = Modifier.size(36.dp)
-            )
+            if (showSpinner) {
+                CircularProgressIndicator(
+                    color = MaterialTheme.colorScheme.primary,
+                    strokeWidth = 2.5.dp,
+                    modifier = Modifier.size(36.dp)
+                )
+            }
         } else {
             Text(
                 text = "Página ${pageIndex + 1} indisponível",
@@ -1125,13 +1175,39 @@ private fun ZoomableComicPage(
 @Composable
 private fun WebtoonPageItem(
     pageIndex: Int,
+    isOnlineStream: Boolean,
     colorFilter: ColorFilter?,
+    getCachedBitmap: () -> Bitmap?,
     loadBitmap: suspend () -> Bitmap?
 ) {
-    var bitmap by remember(pageIndex) { mutableStateOf<Bitmap?>(null) }
+    val cachedOnFirstFrame = remember(pageIndex) { getCachedBitmap() }
+    var bitmap by remember(pageIndex) { mutableStateOf(cachedOnFirstFrame) }
+    var showSpinner by remember(pageIndex) { mutableStateOf(cachedOnFirstFrame == null && isOnlineStream) }
 
     LaunchedEffect(pageIndex) {
+        val current = bitmap
+        if (current != null && !current.isRecycled) {
+            showSpinner = false
+            return@LaunchedEffect
+        }
+        val freshCached = getCachedBitmap()
+        if (freshCached != null && !freshCached.isRecycled) {
+            bitmap = freshCached
+            showSpinner = false
+            return@LaunchedEffect
+        }
+        val spinnerDelayJob = if (!isOnlineStream) {
+            launch {
+                delay(180L)
+                if (bitmap == null) showSpinner = true
+            }
+        } else {
+            showSpinner = true
+            null
+        }
         bitmap = loadBitmap()
+        spinnerDelayJob?.cancel()
+        showSpinner = false
     }
 
     val loaded = bitmap
@@ -1155,11 +1231,13 @@ private fun WebtoonPageItem(
                 .background(Color(0xFF101218)),
             contentAlignment = Alignment.Center
         ) {
-            CircularProgressIndicator(
-                color = MaterialTheme.colorScheme.primary,
-                strokeWidth = 2.dp,
-                modifier = Modifier.size(28.dp)
-            )
+            if (showSpinner) {
+                CircularProgressIndicator(
+                    color = MaterialTheme.colorScheme.primary,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
         }
     }
 }

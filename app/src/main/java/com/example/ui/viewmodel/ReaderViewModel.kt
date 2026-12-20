@@ -22,6 +22,7 @@ import com.example.data.repository.TrailDiscoveryRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -92,9 +93,11 @@ class ReaderViewModel(
     private var activeOnlineIndex: OnlineStreamIndex? = null
     private var activeStreamRequest: OnlineStreamRequest? = null
     private var activeResolvedPageUrls: List<String>? = null
+    private var prefetchJob: Job? = null
 
     fun openComic(comicId: Long) {
         viewModelScope.launch {
+            prefetchJob?.cancel()
             _state.value = ReaderLoadState.Loading
             activeOnlineIndex = null
             activeStreamRequest = null
@@ -114,6 +117,18 @@ class ReaderViewModel(
                 val mode = ReadingMode.fromString(comic.readingMode)
                 val nextStep = trailRepository.findNextStepForComic(comic.id)
 
+                // Pre-decode the opening page into memory BEFORE emitting Ready so it appears on Frame 0 with zero loading spinner
+                if (indexed.pageEntries.isNotEmpty()) {
+                    runCatching {
+                        comicRepository.archiveEngine.loadPageBitmap(
+                            file = file,
+                            indexed = indexed,
+                            pageIndex = clampedPage,
+                            targetWidthPx = OFFLINE_PAGE_TARGET_WIDTH_PX
+                        )
+                    }
+                }
+
                 _state.value = ReaderLoadState.Ready(
                     title = comic.title,
                     formatLabel = comic.format,
@@ -126,6 +141,7 @@ class ReaderViewModel(
                     comic = comic.copy(totalPages = indexed.pageEntries.size),
                     nextTrailStep = nextStep
                 )
+                prefetchAround(clampedPage)
                 comicRepository.updateReadingProgress(comic.id, clampedPage, indexed.pageEntries.size)
                 if (!comic.isHidden) {
                     readerPreferences.setLastReadComicId(comic.id)
@@ -133,7 +149,6 @@ class ReaderViewModel(
                 if (indexed.pageEntries.isNotEmpty() && clampedPage >= indexed.pageEntries.size - 1) {
                     trailRepository.markLinkedComicAsRead(comic.id)
                 }
-                prefetchAround(clampedPage)
             } catch (t: Throwable) {
                 _state.value = ReaderLoadState.Error(
                     t.message ?: "Não foi possível abrir o arquivo CBR/CBZ/PDF/MOBI."
@@ -284,13 +299,29 @@ class ReaderViewModel(
                 val matRes = comicRepository.materializeCloudComicOnDemand(existingComicId)
                 matRes.onSuccess { mat ->
                     val refreshedComic = comicRepository.getComic(mat.primaryComicId)
+                    // Seamlessly switch active reader to the newly downloaded local file so further pages are instant offline
+                    val localFile = refreshedComic?.filePath?.takeIf { it.isNotBlank() }?.let { File(it) }
+                    val localIndexed = if (localFile != null && localFile.exists()) {
+                        runCatching { comicRepository.archiveEngine.indexArchive(localFile) }.getOrNull()
+                    } else null
+                    if (localFile != null && localIndexed != null && localIndexed.pageEntries.isNotEmpty()) {
+                        activeComicFile = localFile
+                        activeArchive = localIndexed
+                        activeOnlineIndex = null
+                    }
                     _state.update {
                         (it as? ReaderLoadState.Ready)?.copy(
+                            isOnlineStream = if (localIndexed != null) false else it.isOnlineStream,
+                            formatLabel = if (localIndexed != null && refreshedComic != null) refreshedComic.format else it.formatLabel,
                             isBackgroundDownloading = false,
                             canSaveOffline = false,
                             backgroundSavedMessage = mat.summary,
                             comic = refreshedComic ?: it.comic
                         ) ?: it
+                    }
+                    if (localIndexed != null) {
+                        val curPage = (_state.value as? ReaderLoadState.Ready)?.currentPage ?: 0
+                        prefetchAround(curPage)
                     }
                 }.onFailure { err ->
                     _state.update {
@@ -377,6 +408,7 @@ class ReaderViewModel(
      * cached stream buffers when auto-locking on app exit so nothing leaks.
      */
     fun clearActiveComicForPrivacy() {
+        prefetchJob?.cancel()
         flushCurrentProgress()
         activeComicFile = null
         activeArchive = null
@@ -384,6 +416,7 @@ class ReaderViewModel(
         activeStreamRequest = null
         activeResolvedPageUrls = null
         onlineStreamer.clearCache()
+        comicRepository.archiveEngine.closeActiveSession()
         comicRepository.archiveEngine.clearOnlineStreamCache()
         _state.value = ReaderLoadState.Loading
     }
@@ -505,11 +538,23 @@ class ReaderViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        prefetchJob?.cancel()
         onlineStreamer.clearCache()
+        comicRepository.archiveEngine.closeActiveSession()
         comicRepository.archiveEngine.clearOnlineStreamCache()
     }
 
-    suspend fun loadPageBitmap(pageIndex: Int, targetWidthPx: Int = 1440): Bitmap? {
+    /**
+     * Synchronous zero-latency memory cache lookup for offline pages so already-prefetched
+     * pages render immediately on Frame 0 with zero loading indicator.
+     */
+    fun getCachedPageBitmap(pageIndex: Int, targetWidthPx: Int = OFFLINE_PAGE_TARGET_WIDTH_PX): Bitmap? {
+        if (activeOnlineIndex != null) return null
+        val file = activeComicFile ?: return null
+        return comicRepository.archiveEngine.getCachedPageBitmap(file, pageIndex, targetWidthPx)
+    }
+
+    suspend fun loadPageBitmap(pageIndex: Int, targetWidthPx: Int = OFFLINE_PAGE_TARGET_WIDTH_PX): Bitmap? {
         return try {
             val online = activeOnlineIndex
             if (online != null) {
@@ -546,19 +591,35 @@ class ReaderViewModel(
     private fun prefetchAround(pageIndex: Int) {
         val ready = _state.value as? ReaderLoadState.Ready ?: return
         val total = ready.totalPages
+        if (total <= 1) return
         val lowBandwidth = readerSettings.value.lowBandwidthDownloadMode
-        val targets = if (lowBandwidth && ready.isOnlineStream) {
-            // Economy mode: cut background speculative page downloads by 66% without reducing image quality
-            listOf(pageIndex + 1)
+        val targets = if (ready.isOnlineStream) {
+            if (lowBandwidth) {
+                // Economy mode: cut background speculative page downloads without reducing image quality
+                listOf(pageIndex + 1)
+            } else {
+                listOf(pageIndex + 1, pageIndex + 2, pageIndex - 1)
+            }
         } else {
-            listOf(pageIndex + 1, pageIndex + 2, pageIndex - 1)
+            // Downloaded offline comic: pre-decode a generous sliding window using the EXACT UI cache key
+            listOf(pageIndex + 1, pageIndex + 2, pageIndex - 1, pageIndex + 3, pageIndex + 4, pageIndex - 2)
+        }.filter { it in 0 until total }
+
+        val targetWidth = if (ready.isOnlineStream) 1600 else OFFLINE_PAGE_TARGET_WIDTH_PX
+        prefetchJob?.cancel()
+        prefetchJob = viewModelScope.launch(Dispatchers.IO) {
+            for (idx in targets) {
+                if (getCachedPageBitmap(idx, targetWidth) != null) continue
+                runCatching { loadPageBitmap(idx, targetWidthPx = targetWidth) }
+            }
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            targets
-                .filter { it in 0 until total }
-                .forEach { idx ->
-                    runCatching { loadPageBitmap(idx, targetWidthPx = 1800) }
-                }
-        }
+    }
+
+    companion object {
+        /**
+         * Canonical high-resolution decode width shared by offline prefetching, single-page,
+         * fullscreen, and webtoon views so every prefetched offline page is a 100% cache hit.
+         */
+        const val OFFLINE_PAGE_TARGET_WIDTH_PX = 1600
     }
 }

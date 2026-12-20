@@ -73,13 +73,15 @@ class MainActivity : ComponentActivity() {
         incomingOpenComicId = extractNotificationOpenComicId(intent)
 
         val app = QuadriBoxApplication.getInstance(applicationContext)
-        DownloadNotificationHelper.ensureChannel(applicationContext)
+        runCatching { DownloadNotificationHelper.ensureChannel(applicationContext) }
 
         val comicRepository = app.comicRepository
         val discoveryRepository = app.discoveryRepository
         val trailRepository = app.trailRepository
         val readerPreferences = app.readerPreferences
-        val initialSnapshot = LastSectionSnapshotStore.readCachedOrLoad(applicationContext)
+        val initialSnapshot = runCatching {
+            LastSectionSnapshotStore.readCachedOrLoad(applicationContext)
+        }.getOrNull()
 
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -152,6 +154,7 @@ class MainActivity : ComponentActivity() {
 
             QuadriBoxTheme(darkTheme = settings.darkTheme) {
                 val signedInUser = currentUser
+                val currentLoadedSettings = loadedSettings
                 if (signedInUser == null) {
                     GoogleAuthScreen(
                         savedGithubRepo = settings.githubUpdateRepo,
@@ -162,7 +165,7 @@ class MainActivity : ComponentActivity() {
                             currentUser = FirebaseAuthHelper.currentUserOrNull(applicationContext)
                         }
                     )
-                } else if (loadedSettings != null) {
+                } else if (currentLoadedSettings != null) {
                     key(signedInUser.uid) {
                         QuadriBoxApp(
                             currentUser = signedInUser,
@@ -174,7 +177,7 @@ class MainActivity : ComponentActivity() {
                             discoverViewModel = discoverViewModel,
                             readerViewModel = readerViewModel,
                             readerPreferences = readerPreferences,
-                            initialTabRoute = loadedSettings!!.lastActiveTabRoute,
+                            initialTabRoute = currentLoadedSettings.lastActiveTabRoute,
                             darkTheme = settings.darkTheme,
                             androidExportFolderLabel = settings.androidExportFolderLabel,
                             savedGithubRepo = settings.githubUpdateRepo,

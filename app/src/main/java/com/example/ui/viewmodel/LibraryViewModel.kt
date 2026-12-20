@@ -25,6 +25,7 @@ import com.example.data.repository.WebSiteDownloadRequest
 import com.example.data.service.BackgroundImportService
 import com.example.data.service.BackgroundImportTask
 import com.example.ui.components.isLikelyBrokenDriveArchiveThumb
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
@@ -200,108 +201,6 @@ class LibraryViewModel(
 
     @Volatile
     private var hasRoomCatalogEmitted = false
-
-    init {
-        if (initialSnapshot == null) {
-            // Restore last saved shelf section (filter, sort, Pastas toggle, and opened folder path)
-            viewModelScope.launch {
-                runCatching {
-                    val saved = readerPreferences.settingsFlow.first()
-                    selectedFilter.value = LibraryFilter.entries.firstOrNull { it.name == saved.lastLibraryFilter }
-                        ?: LibraryFilter.ALL
-                    selectedSort.value = LibrarySort.entries.firstOrNull { it.name == saved.lastLibrarySort }
-                        ?: LibrarySort.RECENT
-                    groupBySeries.value = saved.lastLibraryGroupBySeries
-                    if (saved.lastLibraryFolderPath.isNotEmpty()) {
-                        currentFolderPath.value = saved.lastLibraryFolderPath
-                    }
-                }
-            }
-        }
-
-        // Silently persist a compact gzipped snapshot of the current shelf section & catalog for instant offline boot
-        if (appContext != null) {
-            viewModelScope.launch(Dispatchers.IO) {
-                var lastSavedSignature = ""
-                combine(
-                    uiState,
-                    readerPreferences.settingsFlow
-                        .map { Triple(it.lastActiveTabRoute, it.darkTheme, it.hasHiddenPassword) }
-                        .distinctUntilChanged()
-                ) { state, meta ->
-                    state to meta
-                }
-                    .debounce(700L)
-                    .collectLatest { (state, meta) ->
-                        if (!state.isLibraryLoaded || !hasRoomCatalogEmitted) return@collectLatest
-                        val signature = buildString {
-                            append(meta.first).append('|')
-                            append(meta.second).append('|')
-                            append(meta.third).append('|')
-                            append(state.filter.name).append('|')
-                            append(state.sort.name).append('|')
-                            append(state.groupBySeries).append('|')
-                            append(state.viewMode.name).append('|')
-                            append(state.currentFolderPath.joinToString("/")).append('|')
-                            append(state.allComics.size).append('|')
-                            append(state.offlineCount).append('|')
-                            append(state.continueReadingComic?.id ?: -1L).append('|')
-                            var acc = 17L
-                            for (c in state.allComics) {
-                                acc = acc * 31L + c.id
-                                acc = acc * 31L + c.currentPage
-                                acc = acc * 31L + (if (c.isDownloaded) 1 else 0)
-                                acc = acc * 31L + (c.coverPath?.hashCode() ?: 0)
-                                acc = acc * 31L + (c.thumbnailUrl?.hashCode() ?: 0)
-                                acc = acc * 31L + c.folderPath.hashCode()
-                            }
-                            append(acc)
-                        }
-                        if (signature == lastSavedSignature) return@collectLatest
-                        lastSavedSignature = signature
-                        val snapshot = LastSectionSnapshot(
-                            version = LastSectionSnapshot.SNAPSHOT_VERSION,
-                            savedAtMs = System.currentTimeMillis(),
-                            lastActiveTabRoute = meta.first,
-                            darkTheme = meta.second,
-                            libraryFilter = state.filter.name,
-                            librarySort = state.sort.name,
-                            groupBySeries = state.groupBySeries,
-                            viewMode = state.viewMode.name,
-                            folderPath = state.currentFolderPath,
-                            hasHiddenPassword = meta.third,
-                            continueReadingComicId = state.continueReadingComic?.id,
-                            comics = state.allComics.map { SnapshotComicItem.fromComicEntity(it) }
-                        )
-                        LastSectionSnapshotStore.writeAtomic(appContext, snapshot)
-                    }
-            }
-        }
-
-        // Quietly extract covers ONLY for locally downloaded offline comics missing a cover file.
-        // Never churn Room or spam progress banners for cloud-only items.
-        viewModelScope.launch {
-            comicRepository.allComicsFlow
-                .map { list ->
-                    list.count { comic ->
-                        !comic.isHidden &&
-                            !comic.isCloudOnly &&
-                            comic.coverPath.isNullOrBlank() &&
-                            comic.filePath.isNotBlank()
-                    }
-                }
-                .distinctUntilChanged()
-                .debounce(1_500L)
-                .flowOn(Dispatchers.Default)
-                .collectLatest { missingOfflineCount ->
-                    if (missingOfflineCount > 0) {
-                        runCatching {
-                            comicRepository.extractMissingOfflineCoversQuietly(maxPerPass = 12)
-                        }
-                    }
-                }
-        }
-    }
 
     private data class FolderNavState(
         val franchise: String?,
@@ -654,8 +553,124 @@ class LibraryViewModel(
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
-        initialValue = buildInitialUiState(initialSnapshot)
+        initialValue = runCatching { buildInitialUiState(initialSnapshot) }
+            .getOrElse { LibraryUiState(isLibraryLoaded = false) }
     )
+
+    // IMPORTANT: Keep init AFTER uiState & all flow properties so launched coroutines never observe uninitialized null flows.
+    init {
+        if (initialSnapshot == null) {
+            // Restore last saved shelf section (filter, sort, Pastas toggle, and opened folder path)
+            viewModelScope.launch {
+                runCatching {
+                    val saved = readerPreferences.settingsFlow.first()
+                    selectedFilter.value = LibraryFilter.entries.firstOrNull { it.name == saved.lastLibraryFilter }
+                        ?: LibraryFilter.ALL
+                    selectedSort.value = LibrarySort.entries.firstOrNull { it.name == saved.lastLibrarySort }
+                        ?: LibrarySort.RECENT
+                    groupBySeries.value = saved.lastLibraryGroupBySeries
+                    if (saved.lastLibraryFolderPath.isNotEmpty()) {
+                        currentFolderPath.value = saved.lastLibraryFolderPath
+                    }
+                }
+            }
+        }
+
+        // Silently persist a compact gzipped snapshot of the current shelf section & catalog for instant offline boot
+        if (appContext != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    var lastSavedSignature = ""
+                    combine(
+                        uiState,
+                        readerPreferences.settingsFlow
+                            .map { Triple(it.lastActiveTabRoute, it.darkTheme, it.hasHiddenPassword) }
+                            .distinctUntilChanged()
+                    ) { state, meta ->
+                        state to meta
+                    }
+                        .debounce(700L)
+                        .collectLatest { (state, meta) ->
+                            if (!state.isLibraryLoaded || !hasRoomCatalogEmitted) return@collectLatest
+                            val signature = buildString {
+                                append(meta.first).append('|')
+                                append(meta.second).append('|')
+                                append(meta.third).append('|')
+                                append(state.filter.name).append('|')
+                                append(state.sort.name).append('|')
+                                append(state.groupBySeries).append('|')
+                                append(state.viewMode.name).append('|')
+                                append(state.currentFolderPath.joinToString("/")).append('|')
+                                append(state.allComics.size).append('|')
+                                append(state.offlineCount).append('|')
+                                append(state.continueReadingComic?.id ?: -1L).append('|')
+                                var acc = 17L
+                                for (c in state.allComics) {
+                                    acc = acc * 31L + c.id
+                                    acc = acc * 31L + c.currentPage
+                                    acc = acc * 31L + (if (c.isDownloaded) 1 else 0)
+                                    acc = acc * 31L + (c.coverPath?.hashCode() ?: 0)
+                                    acc = acc * 31L + (c.thumbnailUrl?.hashCode() ?: 0)
+                                    acc = acc * 31L + c.folderPath.hashCode()
+                                }
+                                append(acc)
+                            }
+                            if (signature == lastSavedSignature) return@collectLatest
+                            lastSavedSignature = signature
+                            val snapshot = LastSectionSnapshot(
+                                version = LastSectionSnapshot.SNAPSHOT_VERSION,
+                                savedAtMs = System.currentTimeMillis(),
+                                lastActiveTabRoute = meta.first,
+                                darkTheme = meta.second,
+                                libraryFilter = state.filter.name,
+                                librarySort = state.sort.name,
+                                groupBySeries = state.groupBySeries,
+                                viewMode = state.viewMode.name,
+                                folderPath = state.currentFolderPath,
+                                hasHiddenPassword = meta.third,
+                                continueReadingComicId = state.continueReadingComic?.id,
+                                comics = state.allComics.map { SnapshotComicItem.fromComicEntity(it) }
+                            )
+                            LastSectionSnapshotStore.writeAtomic(appContext, snapshot)
+                        }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Snapshot persistence is best-effort and must never crash the app
+                }
+            }
+        }
+
+        // Quietly extract covers ONLY for locally downloaded offline comics missing a cover file.
+        // Never churn Room or spam progress banners for cloud-only items.
+        viewModelScope.launch {
+            try {
+                comicRepository.allComicsFlow
+                    .map { list ->
+                        list.count { comic ->
+                            !comic.isHidden &&
+                                !comic.isCloudOnly &&
+                                comic.coverPath.isNullOrBlank() &&
+                                comic.filePath.isNotBlank()
+                        }
+                    }
+                    .distinctUntilChanged()
+                    .debounce(1_500L)
+                    .flowOn(Dispatchers.Default)
+                    .collectLatest { missingOfflineCount ->
+                        if (missingOfflineCount > 0) {
+                            runCatching {
+                                comicRepository.extractMissingOfflineCoversQuietly(maxPerPass = 12)
+                            }
+                        }
+                    }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Best-effort offline cover extraction
+            }
+        }
+    }
 
     private fun buildFranchiseFolders(
         subfolders: List<ComicFolderGroup>,

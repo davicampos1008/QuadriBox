@@ -972,12 +972,12 @@ fun QuadriBoxApp(
     }
 }
 
-private fun isDeviceOnline(context: Context): Boolean {
+private fun isDeviceOnline(context: Context): Boolean = runCatching {
     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
     val network = cm.activeNetwork ?: return false
     val caps = cm.getNetworkCapabilities(network) ?: return false
-    return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-}
+    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+}.getOrDefault(true)
 
 private tailrec fun Context.findHostActivity(): Activity? = when (this) {
     is Activity -> this

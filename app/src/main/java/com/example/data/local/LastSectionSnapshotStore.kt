@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import android.content.Context
+import androidx.annotation.Keep
 import com.example.data.remote.NetworkModule
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -10,6 +11,7 @@ import java.io.OutputStream
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
+@Keep
 data class SnapshotComicItem(
     val id: Long,
     val title: String,
@@ -97,6 +99,7 @@ data class SnapshotComicItem(
     }
 }
 
+@Keep
 data class LastSectionSnapshot(
     val version: Int = SNAPSHOT_VERSION,
     val savedAtMs: Long = 0L,
@@ -136,38 +139,48 @@ object LastSectionSnapshotStore {
 
     fun readCachedOrLoad(context: Context): LastSectionSnapshot? {
         inMemorySnapshot?.let { return it }
-        val file = snapshotFile(context)
-        if (!file.exists() || file.length() <= 0L) return null
-        val loaded = runCatching {
-            file.inputStream().buffered().use { readSnapshotFromStream(it) }
-        }.getOrNull()
-        if (loaded != null) {
-            inMemorySnapshot = loaded
+        return try {
+            val file = snapshotFile(context)
+            if (!file.exists() || file.length() <= 0L) return null
+            val loaded = file.inputStream().buffered().use { readSnapshotFromStream(it) }
+            if (loaded != null) {
+                inMemorySnapshot = loaded
+            } else {
+                // Corrupt or obsolete snapshot file — remove so future boots stay clean
+                runCatching { file.delete() }
+            }
+            loaded
+        } catch (_: Throwable) {
+            runCatching { snapshotFile(context).delete() }
+            null
         }
-        return loaded
     }
 
     fun writeAtomic(context: Context, snapshot: LastSectionSnapshot) {
-        val normalized = snapshot.copy(
-            version = LastSectionSnapshot.SNAPSHOT_VERSION,
-            savedAtMs = if (snapshot.savedAtMs > 0L) snapshot.savedAtMs else System.currentTimeMillis()
-        )
-        inMemorySnapshot = normalized
-        val targetFile = snapshotFile(context)
-        val tmpFile = File(context.filesDir, "$SNAPSHOT_FILE_NAME.tmp")
-        runCatching {
-            tmpFile.outputStream().buffered().use { out ->
-                writeSnapshotToStream(normalized, out)
+        try {
+            val normalized = snapshot.copy(
+                version = LastSectionSnapshot.SNAPSHOT_VERSION,
+                savedAtMs = if (snapshot.savedAtMs > 0L) snapshot.savedAtMs else System.currentTimeMillis()
+            )
+            inMemorySnapshot = normalized
+            val targetFile = snapshotFile(context)
+            val tmpFile = File(context.filesDir, "$SNAPSHOT_FILE_NAME.tmp")
+            try {
+                tmpFile.outputStream().buffered().use { out ->
+                    writeSnapshotToStream(normalized, out)
+                }
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
+                if (!tmpFile.renameTo(targetFile)) {
+                    tmpFile.copyTo(targetFile, overwrite = true)
+                    tmpFile.delete()
+                }
+            } catch (_: Throwable) {
+                runCatching { tmpFile.delete() }
             }
-            if (targetFile.exists()) {
-                targetFile.delete()
-            }
-            if (!tmpFile.renameTo(targetFile)) {
-                tmpFile.copyTo(targetFile, overwrite = true)
-                tmpFile.delete()
-            }
-        }.onFailure {
-            runCatching { tmpFile.delete() }
+        } catch (_: Throwable) {
+            // Snapshot persistence is strictly best-effort
         }
     }
 

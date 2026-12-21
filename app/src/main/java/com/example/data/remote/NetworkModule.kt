@@ -17,10 +17,16 @@ object NetworkModule {
     }
 
     val okHttpClient: OkHttpClient by lazy {
+        val dispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 48
+            maxRequestsPerHost = 16
+        }
         OkHttpClient.Builder()
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .dispatcher(dispatcher)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .followRedirects(true)
             .followSslRedirects(true)
             .addInterceptor { chain ->
@@ -34,6 +40,26 @@ object NetworkModule {
                 }
                 chain.proceed(request)
             }
+            .build()
+    }
+
+    /**
+     * Dedicated OkHttpClient with an isolated Dispatcher for comic file downloads so browsing
+     * covers/thumbnails or Drive API cataloging can NEVER starve or stall active downloads.
+     */
+    val downloadOkHttpClient: OkHttpClient by lazy {
+        val dispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 8
+        }
+        OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(45, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .build()
     }
 

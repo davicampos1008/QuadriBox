@@ -1350,4 +1350,21 @@ class ExampleUnitTest {
         assertTrue(adultQuery.contains("lesbian", ignoreCase = true))
         assertTrue(adultQuery.contains("tufos", ignoreCase = true))
     }
+
+    @Test
+    fun hiddenVaultGuard_neverRevealsLockedComicOnStaleCloudSync() {
+        val guard = com.example.data.local.HiddenVaultGuard
+        // Locally locked item MUST stay hidden even if Firestore sends stale hidden=false or null
+        assertTrue(guard.resolveMergedHiddenState(lockedLocally = true, explicitlyUnhiddenRecently = false, localIsHidden = false, cloudHidden = false))
+        assertTrue(guard.resolveMergedHiddenState(lockedLocally = true, explicitlyUnhiddenRecently = false, localIsHidden = true, cloudHidden = null))
+        // Pre-existing hidden Room row MUST stay hidden when stale cloud says false/null
+        assertTrue(guard.resolveMergedHiddenState(lockedLocally = false, explicitlyUnhiddenRecently = false, localIsHidden = true, cloudHidden = false))
+        assertTrue(guard.resolveMergedHiddenState(lockedLocally = false, explicitlyUnhiddenRecently = false, localIsHidden = true, cloudHidden = null))
+        // Explicit user unhide from inside the vault MUST unhide even if stale cloud still says true
+        assertFalse(guard.resolveMergedHiddenState(lockedLocally = false, explicitlyUnhiddenRecently = true, localIsHidden = true, cloudHidden = true))
+        // Cross-device lock (cloudHidden=true) locks a previously visible local comic
+        assertTrue(guard.resolveMergedHiddenState(lockedLocally = false, explicitlyUnhiddenRecently = false, localIsHidden = false, cloudHidden = true))
+        // Normal visible comic stays visible
+        assertFalse(guard.resolveMergedHiddenState(lockedLocally = false, explicitlyUnhiddenRecently = false, localIsHidden = false, cloudHidden = false))
+    }
 }

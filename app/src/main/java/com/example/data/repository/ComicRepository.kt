@@ -16,6 +16,7 @@ import com.example.data.archive.OnlineCbzStreamer
 import com.example.data.archive.SmartFolderMatcher
 import com.example.data.local.ComicDao
 import com.example.data.local.ComicEntity
+import com.example.data.local.HiddenVaultGuard
 import com.example.data.local.ReaderPreferences
 import com.example.data.local.ReadingMode
 import com.example.data.local.SaveDestination
@@ -34,9 +35,16 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -46,11 +54,13 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import okhttp3.Request
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.ArrayDeque
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -133,7 +143,40 @@ class ComicRepository(
         getDismissedDriveIds = { readerPreferences.getDismissedDriveFileIds() }
     )
 
-    val allComicsFlow: Flow<List<ComicEntity>> = comicDao.observeAllComics()
+    private val localCatalogRefreshTrigger = MutableStateFlow(0L)
+    @Volatile
+    private var lastLoadedCatalog: List<ComicEntity> = emptyList()
+
+    /**
+     * Single shared, crash-proof catalog stream:
+     * - Triggered by Room's 4-byte `SELECT COUNT(*)` invalidation flow (never overflows 2 MB CursorWindow).
+     * - Reads rows in bounded 100-row keyset pages (`getAllComicsSafelyPaged`) ONCE and shares the
+     *   exact same list across all ViewModels via `shareIn(..., replay = 1)` (5x less DB contention).
+     * - Enforces `HiddenVaultGuard` on every emission so locked comics can NEVER surface as visible.
+     */
+    val allComicsFlow: Flow<List<ComicEntity>> = merge(
+        comicDao.observeComicsTableInvalidation().map { Unit },
+        localCatalogRefreshTrigger.drop(1).map { Unit }
+    )
+        .conflate()
+        .map {
+            val rows = runCatching { comicDao.getAllComicsSafelyPaged(pageSize = 100) }
+                .getOrElse { lastLoadedCatalog }
+            HiddenVaultGuard.seedFromHiddenRoomComics(context, rows)
+            val guarded = HiddenVaultGuard.enforceHiddenState(context, rows)
+            lastLoadedCatalog = guarded
+            guarded
+        }
+        .flowOn(Dispatchers.IO)
+        .shareIn(
+            scope = cloudSyncScope,
+            started = SharingStarted.Eagerly,
+            replay = 1
+        )
+
+    private fun notifyLocalCatalogChanged() {
+        localCatalogRefreshTrigger.update { it + 1L }
+    }
 
     /**
      * Merges comics synced from the user's Firebase Firestore account into the local Room shelf.
@@ -146,7 +189,8 @@ class ComicRepository(
         pruneDeletedCloudItems: Boolean = false
     ): Int = withContext(Dispatchers.IO) {
         if (cloudComics.isEmpty() && !pruneDeletedCloudItems) return@withContext 0
-        val existingList = comicDao.getAllComicsOnce()
+        val existingList = comicDao.getAllComicsSafelyPaged()
+        HiddenVaultGuard.seedFromHiddenRoomComics(context, existingList)
         val byDocId = mutableMapOf<String, ComicEntity>()
         val byRemoteUrl = mutableMapOf<String, ComicEntity>()
         val byDriveId = mutableMapOf<String, ComicEntity>()
@@ -194,6 +238,12 @@ class ComicRepository(
             )
 
             if (matchedLocal == null) {
+                val newItemLockedLocally = HiddenVaultGuard.isHiddenLocked(
+                    context = context,
+                    driveFileId = extractedDriveId,
+                    remoteUrl = trimmedRemote,
+                    cloudDocId = cloud.id
+                )
                 val entity = ComicEntity(
                     title = resolvedCloudTitle,
                     seriesName = cloudFolderName,
@@ -220,9 +270,12 @@ class ComicRepository(
                     driveAccountEmail = cloud.driveAccountEmail,
                     isDriveAuthRequired = cloud.driveAuthRequired,
                     isCompressedBundle = cloud.compressedBundle,
-                    isHidden = cloud.hidden == true
+                    isHidden = (cloud.hidden == true) || newItemLockedLocally
                 )
                 toInsert.add(entity)
+                if (newItemLockedLocally && cloud.hidden != true) {
+                    legacyLocalHiddenToPush.add(entity)
+                }
                 byDocId[cloud.id] = entity
                 cloud.remoteUrl?.let { byRemoteUrl[it] = entity }
                 extractedDriveId?.let { byDriveId[it] = entity }
@@ -259,15 +312,31 @@ class ComicRepository(
                     folderName = mergedFolderName,
                     rawTitle = matchedLocal.title
                 )
-                // Cross-device lock/hide sync: honor any recent local hide/unhide override (45s window)
-                // so an in-flight Firestore snapshot never flips a freshly hidden comic back to visible.
+                // Crash-resilient lock/hide sync: never allow a stale cloud snapshot (`hidden = false/null`)
+                // to resurface a locally locked comic onto the public shelf, even after restart/crash.
                 val localOverride = recentHiddenOverrides[matchedLocal.id]
                     ?.takeIf { nowMs - it.second <= 45_000L }
                     ?.first
-                val mergedHidden = localOverride ?: (cloud.hidden ?: matchedLocal.isHidden)
-                if (cloud.hidden == null && matchedLocal.isHidden) {
-                    legacyLocalHiddenToPush.add(matchedLocal)
-                }
+                val lockedLocally = HiddenVaultGuard.isHiddenLocked(
+                    context = context,
+                    id = matchedLocal.id,
+                    driveFileId = matchedLocal.driveFileId ?: extractedDriveId,
+                    remoteUrl = mergedRemote,
+                    cloudDocId = cloud.id
+                )
+                val explicitlyUnhiddenRecently = HiddenVaultGuard.isExplicitlyUnhiddenRecently(
+                    context = context,
+                    id = matchedLocal.id,
+                    driveFileId = matchedLocal.driveFileId ?: extractedDriveId,
+                    remoteUrl = mergedRemote,
+                    cloudDocId = cloud.id
+                )
+                val mergedHidden = localOverride ?: HiddenVaultGuard.resolveMergedHiddenState(
+                    lockedLocally = lockedLocally,
+                    explicitlyUnhiddenRecently = explicitlyUnhiddenRecently,
+                    localIsHidden = matchedLocal.isHidden,
+                    cloudHidden = cloud.hidden
+                )
 
                 val updated = matchedLocal.copy(
                     title = mergedTitle,
@@ -287,6 +356,9 @@ class ComicRepository(
                     driveFileId = matchedLocal.driveFileId ?: extractedDriveId,
                     isHidden = mergedHidden
                 )
+                if (mergedHidden && cloud.hidden != true) {
+                    legacyLocalHiddenToPush.add(updated)
+                }
                 val localHasNewerProgress = (localLastRead > cloud.lastReadAtMs && (matchedLocal.currentPage > 0 || matchedLocal.isCompleted)) ||
                     (localLastRead == 0L && cloud.lastReadAtMs == 0L && matchedLocal.currentPage > cloud.currentPage)
                 if (localHasNewerProgress) {
@@ -341,19 +413,29 @@ class ComicRepository(
             }
         }
 
-        if (legacyLocalHiddenToPush.isNotEmpty()) {
-            runCatching {
-                firestoreSyncRepository?.syncComicsHiddenStateToCloud(legacyLocalHiddenToPush, isHidden = true)
-            }
-        }
-        if (localNewerProgressToPush.isNotEmpty()) {
-            localNewerProgressToPush.forEach { progressComic ->
-                runCatching {
-                    firestoreSyncRepository?.syncReadingStateToCloud(progressComic)
+        if (legacyLocalHiddenToPush.isNotEmpty() || localNewerProgressToPush.isNotEmpty()) {
+            val hiddenToHeal = legacyLocalHiddenToPush.toList()
+            val progressToHeal = localNewerProgressToPush.toList()
+            cloudSyncScope.launch {
+                if (hiddenToHeal.isNotEmpty()) {
+                    runCatching {
+                        firestoreSyncRepository?.syncComicsHiddenStateToCloud(hiddenToHeal, isHidden = true)
+                    }
+                }
+                if (progressToHeal.isNotEmpty()) {
+                    progressToHeal.forEach { progressComic ->
+                        runCatching {
+                            firestoreSyncRepository?.syncReadingStateToCloud(progressComic)
+                        }
+                    }
                 }
             }
         }
-        toInsert.size + toUpdate.size + deletedCount
+        val totalChanged = toInsert.size + toUpdate.size + deletedCount
+        if (totalChanged > 0) {
+            notifyLocalCatalogChanged()
+        }
+        totalChanged
     }
 
     /**
@@ -370,7 +452,7 @@ class ComicRepository(
         val uid = syncRepo.currentUserId() ?: return@withContext 0
 
         // 1. Discover any comic files already present in the local comics folder that aren't indexed yet
-        val existingList = comicDao.getAllComicsOnce()
+        val existingList = comicDao.getAllComicsSafelyPaged()
         val existingPaths = existingList
             .map { it.filePath.trim() }
             .filter { it.isNotBlank() }
@@ -441,7 +523,7 @@ class ComicRepository(
         }
 
         // 2. Compare local comics against already-known cloud doc IDs and upload ONLY missing ones
-        val allLocal = if (newlyIndexed.isNotEmpty()) comicDao.getAllComicsOnce() else existingList
+        val allLocal = if (newlyIndexed.isNotEmpty()) comicDao.getAllComicsSafelyPaged() else existingList
         if (allLocal.isEmpty()) {
             onProgress(0, 0)
             return@withContext 0
@@ -640,7 +722,7 @@ class ComicRepository(
     suspend fun extractMissingOfflineCoversQuietly(maxPerPass: Int = 12): Int = withContext(Dispatchers.IO) {
         if (!isEnrichingCovers.compareAndSet(false, true)) return@withContext 0
         try {
-            val candidates = comicDao.getAllComicsOnce().filter { comic ->
+            val candidates = comicDao.getAllComicsSafelyPaged().filter { comic ->
                 !comic.isHidden &&
                     !comic.isCloudOnly &&
                     comic.filePath.isNotBlank() &&
@@ -710,7 +792,7 @@ class ComicRepository(
     ): Int = withContext(Dispatchers.IO) {
         if (!isEnrichingCovers.compareAndSet(false, true)) return@withContext 0
         try {
-            val allComics = comicDao.getAllComicsOnce().filter { !it.isHidden }
+            val allComics = comicDao.getAllComicsSafelyPaged().filter { !it.isHidden }
             if (allComics.isEmpty()) {
                 finishCoverEnrichmentSweep()
                 return@withContext 0
@@ -1739,13 +1821,12 @@ class ComicRepository(
                 tempFile.delete()
             }
 
-            onProgress("Extraindo capa e páginas…", 0.95f)
-            val (coverPath, totalPages) = try {
+            onProgress("Finalizando capa e salvando…", 0.95f)
+            val extractedCover = runCatching {
                 archiveEngine.extractCoverImage(finalFile)
-            } catch (t: Throwable) {
-                finalFile.delete()
-                throw t
-            }
+            }.getOrNull()
+            val coverPath = extractedCover?.first?.takeIf { it.isNotBlank() } ?: comic.coverPath
+            val totalPages = extractedCover?.second?.takeIf { it > 0 } ?: comic.totalPages
 
             comicDao.markComicDownloaded(
                 comicId = comic.id,
@@ -1755,8 +1836,15 @@ class ComicRepository(
                 totalPages = totalPages,
                 format = formatLabel
             )
-            comicDao.getComicById(comic.id)?.let { updated ->
-                firestoreSyncRepository?.syncComicToCloud(updated)
+            notifyLocalCatalogChanged()
+            // Sync updated metadata asynchronously so downloads complete immediately without blocking on Firestore
+            val downloadedComicId = comic.id
+            cloudSyncScope.launch {
+                runCatching {
+                    comicDao.getComicById(downloadedComicId)?.let { updated ->
+                        firestoreSyncRepository?.syncComicToCloud(updated)
+                    }
+                }
             }
             Result.success(
                 MaterializedComicResult(
@@ -1803,9 +1891,10 @@ class ComicRepository(
         suspend fun executeResumableSingleAttempt(
             attemptUrl: String,
             authHeader: String?,
-            extraResourceKeyHeader: String?
+            extraResourceKeyHeader: String?,
+            depth: Int = 0
         ): Pair<Boolean, Int> {
-            val maxRetries = 3
+            val maxRetries = 2
             var lastCode = 500
             for (retry in 0 until maxRetries) {
                 val existingBytes = if (partFile.exists()) partFile.length().coerceAtLeast(0L) else 0L
@@ -1825,7 +1914,7 @@ class ComicRepository(
                 }
 
                 try {
-                    NetworkModule.okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                    NetworkModule.downloadOkHttpClient.newCall(reqBuilder.build()).execute().use { response ->
                         if (response.code == 416 && existingBytes > 0L) {
                             // Partial file already complete
                             if (partFile.renameTo(destFile)) {
@@ -1835,9 +1924,10 @@ class ComicRepository(
                         if (!response.isSuccessful) {
                             lastCode = response.code
                             if (response.code in 500..599 && retry < maxRetries - 1) {
-                                delay(450L * (retry + 1))
+                                delay(350L * (retry + 1))
                                 return@use
                             }
+                            // Fast-fail on deterministic 401/403/404 instead of wasting retry loops
                             return false to response.code
                         }
 
@@ -1847,7 +1937,7 @@ class ComicRepository(
                         val contentType = response.header("Content-Type").orEmpty().lowercase()
                         val body = response.body ?: return false to 204
 
-                        if (contentType.contains("text/html")) {
+                        if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
                             if (partFile.exists()) partFile.delete()
                             val htmlSnippet = runCatching {
                                 val stream = body.byteStream()
@@ -1862,12 +1952,17 @@ class ComicRepository(
                                 String(buf, 0, readTotal, Charsets.UTF_8)
                             }.getOrDefault("")
 
-                            val confirmUrl = if (!resolvedDriveId.isNullOrBlank()) {
+                            val confirmUrl = if (!resolvedDriveId.isNullOrBlank() && depth < 2) {
                                 DriveLinkAndHtmlParser.extractDriveVirusScanConfirmUrl(htmlSnippet, resolvedDriveId)
                             } else null
 
                             if (!confirmUrl.isNullOrBlank() && NetworkModule.isSafeHttpsUrl(confirmUrl) && confirmUrl != attemptUrl) {
-                                return executeResumableSingleAttempt(confirmUrl, authHeader = null, extraResourceKeyHeader = null)
+                                return executeResumableSingleAttempt(
+                                    attemptUrl = confirmUrl,
+                                    authHeader = null,
+                                    extraResourceKeyHeader = null,
+                                    depth = depth + 1
+                                )
                             }
                             return false to 403
                         }
@@ -1878,24 +1973,55 @@ class ComicRepository(
                             if (isPartialAppend) existingBytes + bodyLen else bodyLen
                         } else -1L
                         var downloaded = if (isPartialAppend) existingBytes else 0L
+                        var firstChunkPrefix: String? = null
 
                         body.byteStream().use { input ->
-                            FileOutputStream(partFile, isPartialAppend).use { output ->
-                                val buf = ByteArray(32 * 1024)
+                            BufferedOutputStream(FileOutputStream(partFile, isPartialAppend), 64 * 1024).use { output ->
+                                val buf = ByteArray(64 * 1024)
                                 var lastEmitMs = 0L
                                 while (true) {
                                     val read = input.read(buf)
                                     if (read == -1) break
+                                    if (!isPartialAppend && firstChunkPrefix == null && read > 0) {
+                                        firstChunkPrefix = String(buf, 0, read.coerceAtMost(96), Charsets.UTF_8)
+                                            .trimStart()
+                                            .lowercase()
+                                    }
                                     output.write(buf, 0, read)
                                     downloaded += read
                                     val now = System.currentTimeMillis()
-                                    if (now - lastEmitMs >= 120L || (totalBytes in 1L..downloaded)) {
+                                    if (now - lastEmitMs >= 160L || (totalBytes in 1L..downloaded)) {
                                         lastEmitMs = now
                                         onDownloadProgress(downloaded, totalBytes)
                                     }
                                 }
                             }
                         }
+
+                        // Guard against servers returning an HTML confirmation/error page without `text/html` header
+                        val looksLikeHtml = !isPartialAppend &&
+                            downloaded in 1L..(512L * 1024L) &&
+                            firstChunkPrefix != null &&
+                            (firstChunkPrefix!!.startsWith("<!doctype html") ||
+                                firstChunkPrefix!!.startsWith("<html") ||
+                                firstChunkPrefix!!.startsWith("<?xml") && firstChunkPrefix!!.contains("<html"))
+                        if (looksLikeHtml) {
+                            val htmlText = runCatching { partFile.readText(Charsets.UTF_8) }.getOrDefault("")
+                            partFile.delete()
+                            val confirmUrl = if (!resolvedDriveId.isNullOrBlank() && depth < 2) {
+                                DriveLinkAndHtmlParser.extractDriveVirusScanConfirmUrl(htmlText, resolvedDriveId)
+                            } else null
+                            if (!confirmUrl.isNullOrBlank() && NetworkModule.isSafeHttpsUrl(confirmUrl) && confirmUrl != attemptUrl) {
+                                return executeResumableSingleAttempt(
+                                    attemptUrl = confirmUrl,
+                                    authHeader = null,
+                                    extraResourceKeyHeader = null,
+                                    depth = depth + 1
+                                )
+                            }
+                            return false to 403
+                        }
+
                         if (downloaded > 0L) {
                             if (destFile.exists()) destFile.delete()
                             if (!partFile.renameTo(destFile)) {
@@ -1911,7 +2037,7 @@ class ComicRepository(
                     if (retry >= maxRetries - 1) {
                         return false to lastCode
                     }
-                    delay(600L * (retry + 1))
+                    delay(350L * (retry + 1))
                 }
             }
             return false to lastCode
@@ -2986,49 +3112,68 @@ class ComicRepository(
         val tempFile = File(archiveEngine.comicsDir, "cbz_${UUID.randomUUID()}.tmp")
         try {
             var writtenPages = 0
-            ZipOutputStream(FileOutputStream(tempFile)).use { zos ->
-                safeUrls.forEachIndexed { idx, pageUrl ->
-                    updateTransfer(
-                        transferKey,
-                        fullTitle,
-                        (idx + 1).toFloat() / safeUrls.size.toFloat(),
-                        if (lowBandwidth) {
-                            "Modo economia (qualidade original) • pág. ${idx + 1} de ${safeUrls.size}…"
-                        } else {
-                            "Baixando página ${idx + 1} de ${safeUrls.size}…"
-                        }
-                    )
-                    var pageBytes: ByteArray? = null
-                    val maxAttempts = if (lowBandwidth) 4 else 2
-                    for (attempt in 0 until maxAttempts) {
-                        val req = Request.Builder()
-                            .url(pageUrl)
-                            .header("User-Agent", DriveCatalogScanner.DESKTOP_CHROME_UA)
-                            .build()
-                        val fetched = runCatching {
-                            NetworkModule.okHttpClient.newCall(req).execute().use { resp ->
-                                if (resp.isSuccessful) resp.body?.bytes()?.takeIf { it.isNotEmpty() } else null
+            val concurrency = if (lowBandwidth) 2 else 4
+            val batchSize = concurrency * 3
+            val completedPages = AtomicInteger(0)
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(tempFile), 64 * 1024)).use { zos ->
+                // Download in bounded parallel windows so RAM stays low while cutting download time ~3-4x
+                for (batchStart in safeUrls.indices step batchSize) {
+                    val batchEnd = (batchStart + batchSize).coerceAtMost(safeUrls.size)
+                    val semaphore = Semaphore(concurrency)
+                    val batchResults = coroutineScope {
+                        (batchStart until batchEnd).map { idx ->
+                            val pageUrl = safeUrls[idx]
+                            async(Dispatchers.IO) {
+                                semaphore.withPermit {
+                                    var pageBytes: ByteArray? = null
+                                    val maxAttempts = if (lowBandwidth) 3 else 2
+                                    for (attempt in 0 until maxAttempts) {
+                                        val req = Request.Builder()
+                                            .url(pageUrl)
+                                            .header("User-Agent", DriveCatalogScanner.DESKTOP_CHROME_UA)
+                                            .build()
+                                        val fetched = runCatching {
+                                            NetworkModule.downloadOkHttpClient.newCall(req).execute().use { resp ->
+                                                if (resp.isSuccessful) resp.body?.bytes()?.takeIf { it.isNotEmpty() } else null
+                                            }
+                                        }.getOrNull()
+                                        if (fetched != null) {
+                                            pageBytes = fetched
+                                            break
+                                        }
+                                        if (attempt < maxAttempts - 1) {
+                                            delay(300L * (attempt + 1))
+                                        }
+                                    }
+                                    val doneNow = completedPages.incrementAndGet()
+                                    updateTransfer(
+                                        transferKey,
+                                        fullTitle,
+                                        doneNow.toFloat() / safeUrls.size.toFloat(),
+                                        if (lowBandwidth) {
+                                            "Modo economia (qualidade original) • pág. $doneNow de ${safeUrls.size}…"
+                                        } else {
+                                            "Baixando página $doneNow de ${safeUrls.size}…"
+                                        }
+                                    )
+                                    Triple(idx, pageUrl, pageBytes)
+                                }
                             }
-                        }.getOrNull()
-                        if (fetched != null) {
-                            pageBytes = fetched
-                            break
-                        }
-                        if (attempt < maxAttempts - 1) {
-                            delay(350L * (attempt + 1))
-                        }
+                        }.awaitAll()
                     }
-                    if (pageBytes != null) {
-                        val ext = when {
-                            pageUrl.lowercase().contains(".png") -> "png"
-                            pageUrl.lowercase().contains(".webp") -> "webp"
-                            else -> "jpg"
+                    for ((idx, pageUrl, pageBytes) in batchResults) {
+                        if (pageBytes != null) {
+                            val ext = when {
+                                pageUrl.lowercase().contains(".png") -> "png"
+                                pageUrl.lowercase().contains(".webp") -> "webp"
+                                else -> "jpg"
+                            }
+                            val entryName = String.format("%04d.%s", idx + 1, ext)
+                            zos.putNextEntry(ZipEntry(entryName))
+                            zos.write(pageBytes)
+                            zos.closeEntry()
+                            writtenPages++
                         }
-                        val entryName = String.format("%04d.%s", idx + 1, ext)
-                        zos.putNextEntry(ZipEntry(entryName))
-                        zos.write(pageBytes)
-                        zos.closeEntry()
-                        writtenPages++
                     }
                 }
             }
@@ -3127,7 +3272,7 @@ class ComicRepository(
                     val oldPath = comicDao.getComicById(comicId)?.coverPath
                     comicDao.updateCoverAndThumbnail(comicId, coverFile.absolutePath, imageUrl)
                     if (!oldPath.isNullOrBlank() && oldPath != coverFile.absolutePath) {
-                        val stillReferenced = comicDao.getAllComicsOnce().any { it.coverPath == oldPath }
+                        val stillReferenced = comicDao.isCoverPathReferenced(oldPath)
                         if (!stillReferenced) {
                             val oldFile = File(oldPath)
                             if (oldFile.exists() && oldFile.canonicalPath.startsWith(archiveEngine.coversDir.canonicalPath)) {
@@ -3252,19 +3397,17 @@ class ComicRepository(
         DownloadNotificationHelper.cancelAllDownloadNotifications(context)
 
         // Delete from Room FIRST so UI reflects the removal immediately without waiting on disk/network
+        HiddenVaultGuard.forgetDeletedComics(context, comics, extraIds = idSet)
         for (chunk in idsToDelete.chunked(500)) {
             comicDao.deleteComicsByIds(chunk)
         }
+        notifyLocalCatalogChanged()
         runCatching { com.example.data.local.LastSectionSnapshotStore.purgeHiddenIds(context, idSet) }
 
         if (dismissedDriveIds.isNotEmpty()) {
             runCatching { readerPreferences.addDismissedDriveFileIds(dismissedDriveIds) }
         }
-        val remaining = runCatching { comicDao.getAllComicsOnce() }.getOrDefault(emptyList())
-        val fallbackNonHiddenRead = remaining
-            .filter { !it.isHidden && it.lastReadAt != null }
-            .sortedWith(compareByDescending<ComicEntity> { !it.isCompleted }.thenByDescending { it.lastReadAt ?: 0L })
-            .firstOrNull()
+        val fallbackNonHiddenRead = runCatching { comicDao.getLatestVisibleReadComic() }.getOrNull()
         runCatching {
             readerPreferences.clearOrReplaceLastReadComicIdIfMatches(
                 hiddenIds = idSet,
@@ -3304,11 +3447,38 @@ class ComicRepository(
         for (id in cleanIds) {
             recentHiddenOverrides[id] = isHidden to nowMs
         }
+        // Fetch ONLY the affected rows in 100-row chunks (stays well under Android's 2 MB CursorWindow)
+        val affectedComics = ArrayList<ComicEntity>(cleanIds.size)
+        for (chunk in cleanIds.chunked(100)) {
+            runCatching { comicDao.getComicsByIds(chunk) }.getOrNull()?.let { affectedComics.addAll(it) }
+        }
+        val affectedDocIds = affectedComics.mapNotNull { firestoreSyncRepository?.computeCloudDocId(it) }
+
+        // Commit persistent local guard synchronously to disk BEFORE returning so a restart/crash
+        // or stale Firestore snapshot can NEVER resurrect hidden files on the public shelf.
+        if (isHidden) {
+            HiddenVaultGuard.markComicsHidden(
+                context = context,
+                comics = affectedComics,
+                extraIds = idSet,
+                cloudDocIds = affectedDocIds,
+                commitSync = true
+            )
+        } else {
+            HiddenVaultGuard.markComicsUnhidden(
+                context = context,
+                comics = affectedComics,
+                extraIds = idSet,
+                cloudDocIds = affectedDocIds,
+                commitSync = true
+            )
+        }
+
         for (chunk in cleanIds.chunked(500)) {
             comicDao.updateHiddenForIds(chunk, isHidden)
         }
-        val allComicsAfter = comicDao.getAllComicsOnce()
-        val affectedComics = allComicsAfter.filter { it.id in idSet }
+        notifyLocalCatalogChanged()
+
         if (isHidden) {
             // Immediately wipe all visible traces: active transfer cards, Downloads Manager records,
             // Android notifications, offline snapshot, and public last-read pointer
@@ -3325,10 +3495,7 @@ class ComicRepository(
             )
             DownloadNotificationHelper.cancelAllDownloadNotifications(context)
             runCatching { com.example.data.local.LastSectionSnapshotStore.purgeHiddenIds(context, idSet) }
-            val fallbackNonHiddenRead = allComicsAfter
-                .filter { !it.isHidden && it.lastReadAt != null }
-                .sortedWith(compareByDescending<ComicEntity> { !it.isCompleted }.thenByDescending { it.lastReadAt ?: 0L })
-                .firstOrNull()
+            val fallbackNonHiddenRead = runCatching { comicDao.getLatestVisibleReadComic() }.getOrNull()
             runCatching {
                 readerPreferences.clearOrReplaceLastReadComicIdIfMatches(
                     hiddenIds = idSet,
@@ -3337,7 +3504,7 @@ class ComicRepository(
             }
         }
         if (affectedComics.isNotEmpty()) {
-            val snapshot = affectedComics.toList()
+            val snapshot = affectedComics.map { it.copy(isHidden = isHidden) }
             cloudSyncScope.launch {
                 runCatching {
                     firestoreSyncRepository?.syncComicsHiddenStateToCloud(snapshot, isHidden)

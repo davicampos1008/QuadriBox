@@ -91,6 +91,7 @@ abstract class QuadriBoxDatabase : RoomDatabase() {
                     QuadriBoxDatabase::class.java,
                     "quadribox_offline.db"
                 )
+                    .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                     .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { instance = it }

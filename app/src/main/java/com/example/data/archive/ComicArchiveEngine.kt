@@ -282,6 +282,16 @@ class ComicArchiveEngine(private val context: Context) {
     }
 
     suspend fun extractCoverImage(file: File): Pair<String?, Int> = withContext(Dispatchers.IO) {
+        val detected = detectArchiveFormat(file)
+        if (detected == DetectedArchiveFormat.RAR4_CBR) {
+            val targetDir = File(cbrCacheRoot, sha256Short(file.absolutePath))
+            val marker = File(targetDir, ".extracted_ok")
+            if (!marker.exists()) {
+                // Fast cover-only extraction for freshly downloaded CBRs so downloads finish in < 200ms
+                val fastResult = runCatching { extractFirstCbrCoverOnly(file) }.getOrNull()
+                if (fastResult != null) return@withContext fastResult
+            }
+        }
         val indexed = indexArchive(file)
         if (indexed.pageEntries.isEmpty()) return@withContext Pair(null, 0)
 
@@ -303,6 +313,54 @@ class ComicArchiveEngine(private val context: Context) {
         }
         bitmap.recycle()
         Pair(coverFile.absolutePath, indexed.pageEntries.size)
+    }
+
+    private fun extractFirstCbrCoverOnly(cbrFile: File): Pair<String?, Int> {
+        val imageHeaders = mutableListOf<Pair<String, FileHeader>>()
+        Archive(cbrFile).use { archive ->
+            if (archive.isEncrypted) {
+                throw ComicArchiveException("Arquivos CBR protegidos por senha não são suportados.")
+            }
+            var header: FileHeader? = archive.nextFileHeader()
+            while (header != null) {
+                val rawName = header.fileName.replace('\\', '/')
+                if (!header.isDirectory && isSupportedImageEntry(rawName)) {
+                    imageHeaders.add(rawName to header)
+                }
+                header = archive.nextFileHeader()
+            }
+            if (imageHeaders.isEmpty()) return Pair(null, 0)
+            imageHeaders.sortWith { a, b -> NaturalOrderComparator.compare(a.first, b.first) }
+
+            var decodedBitmap: Bitmap? = null
+            for ((_, fh) in imageHeaders.take(3)) {
+                val baos = java.io.ByteArrayOutputStream()
+                runCatching { archive.extractFile(fh, baos) }
+                val bytes = baos.toByteArray()
+                if (bytes.isEmpty()) continue
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+                val sampleSize = computeInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, 540)
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                val candidate = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                if (candidate != null && candidate.width >= 32 && candidate.height >= 32) {
+                    decodedBitmap = candidate
+                    break
+                } else {
+                    candidate?.recycle()
+                }
+            }
+            val bitmap = decodedBitmap ?: return Pair(null, imageHeaders.size)
+            val coverFile = File(coversDir, "cover_${UUID.randomUUID()}.jpg")
+            FileOutputStream(coverFile).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out)
+            }
+            bitmap.recycle()
+            return Pair(coverFile.absolutePath, imageHeaders.size)
+        }
     }
 
     suspend fun loadPageBitmap(

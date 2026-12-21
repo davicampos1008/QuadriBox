@@ -11,7 +11,9 @@ import android.os.IBinder
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.QuadriBoxApplication
+import com.example.data.local.HiddenVaultGuard
 import com.example.data.notifications.DownloadNotificationHelper
+import com.example.data.repository.ComicRepository
 import com.example.data.repository.DownloadHistoryManager
 import com.example.data.repository.DownloadRetryKind
 import com.example.data.repository.WebSiteDownloadRequest
@@ -27,8 +29,13 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 
 data class BackgroundJobProgress(
     val jobId: String,
@@ -91,16 +98,20 @@ sealed interface BackgroundImportTask {
 }
 
 /**
- * Foreground Service (dataSync) that keeps Drive folder cataloging, archive unpacking (.ZIP/.RAR),
- * and comic downloads running smoothly even when the user switches screens or minimizes the app,
- * displaying real-time progress in both Android's top status bar and QuadriBox's global top bar.
+ * Foreground Service (dataSync) with isolated queues:
+ * - Fast download lane (`downloadQueue`, up to 2 concurrent downloads) so active downloads
+ *   never get blocked behind long Google Drive folder scans and finish up to 2x faster.
+ * - Sequential cataloging/import lane (`catalogQueue`) so folder scans stay gentle on Room/Drive API.
+ * - Automatic deduplication per comicId/URL + shared execution engine for both FGS and fallback mode
+ *   so DownloadHistoryManager and notifications are always accurate.
  */
 class BackgroundImportService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var processorJob: Job? = null
-    private var currentTaskJob: Job? = null
+    private var catalogProcessorJob: Job? = null
+    private var downloadProcessorJob: Job? = null
 
+    @Volatile
     private var lastNotificationUpdateMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -114,21 +125,21 @@ class BackgroundImportService : Service() {
             }
 
             val promoted = promoteToForeground(
-                title = _progress.value?.title ?: "QuadriBox • Importação em segundo plano",
-                statusText = _progress.value?.statusText ?: "Preparando varredura…",
+                title = _progress.value?.title ?: "QuadriBox • Em segundo plano",
+                statusText = _progress.value?.statusText ?: "Preparando…",
                 progress = _progress.value?.progress ?: -1f
             )
             if (!promoted) {
                 stopSelfSafely()
-                runQueueInFallbackScope(applicationContext)
+                runQueuesInFallbackScope(applicationContext)
                 return START_NOT_STICKY
             }
 
-            ensureProcessorRunning()
+            ensureProcessorsRunning()
             START_NOT_STICKY
         } catch (_: Throwable) {
             runCatching { stopSelfSafely() }
-            runQueueInFallbackScope(applicationContext)
+            runQueuesInFallbackScope(applicationContext)
             START_NOT_STICKY
         }
     }
@@ -136,343 +147,114 @@ class BackgroundImportService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15+ requires dataSync foreground services to stop cleanly on timeout to avoid RemoteServiceException
         stopSelfSafely()
-        if (pendingQueue.isNotEmpty()) {
-            runQueueInFallbackScope(applicationContext)
+        if (hasPendingWork()) {
+            runQueuesInFallbackScope(applicationContext)
         }
     }
 
-    private fun ensureProcessorRunning() {
-        if (processorJob?.isActive == true) return
+    private fun ensureProcessorsRunning() {
         val app = QuadriBoxApplication.getInstance(applicationContext)
         val repo = app.comicRepository
 
-        processorJob = serviceScope.launch {
-            while (true) {
-                val task = pendingQueue.poll() ?: break
-                val jobId = "bg_${System.currentTimeMillis()}"
-                val taskIsPrivate = task is BackgroundImportTask.DownloadOrUnpackCloudComic && task.isPrivate
-                val taskComicId = (task as? BackgroundImportTask.DownloadOrUnpackCloudComic)?.comicId
-                val updateStatus: (String, String, Float) -> Unit = { title, status, pct ->
-                    val safeTitle = if (taskIsPrivate) "QuadriBox" else title
-                    val safeStatus = if (taskIsPrivate) "Sincronizando dados…" else status
-                    val state = BackgroundJobProgress(
-                        jobId = jobId,
-                        title = safeTitle,
-                        statusText = safeStatus,
-                        progress = pct,
-                        isActive = true,
-                        queuedCount = pendingQueue.size,
-                        isPrivate = taskIsPrivate,
-                        comicId = taskComicId
-                    )
-                    _progress.value = state
-                    val now = System.currentTimeMillis()
-                    if (now - lastNotificationUpdateMs >= 500L || pct >= 0.99f) {
-                        lastNotificationUpdateMs = now
-                        updateForegroundNotification(title, status, pct)
+        if (catalogProcessorJob?.isActive != true && catalogQueue.isNotEmpty()) {
+            catalogProcessorJob = serviceScope.launch {
+                try {
+                    while (true) {
+                        val task = catalogQueue.poll() ?: break
+                        activeWorkerCount.incrementAndGet()
+                        try {
+                            executeTask(
+                                appContext = applicationContext,
+                                repo = repo,
+                                task = task,
+                                onProgressBanner = { title, status, pct, isPrivate, comicId ->
+                                    publishProgress(title, status, pct, isPrivate, comicId, updateNotification = true)
+                                }
+                            )
+                        } finally {
+                            releaseTaskKey(task)
+                            activeWorkerCount.decrementAndGet()
+                        }
                     }
+                } finally {
+                    maybeStopWhenIdle()
                 }
+            }
+        }
 
-                updateStatus(task.label, "Iniciando em segundo plano…", -1f)
-
-                currentTaskJob = launch {
-                    try {
-                        when (task) {
-                            is BackgroundImportTask.CatalogDriveLinkOrFolder -> {
-                                val res = repo.catalogFromDriveLinkOrFolderOnline(
-                                    rawLink = task.rawLink,
-                                    onProgress = { status, pct -> updateStatus("Catalogando Drive", status, pct) }
-                                )
-                                res.onSuccess { summary ->
-                                    emitOutcome(summary, isError = false)
-                                    DownloadNotificationHelper.notifyImportCompleted(
-                                        applicationContext,
-                                        "Pasta do Drive catalogada online",
-                                        summary
-                                    )
-                                }.onFailure { err ->
-                                    val msg = err.message ?: "Não foi possível analisar o link do Drive."
-                                    emitOutcome(msg, isError = true)
-                                    DownloadNotificationHelper.notifyImportCompleted(
-                                        applicationContext,
-                                        "Erro ao catalogar Drive",
-                                        msg,
-                                        isError = true
-                                    )
-                                }
-                            }
-
-                            is BackgroundImportTask.CatalogDriveApiFolder -> {
-                                val res = repo.catalogDriveApiFolderRecursiveOnline(
-                                    folderId = task.folderId,
-                                    folderName = task.folderName,
-                                    accountEmail = task.accountEmail,
-                                    onProgress = { status, pct ->
-                                        updateStatus("Drive: ${task.folderName}", status, pct)
+        if (downloadProcessorJob?.isActive != true && downloadQueue.isNotEmpty()) {
+            downloadProcessorJob = serviceScope.launch {
+                val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
+                val activeJobs = mutableListOf<Job>()
+                try {
+                    while (true) {
+                        val task = downloadQueue.poll() ?: break
+                        downloadSemaphore.acquire()
+                        activeWorkerCount.incrementAndGet()
+                        val worker = launch {
+                            try {
+                                executeTask(
+                                    appContext = applicationContext,
+                                    repo = repo,
+                                    task = task,
+                                    onProgressBanner = { title, status, pct, isPrivate, comicId ->
+                                        publishProgress(title, status, pct, isPrivate, comicId, updateNotification = true)
                                     }
                                 )
-                                res.onSuccess { batch ->
-                                    val msg = buildCatalogSummary(task.folderName, batch.importedCount, batch.skippedCount, batch.foldersScanned)
-                                    emitOutcome(msg, isError = false)
-                                    DownloadNotificationHelper.notifyImportCompleted(
-                                        applicationContext,
-                                        "Catalogação concluída",
-                                        msg
-                                    )
-                                }.onFailure { err ->
-                                    val msg = err.message ?: "Falha ao catalogar pasta do Google Drive."
-                                    emitOutcome(msg, isError = true)
-                                    DownloadNotificationHelper.notifyImportCompleted(
-                                        applicationContext,
-                                        "Erro no Google Drive",
-                                        msg,
-                                        isError = true
-                                    )
-                                }
-                            }
-
-                            is BackgroundImportTask.CatalogLocalFolderTree -> {
-                                val res = repo.importFolderTreeWithUnpack(
-                                    treeUri = task.treeUri,
-                                    onProgress = { title, status, pct -> updateStatus(title, status, pct) }
-                                )
-                                res.onSuccess { batch ->
-                                    val msg = "${batch.importedCount} HQ(s) adicionadas (${batch.foldersScanned} pasta(s) varridas; ${batch.skippedCount} ignoradas)."
-                                    emitOutcome(msg, isError = false)
-                                    DownloadNotificationHelper.notifyImportCompleted(
-                                        applicationContext,
-                                        "Importação de pasta concluída",
-                                        msg
-                                    )
-                                }.onFailure { err ->
-                                    val msg = err.message ?: "Não foi possível importar a pasta."
-                                    emitOutcome(msg, isError = true)
-                                }
-                            }
-
-                            is BackgroundImportTask.ImportLocalUris -> {
-                                var totalAdded = 0
-                                var lastError: String? = null
-                                task.uris.forEachIndexed { idx, uri ->
-                                    val pct = (idx.toFloat() / task.uris.size.coerceAtLeast(1).toFloat())
-                                    updateStatus(
-                                        "Importando arquivos (${idx + 1}/${task.uris.size})",
-                                        "Verificando e descompactando se necessário…",
-                                        pct
-                                    )
-                                    val res = repo.importFromUriWithUnpack(
-                                        uri = uri,
-                                        sourceLabel = task.sourceLabel,
-                                        onProgress = { status ->
-                                            updateStatus("Importando (${idx + 1}/${task.uris.size})", status, pct)
-                                        }
-                                    )
-                                    res.onSuccess { count -> totalAdded += count }
-                                        .onFailure { err -> lastError = err.message }
-                                }
-                                if (totalAdded > 0) {
-                                    val msg = "$totalAdded HQ(s) importadas e prontas na sua estante!"
-                                    emitOutcome(msg, isError = false)
-                                    DownloadNotificationHelper.notifyImportCompleted(
-                                        applicationContext,
-                                        "Importação concluída",
-                                        msg
-                                    )
-                                } else {
-                                    emitOutcome(lastError ?: "Nenhum arquivo válido foi importado.", isError = true)
-                                }
-                            }
-
-                            is BackgroundImportTask.DownloadOrUnpackCloudComic -> {
-                                val isHiddenNow = task.isPrivate || (repo.getComic(task.comicId)?.isHidden == true)
-                                val recordId = "cloud_dl_${task.comicId}"
-                                if (!isHiddenNow) {
-                                    DownloadHistoryManager.recordInProgress(
-                                        id = recordId,
-                                        title = task.comicTitle,
-                                        sourceLabel = "Google Drive / Nuvem",
-                                        progress = 0f,
-                                        statusText = "Preparando download…",
-                                        comicId = task.comicId,
-                                        isPrivate = false,
-                                        retryKind = DownloadRetryKind.CLOUD_COMIC
-                                    )
-                                }
-                                val res = repo.materializeCloudComicOnDemand(
-                                    comicId = task.comicId,
-                                    onProgress = { status, pct ->
-                                        if (isHiddenNow) {
-                                            updateStatus("QuadriBox", "Sincronizando dados…", pct)
-                                        } else {
-                                            updateStatus(task.comicTitle, status, pct)
-                                            DownloadHistoryManager.recordInProgress(
-                                                id = recordId,
-                                                title = task.comicTitle,
-                                                sourceLabel = "Google Drive / Nuvem",
-                                                progress = pct,
-                                                statusText = status,
-                                                comicId = task.comicId,
-                                                isPrivate = false,
-                                                retryKind = DownloadRetryKind.CLOUD_COMIC
-                                            )
-                                        }
-                                    }
-                                )
-                                val stillHidden = isHiddenNow || (repo.getComic(task.comicId)?.isHidden == true)
-                                if (stillHidden) {
-                                    DownloadHistoryManager.purgeHiddenComics(setOf(task.comicId), setOf(task.comicTitle), applicationContext)
-                                }
-                                res.onSuccess { materialized ->
-                                    if (!stillHidden) {
-                                        DownloadHistoryManager.recordCompleted(
-                                            id = recordId,
-                                            title = task.comicTitle,
-                                            sourceLabel = "Google Drive / Nuvem",
-                                            detail = materialized.summary,
-                                            comicId = materialized.primaryComicId,
-                                            isPrivate = false
-                                        )
-                                        emitOutcome(
-                                            message = materialized.summary,
-                                            isError = false,
-                                            readyComicId = materialized.primaryComicId,
-                                            readyComicTitle = task.comicTitle
-                                        )
-                                        DownloadNotificationHelper.notifyComicDownloaded(
-                                            context = applicationContext,
-                                            title = task.comicTitle,
-                                            folderSummary = materialized.summary,
-                                            comicId = materialized.primaryComicId
-                                        )
-                                    }
-                                }.onFailure { err ->
-                                    if (!stillHidden) {
-                                        val msg = err.message ?: "Erro ao baixar ou descompactar esta HQ."
-                                        DownloadHistoryManager.recordFailed(
-                                            id = recordId,
-                                            title = task.comicTitle,
-                                            sourceLabel = "Google Drive / Nuvem",
-                                            errorMessage = msg,
-                                            comicId = task.comicId,
-                                            isPrivate = false,
-                                            retryKind = DownloadRetryKind.CLOUD_COMIC
-                                        )
-                                        emitOutcome(msg, isError = true)
-                                        DownloadNotificationHelper.notifyImportCompleted(
-                                            applicationContext,
-                                            "Erro ao preparar HQ",
-                                            msg,
-                                            isError = true
-                                        )
-                                    }
-                                }
-                            }
-
-                            is BackgroundImportTask.DownloadVisitedSiteUrl -> {
-                                val recordId = "site_${task.request.url.hashCode()}"
-                                val displayTitle = task.request.suggestedFileName?.takeIf { it.isNotBlank() } ?: task.request.siteName
-                                DownloadHistoryManager.recordInProgress(
-                                    id = recordId,
-                                    title = displayTitle,
-                                    sourceLabel = "Site: ${task.request.siteName}",
-                                    progress = 0f,
-                                    statusText = "Conectando ao site…",
-                                    retryKind = DownloadRetryKind.VISITED_SITE,
-                                    retryUrl = task.request.url,
-                                    retrySiteName = task.request.siteName,
-                                    retrySuggestedFileName = task.request.suggestedFileName
-                                )
-                                val res = repo.downloadFromVisitedSite(
-                                    request = task.request,
-                                    onProgress = { status, pct ->
-                                        updateStatus(task.request.siteName, status, pct)
-                                        DownloadHistoryManager.recordInProgress(
-                                            id = recordId,
-                                            title = displayTitle,
-                                            sourceLabel = "Site: ${task.request.siteName}",
-                                            progress = pct,
-                                            statusText = status,
-                                            retryKind = DownloadRetryKind.VISITED_SITE,
-                                            retryUrl = task.request.url,
-                                            retrySiteName = task.request.siteName,
-                                            retrySuggestedFileName = task.request.suggestedFileName
-                                        )
-                                    }
-                                )
-                                res.onSuccess { saved ->
-                                    val msg = "\"${saved.comic.title}\" salvo na pasta ${saved.comic.folderPath}!"
-                                    DownloadHistoryManager.recordCompleted(
-                                        id = recordId,
-                                        title = saved.comic.title,
-                                        sourceLabel = "Site: ${task.request.siteName}",
-                                        detail = saved.folderSummary,
-                                        comicId = saved.comic.id
-                                    )
-                                    emitOutcome(
-                                        message = msg,
-                                        isError = false,
-                                        readyComicId = saved.comic.id,
-                                        readyComicTitle = saved.comic.title
-                                    )
-                                    DownloadNotificationHelper.notifyComicDownloaded(
-                                        context = applicationContext,
-                                        title = saved.comic.title,
-                                        folderSummary = saved.folderSummary,
-                                        comicId = saved.comic.id
-                                    )
-                                }.onFailure { err ->
-                                    val msg = err.message ?: "Não foi possível baixar o arquivo do site."
-                                    DownloadHistoryManager.recordFailed(
-                                        id = recordId,
-                                        title = displayTitle,
-                                        sourceLabel = "Site: ${task.request.siteName}",
-                                        errorMessage = msg,
-                                        retryKind = DownloadRetryKind.VISITED_SITE,
-                                        retryUrl = task.request.url,
-                                        retrySiteName = task.request.siteName,
-                                        retrySuggestedFileName = task.request.suggestedFileName
-                                    )
-                                    emitOutcome(msg, isError = true)
-                                    DownloadNotificationHelper.notifyImportCompleted(
-                                        applicationContext,
-                                        "Erro no download do site",
-                                        msg,
-                                        isError = true
-                                    )
-                                }
+                            } finally {
+                                releaseTaskKey(task)
+                                activeWorkerCount.decrementAndGet()
+                                downloadSemaphore.release()
                             }
                         }
-                    } catch (_: CancellationException) {
-                        emitOutcome("Importação em segundo plano cancelada.", isError = false)
-                    } catch (t: Throwable) {
-                        emitOutcome(t.message ?: "Erro inesperado na importação.", isError = true)
+                        activeJobs.add(worker)
+                        activeJobs.removeAll { it.isCompleted }
                     }
+                    activeJobs.joinAll()
+                } finally {
+                    maybeStopWhenIdle()
                 }
-                currentTaskJob?.join()
-                currentTaskJob = null
             }
+        }
 
+        maybeStopWhenIdle()
+    }
+
+    private fun publishProgress(
+        title: String,
+        status: String,
+        pct: Float,
+        isPrivate: Boolean,
+        comicId: Long?,
+        updateNotification: Boolean
+    ) {
+        val safeTitle = if (isPrivate) "QuadriBox" else title
+        val safeStatus = if (isPrivate) "Sincronizando dados…" else status
+        val remainingQueued = catalogQueue.size + downloadQueue.size
+        _progress.value = BackgroundJobProgress(
+            jobId = "bg_${comicId ?: safeTitle.hashCode()}",
+            title = safeTitle,
+            statusText = safeStatus,
+            progress = pct,
+            isActive = true,
+            queuedCount = remainingQueued,
+            isPrivate = isPrivate,
+            comicId = comicId
+        )
+        if (updateNotification) {
+            val now = System.currentTimeMillis()
+            if (now - lastNotificationUpdateMs >= 500L || pct >= 0.99f) {
+                lastNotificationUpdateMs = now
+                updateForegroundNotification(safeTitle, safeStatus, pct)
+            }
+        }
+    }
+
+    private fun maybeStopWhenIdle() {
+        if (catalogQueue.isEmpty() && downloadQueue.isEmpty() && activeWorkerCount.get() <= 0) {
             _progress.value = null
             stopSelfSafely()
         }
-    }
-
-    private fun buildCatalogSummary(folderName: String, added: Int, skipped: Int, folders: Int): String {
-        val fLabel = if (folders > 1) "$folders pastas e subpastas" else "1 pasta"
-        return when {
-            added > 0 -> "\"$folderName\": $added HQ(s) catalogadas online ($fLabel) sem ocupar memória! Toque em qualquer título para abrir."
-            skipped > 0 -> "\"$folderName\": todos os $skipped títulos encontrados já estavam catalogados ($fLabel)."
-            else -> "\"$folderName\": nenhum arquivo de HQ encontrado ($fLabel)."
-        }
-    }
-
-    private fun emitOutcome(
-        message: String,
-        isError: Boolean,
-        readyComicId: Long? = null,
-        readyComicTitle: String? = null
-    ) {
-        _outcomes.tryEmit(BackgroundJobOutcome(message, isError, readyComicId, readyComicTitle))
     }
 
     private fun promoteToForeground(title: String, statusText: String, progress: Float): Boolean {
@@ -528,9 +310,12 @@ class BackgroundImportService : Service() {
     }
 
     private fun cancelAllInternal() {
-        pendingQueue.clear()
-        currentTaskJob?.cancel()
-        processorJob?.cancel()
+        catalogQueue.clear()
+        downloadQueue.clear()
+        activeOrQueuedKeys.clear()
+        catalogProcessorJob?.cancel()
+        downloadProcessorJob?.cancel()
+        activeWorkerCount.set(0)
         _progress.value = null
         DownloadHistoryManager.markAllInProgressCancelled()
     }
@@ -549,127 +334,445 @@ class BackgroundImportService : Service() {
 
     override fun onDestroy() {
         serviceScope.cancel()
-        _progress.value = null
+        if (activeWorkerCount.get() <= 0) {
+            _progress.value = null
+        }
         super.onDestroy()
     }
 
     companion object {
-        private val pendingQueue = ConcurrentLinkedQueue<BackgroundImportTask>()
+        private const val MAX_CONCURRENT_DOWNLOADS = 2
+
+        private val catalogQueue = ConcurrentLinkedQueue<BackgroundImportTask>()
+        private val downloadQueue = ConcurrentLinkedQueue<BackgroundImportTask>()
+        private val activeOrQueuedKeys = ConcurrentHashMap.newKeySet<String>()
+        private val activeWorkerCount = AtomicInteger(0)
 
         private val _progress = MutableStateFlow<BackgroundJobProgress?>(null)
         val progress: StateFlow<BackgroundJobProgress?> = _progress.asStateFlow()
 
-        private val _outcomes = MutableSharedFlow<BackgroundJobOutcome>(extraBufferCapacity = 16)
+        private val _outcomes = MutableSharedFlow<BackgroundJobOutcome>(extraBufferCapacity = 32)
         val outcomes: SharedFlow<BackgroundJobOutcome> = _outcomes.asSharedFlow()
 
         private val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        private var fallbackJob: Job? = null
+        private var fallbackCatalogJob: Job? = null
+        private var fallbackDownloadJob: Job? = null
 
-        private fun runQueueInFallbackScope(context: Context) {
-            if (fallbackJob?.isActive == true) return
-            val appContext = context.applicationContext
-            val repo = QuadriBoxApplication.getInstance(appContext).comicRepository
-            fallbackJob = fallbackScope.launch {
-                while (true) {
-                    val task = pendingQueue.poll() ?: break
-                    val jobId = "bg_fb_${System.currentTimeMillis()}"
-                    _progress.value = BackgroundJobProgress(
-                        jobId = jobId,
-                        title = task.label,
-                        statusText = "Processando…",
-                        progress = -1f,
-                        isActive = true,
-                        queuedCount = pendingQueue.size
-                    )
-                    runCatching {
-                        when (task) {
-                            is BackgroundImportTask.CatalogDriveLinkOrFolder -> {
-                                repo.catalogFromDriveLinkOrFolderOnline(task.rawLink) { status, pct ->
-                                    _progress.value = BackgroundJobProgress(jobId, "Catalogando Drive", status, pct, true, pendingQueue.size)
-                                }.onSuccess { _outcomes.tryEmit(BackgroundJobOutcome(it, false)) }
-                                    .onFailure { _outcomes.tryEmit(BackgroundJobOutcome(it.message ?: "Erro ao catalogar Drive.", true)) }
+        private fun isDownloadTask(task: BackgroundImportTask): Boolean =
+            task is BackgroundImportTask.DownloadOrUnpackCloudComic ||
+                task is BackgroundImportTask.DownloadVisitedSiteUrl
+
+        private fun dedupKeyFor(task: BackgroundImportTask): String? = when (task) {
+            is BackgroundImportTask.DownloadOrUnpackCloudComic -> "dl_comic_${task.comicId}"
+            is BackgroundImportTask.DownloadVisitedSiteUrl -> "dl_site_${task.request.url.trim()}"
+            else -> null
+        }
+
+        private fun releaseTaskKey(task: BackgroundImportTask) {
+            dedupKeyFor(task)?.let { activeOrQueuedKeys.remove(it) }
+        }
+
+        private fun hasPendingWork(): Boolean =
+            catalogQueue.isNotEmpty() || downloadQueue.isNotEmpty()
+
+        private fun emitOutcome(
+            message: String,
+            isError: Boolean,
+            readyComicId: Long? = null,
+            readyComicTitle: String? = null,
+            isPrivate: Boolean = false
+        ) {
+            _outcomes.tryEmit(BackgroundJobOutcome(message, isError, readyComicId, readyComicTitle, isPrivate))
+        }
+
+        private fun buildCatalogSummary(folderName: String, added: Int, skipped: Int, folders: Int): String {
+            val fLabel = if (folders > 1) "$folders pastas e subpastas" else "1 pasta"
+            return when {
+                added > 0 -> "\"$folderName\": $added HQ(s) catalogadas online ($fLabel) sem ocupar memória! Toque em qualquer título para abrir."
+                skipped > 0 -> "\"$folderName\": todos os $skipped títulos encontrados já estavam catalogados ($fLabel)."
+                else -> "\"$folderName\": nenhum arquivo de HQ encontrado ($fLabel)."
+            }
+        }
+
+        private suspend fun executeTask(
+            appContext: Context,
+            repo: ComicRepository,
+            task: BackgroundImportTask,
+            onProgressBanner: (title: String, status: String, pct: Float, isPrivate: Boolean, comicId: Long?) -> Unit
+        ) {
+            val taskIsPrivate = task is BackgroundImportTask.DownloadOrUnpackCloudComic &&
+                (task.isPrivate || HiddenVaultGuard.isHiddenLocked(appContext, id = task.comicId))
+            val taskComicId = (task as? BackgroundImportTask.DownloadOrUnpackCloudComic)?.comicId
+            onProgressBanner(task.label, "Iniciando…", -1f, taskIsPrivate, taskComicId)
+
+            try {
+                when (task) {
+                    is BackgroundImportTask.CatalogDriveLinkOrFolder -> {
+                        val res = repo.catalogFromDriveLinkOrFolderOnline(
+                            rawLink = task.rawLink,
+                            onProgress = { status, pct ->
+                                onProgressBanner("Catalogando Drive", status, pct, false, null)
                             }
-                            is BackgroundImportTask.CatalogDriveApiFolder -> {
-                                repo.catalogDriveApiFolderRecursiveOnline(task.folderId, task.folderName, task.accountEmail) { status, pct ->
-                                    _progress.value = BackgroundJobProgress(jobId, "Drive: ${task.folderName}", status, pct, true, pendingQueue.size)
-                                }.onSuccess {
-                                    _outcomes.tryEmit(BackgroundJobOutcome("${it.importedCount} HQ(s) catalogadas de \"${task.folderName}\".", false))
-                                }.onFailure { _outcomes.tryEmit(BackgroundJobOutcome(it.message ?: "Falha ao catalogar pasta.", true)) }
+                        )
+                        res.onSuccess { summary ->
+                            emitOutcome(summary, isError = false)
+                            DownloadNotificationHelper.notifyImportCompleted(
+                                appContext,
+                                "Pasta do Drive catalogada online",
+                                summary
+                            )
+                        }.onFailure { err ->
+                            val msg = err.message ?: "Não foi possível analisar o link do Drive."
+                            emitOutcome(msg, isError = true)
+                            DownloadNotificationHelper.notifyImportCompleted(
+                                appContext,
+                                "Erro ao catalogar Drive",
+                                msg,
+                                isError = true
+                            )
+                        }
+                    }
+
+                    is BackgroundImportTask.CatalogDriveApiFolder -> {
+                        val res = repo.catalogDriveApiFolderRecursiveOnline(
+                            folderId = task.folderId,
+                            folderName = task.folderName,
+                            accountEmail = task.accountEmail,
+                            onProgress = { status, pct ->
+                                onProgressBanner("Drive: ${task.folderName}", status, pct, false, null)
                             }
-                            is BackgroundImportTask.CatalogLocalFolderTree -> {
-                                repo.importFolderTreeWithUnpack(task.treeUri) { title, status, pct ->
-                                    _progress.value = BackgroundJobProgress(jobId, title, status, pct, true, pendingQueue.size)
-                                }.onSuccess {
-                                    _outcomes.tryEmit(BackgroundJobOutcome("${it.importedCount} HQ(s) adicionadas.", false))
-                                }.onFailure { _outcomes.tryEmit(BackgroundJobOutcome(it.message ?: "Erro ao importar pasta.", true)) }
+                        )
+                        res.onSuccess { batch ->
+                            val msg = buildCatalogSummary(task.folderName, batch.importedCount, batch.skippedCount, batch.foldersScanned)
+                            emitOutcome(msg, isError = false)
+                            DownloadNotificationHelper.notifyImportCompleted(
+                                appContext,
+                                "Catalogação concluída",
+                                msg
+                            )
+                        }.onFailure { err ->
+                            val msg = err.message ?: "Falha ao catalogar pasta do Google Drive."
+                            emitOutcome(msg, isError = true)
+                            DownloadNotificationHelper.notifyImportCompleted(
+                                appContext,
+                                "Erro no Google Drive",
+                                msg,
+                                isError = true
+                            )
+                        }
+                    }
+
+                    is BackgroundImportTask.CatalogLocalFolderTree -> {
+                        val res = repo.importFolderTreeWithUnpack(
+                            treeUri = task.treeUri,
+                            onProgress = { title, status, pct ->
+                                onProgressBanner(title, status, pct, false, null)
                             }
-                            is BackgroundImportTask.ImportLocalUris -> {
-                                var added = 0
-                                task.uris.forEachIndexed { idx, uri ->
-                                    val pct = idx.toFloat() / task.uris.size.coerceAtLeast(1)
-                                    _progress.value = BackgroundJobProgress(jobId, "Importando (${idx + 1}/${task.uris.size})", "Verificando arquivo…", pct, true, pendingQueue.size)
-                                    repo.importFromUriWithUnpack(uri, task.sourceLabel).onSuccess { added += it }
+                        )
+                        res.onSuccess { batch ->
+                            val msg = "${batch.importedCount} HQ(s) adicionadas (${batch.foldersScanned} pasta(s) varridas; ${batch.skippedCount} ignoradas)."
+                            emitOutcome(msg, isError = false)
+                            DownloadNotificationHelper.notifyImportCompleted(
+                                appContext,
+                                "Importação de pasta concluída",
+                                msg
+                            )
+                        }.onFailure { err ->
+                            val msg = err.message ?: "Não foi possível importar a pasta."
+                            emitOutcome(msg, isError = true)
+                        }
+                    }
+
+                    is BackgroundImportTask.ImportLocalUris -> {
+                        var totalAdded = 0
+                        var lastError: String? = null
+                        task.uris.forEachIndexed { idx, uri ->
+                            val pct = (idx.toFloat() / task.uris.size.coerceAtLeast(1).toFloat())
+                            onProgressBanner(
+                                "Importando arquivos (${idx + 1}/${task.uris.size})",
+                                "Verificando e descompactando se necessário…",
+                                pct,
+                                false,
+                                null
+                            )
+                            val res = repo.importFromUriWithUnpack(
+                                uri = uri,
+                                sourceLabel = task.sourceLabel,
+                                onProgress = { status ->
+                                    onProgressBanner("Importando (${idx + 1}/${task.uris.size})", status, pct, false, null)
                                 }
-                                _outcomes.tryEmit(
-                                    if (added > 0) BackgroundJobOutcome("$added HQ(s) importadas!", false)
-                                    else BackgroundJobOutcome("Nenhum arquivo válido importado.", true)
+                            )
+                            res.onSuccess { count -> totalAdded += count }
+                                .onFailure { err -> lastError = err.message }
+                        }
+                        if (totalAdded > 0) {
+                            val msg = "$totalAdded HQ(s) importadas e prontas na sua estante!"
+                            emitOutcome(msg, isError = false)
+                            DownloadNotificationHelper.notifyImportCompleted(
+                                appContext,
+                                "Importação concluída",
+                                msg
+                            )
+                        } else {
+                            emitOutcome(lastError ?: "Nenhum arquivo válido foi importado.", isError = true)
+                        }
+                    }
+
+                    is BackgroundImportTask.DownloadOrUnpackCloudComic -> {
+                        val isHiddenNow = task.isPrivate ||
+                            HiddenVaultGuard.isHiddenLocked(appContext, id = task.comicId) ||
+                            (repo.getComic(task.comicId)?.isHidden == true)
+                        val recordId = "cloud_dl_${task.comicId}"
+                        if (!isHiddenNow) {
+                            DownloadHistoryManager.recordInProgress(
+                                id = recordId,
+                                title = task.comicTitle,
+                                sourceLabel = "Google Drive / Nuvem",
+                                progress = 0f,
+                                statusText = "Conectando para baixar…",
+                                comicId = task.comicId,
+                                isPrivate = false,
+                                retryKind = DownloadRetryKind.CLOUD_COMIC
+                            )
+                        }
+                        val res = repo.materializeCloudComicOnDemand(
+                            comicId = task.comicId,
+                            onProgress = { status, pct ->
+                                val hiddenDuringDownload = isHiddenNow ||
+                                    HiddenVaultGuard.isHiddenLocked(appContext, id = task.comicId)
+                                if (hiddenDuringDownload) {
+                                    onProgressBanner("QuadriBox", "Sincronizando dados…", pct, true, task.comicId)
+                                } else {
+                                    onProgressBanner(task.comicTitle, status, pct, false, task.comicId)
+                                    DownloadHistoryManager.recordInProgress(
+                                        id = recordId,
+                                        title = task.comicTitle,
+                                        sourceLabel = "Google Drive / Nuvem",
+                                        progress = pct,
+                                        statusText = status,
+                                        comicId = task.comicId,
+                                        isPrivate = false,
+                                        retryKind = DownloadRetryKind.CLOUD_COMIC
+                                    )
+                                }
+                            }
+                        )
+                        val stillHidden = isHiddenNow ||
+                            HiddenVaultGuard.isHiddenLocked(appContext, id = task.comicId) ||
+                            (repo.getComic(task.comicId)?.isHidden == true)
+                        if (stillHidden) {
+                            DownloadHistoryManager.purgeHiddenComics(
+                                hiddenComicIds = setOf(task.comicId),
+                                hiddenTitles = setOf(task.comicTitle),
+                                context = appContext
+                            )
+                        }
+                        res.onSuccess { materialized ->
+                            if (!stillHidden) {
+                                DownloadHistoryManager.recordCompleted(
+                                    id = recordId,
+                                    title = task.comicTitle,
+                                    sourceLabel = "Google Drive / Nuvem",
+                                    detail = materialized.summary,
+                                    comicId = materialized.primaryComicId,
+                                    isPrivate = false
+                                )
+                                emitOutcome(
+                                    message = materialized.summary,
+                                    isError = false,
+                                    readyComicId = materialized.primaryComicId,
+                                    readyComicTitle = task.comicTitle
+                                )
+                                DownloadNotificationHelper.notifyComicDownloaded(
+                                    context = appContext,
+                                    title = task.comicTitle,
+                                    folderSummary = materialized.summary,
+                                    comicId = materialized.primaryComicId
                                 )
                             }
-                            is BackgroundImportTask.DownloadOrUnpackCloudComic -> {
-                                val isHiddenNow = task.isPrivate || (repo.getComic(task.comicId)?.isHidden == true)
-                                repo.materializeCloudComicOnDemand(task.comicId) { status, pct ->
-                                    _progress.value = BackgroundJobProgress(
-                                        jobId = jobId,
-                                        title = if (isHiddenNow) "QuadriBox" else task.comicTitle,
-                                        statusText = if (isHiddenNow) "Sincronizando dados…" else status,
-                                        progress = pct,
-                                        isActive = true,
-                                        queuedCount = pendingQueue.size,
-                                        isPrivate = isHiddenNow,
-                                        comicId = task.comicId
-                                    )
-                                }.onSuccess {
-                                    val stillHidden = isHiddenNow || (repo.getComic(task.comicId)?.isHidden == true)
-                                    if (!stillHidden) {
-                                        _outcomes.tryEmit(
-                                            BackgroundJobOutcome(
-                                                message = it.summary,
-                                                isError = false,
-                                                readyComicId = it.primaryComicId,
-                                                readyComicTitle = task.comicTitle,
-                                                isPrivate = false
-                                            )
-                                        )
-                                    }
-                                }.onFailure {
-                                    if (!isHiddenNow) {
-                                        _outcomes.tryEmit(BackgroundJobOutcome(it.message ?: "Erro ao preparar HQ.", true))
-                                    }
-                                }
-                            }
-                            is BackgroundImportTask.DownloadVisitedSiteUrl -> {
-                                repo.downloadFromVisitedSite(task.request) { status, pct ->
-                                    _progress.value = BackgroundJobProgress(jobId, task.request.siteName, status, pct, true, pendingQueue.size)
-                                }.onSuccess { saved ->
-                                    _outcomes.tryEmit(
-                                        BackgroundJobOutcome(
-                                            message = "\"${saved.comic.title}\" salvo na pasta ${saved.comic.folderPath}!",
-                                            isError = false,
-                                            readyComicId = saved.comic.id,
-                                            readyComicTitle = saved.comic.title
-                                        )
-                                    )
-                                }.onFailure { err ->
-                                    _outcomes.tryEmit(BackgroundJobOutcome(err.message ?: "Erro no download do site.", true))
-                                }
+                        }.onFailure { err ->
+                            if (!stillHidden) {
+                                val msg = err.message ?: "Erro ao baixar ou descompactar esta HQ."
+                                DownloadHistoryManager.recordFailed(
+                                    id = recordId,
+                                    title = task.comicTitle,
+                                    sourceLabel = "Google Drive / Nuvem",
+                                    errorMessage = msg,
+                                    comicId = task.comicId,
+                                    isPrivate = false,
+                                    retryKind = DownloadRetryKind.CLOUD_COMIC
+                                )
+                                emitOutcome(msg, isError = true)
+                                DownloadNotificationHelper.notifyImportCompleted(
+                                    appContext,
+                                    "Erro ao preparar HQ",
+                                    msg,
+                                    isError = true
+                                )
                             }
                         }
-                    }.onFailure { err ->
-                        if (err is CancellationException) throw err
-                        _outcomes.tryEmit(BackgroundJobOutcome(err.message ?: "Erro na importação.", true))
+                    }
+
+                    is BackgroundImportTask.DownloadVisitedSiteUrl -> {
+                        val recordId = "site_${task.request.url.hashCode()}"
+                        val displayTitle = task.request.suggestedFileName?.takeIf { it.isNotBlank() } ?: task.request.siteName
+                        DownloadHistoryManager.recordInProgress(
+                            id = recordId,
+                            title = displayTitle,
+                            sourceLabel = "Site: ${task.request.siteName}",
+                            progress = 0f,
+                            statusText = "Conectando ao site…",
+                            retryKind = DownloadRetryKind.VISITED_SITE,
+                            retryUrl = task.request.url,
+                            retrySiteName = task.request.siteName,
+                            retrySuggestedFileName = task.request.suggestedFileName
+                        )
+                        val res = repo.downloadFromVisitedSite(
+                            request = task.request,
+                            onProgress = { status, pct ->
+                                onProgressBanner(task.request.siteName, status, pct, false, null)
+                                DownloadHistoryManager.recordInProgress(
+                                    id = recordId,
+                                    title = displayTitle,
+                                    sourceLabel = "Site: ${task.request.siteName}",
+                                    progress = pct,
+                                    statusText = status,
+                                    retryKind = DownloadRetryKind.VISITED_SITE,
+                                    retryUrl = task.request.url,
+                                    retrySiteName = task.request.siteName,
+                                    retrySuggestedFileName = task.request.suggestedFileName
+                                )
+                            }
+                        )
+                        res.onSuccess { saved ->
+                            val msg = "\"${saved.comic.title}\" salvo na pasta ${saved.comic.folderPath}!"
+                            DownloadHistoryManager.recordCompleted(
+                                id = recordId,
+                                title = saved.comic.title,
+                                sourceLabel = "Site: ${task.request.siteName}",
+                                detail = saved.folderSummary,
+                                comicId = saved.comic.id
+                            )
+                            emitOutcome(
+                                message = msg,
+                                isError = false,
+                                readyComicId = saved.comic.id,
+                                readyComicTitle = saved.comic.title
+                            )
+                            DownloadNotificationHelper.notifyComicDownloaded(
+                                context = appContext,
+                                title = saved.comic.title,
+                                folderSummary = saved.folderSummary,
+                                comicId = saved.comic.id
+                            )
+                        }.onFailure { err ->
+                            val msg = err.message ?: "Não foi possível baixar o arquivo do site."
+                            DownloadHistoryManager.recordFailed(
+                                id = recordId,
+                                title = displayTitle,
+                                sourceLabel = "Site: ${task.request.siteName}",
+                                errorMessage = msg,
+                                retryKind = DownloadRetryKind.VISITED_SITE,
+                                retryUrl = task.request.url,
+                                retrySiteName = task.request.siteName,
+                                retrySuggestedFileName = task.request.suggestedFileName
+                            )
+                            emitOutcome(msg, isError = true)
+                            DownloadNotificationHelper.notifyImportCompleted(
+                                appContext,
+                                "Erro no download do site",
+                                msg,
+                                isError = true
+                            )
+                        }
                     }
                 }
-                _progress.value = null
+            } catch (_: CancellationException) {
+                emitOutcome("Importação em segundo plano cancelada.", isError = false)
+            } catch (t: Throwable) {
+                emitOutcome(t.message ?: "Erro inesperado na importação.", isError = true)
+            }
+        }
+
+        private fun runQueuesInFallbackScope(context: Context) {
+            val appContext = context.applicationContext
+            val repo = QuadriBoxApplication.getInstance(appContext).comicRepository
+
+            if (fallbackCatalogJob?.isActive != true && catalogQueue.isNotEmpty()) {
+                fallbackCatalogJob = fallbackScope.launch {
+                    while (true) {
+                        val task = catalogQueue.poll() ?: break
+                        activeWorkerCount.incrementAndGet()
+                        try {
+                            executeTask(
+                                appContext = appContext,
+                                repo = repo,
+                                task = task,
+                                onProgressBanner = { title, status, pct, isPrivate, comicId ->
+                                    _progress.value = BackgroundJobProgress(
+                                        jobId = "bg_fb_${comicId ?: title.hashCode()}",
+                                        title = if (isPrivate) "QuadriBox" else title,
+                                        statusText = if (isPrivate) "Sincronizando dados…" else status,
+                                        progress = pct,
+                                        isActive = true,
+                                        queuedCount = catalogQueue.size + downloadQueue.size,
+                                        isPrivate = isPrivate,
+                                        comicId = comicId
+                                    )
+                                }
+                            )
+                        } finally {
+                            releaseTaskKey(task)
+                            activeWorkerCount.decrementAndGet()
+                        }
+                    }
+                    if (!hasPendingWork() && activeWorkerCount.get() <= 0) {
+                        _progress.value = null
+                    }
+                }
+            }
+
+            if (fallbackDownloadJob?.isActive != true && downloadQueue.isNotEmpty()) {
+                fallbackDownloadJob = fallbackScope.launch {
+                    val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
+                    val jobs = mutableListOf<Job>()
+                    while (true) {
+                        val task = downloadQueue.poll() ?: break
+                        downloadSemaphore.acquire()
+                        activeWorkerCount.incrementAndGet()
+                        val worker = launch {
+                            try {
+                                executeTask(
+                                    appContext = appContext,
+                                    repo = repo,
+                                    task = task,
+                                    onProgressBanner = { title, status, pct, isPrivate, comicId ->
+                                        _progress.value = BackgroundJobProgress(
+                                            jobId = "bg_fb_${comicId ?: title.hashCode()}",
+                                            title = if (isPrivate) "QuadriBox" else title,
+                                            statusText = if (isPrivate) "Sincronizando dados…" else status,
+                                            progress = pct,
+                                            isActive = true,
+                                            queuedCount = catalogQueue.size + downloadQueue.size,
+                                            isPrivate = isPrivate,
+                                            comicId = comicId
+                                        )
+                                    }
+                                )
+                            } finally {
+                                releaseTaskKey(task)
+                                activeWorkerCount.decrementAndGet()
+                                downloadSemaphore.release()
+                            }
+                        }
+                        jobs.add(worker)
+                        jobs.removeAll { it.isCompleted }
+                    }
+                    jobs.joinAll()
+                    if (!hasPendingWork() && activeWorkerCount.get() <= 0) {
+                        _progress.value = null
+                    }
+                }
             }
         }
 
@@ -679,10 +782,26 @@ class BackgroundImportService : Service() {
 
         fun enqueueBatch(context: Context, tasks: List<BackgroundImportTask>) {
             if (tasks.isEmpty()) return
-            pendingQueue.addAll(tasks)
-            val first = tasks.first()
-            val isPrivateTask = first is BackgroundImportTask.DownloadOrUnpackCloudComic && first.isPrivate
+            val accepted = mutableListOf<BackgroundImportTask>()
+            for (task in tasks) {
+                val key = dedupKeyFor(task)
+                if (key != null && !activeOrQueuedKeys.add(key)) {
+                    continue
+                }
+                if (isDownloadTask(task)) {
+                    downloadQueue.add(task)
+                } else {
+                    catalogQueue.add(task)
+                }
+                accepted.add(task)
+            }
+            if (accepted.isEmpty()) return
+
+            val first = accepted.first()
+            val isPrivateTask = first is BackgroundImportTask.DownloadOrUnpackCloudComic &&
+                (first.isPrivate || HiddenVaultGuard.isHiddenLocked(context, id = first.comicId))
             val comicId = (first as? BackgroundImportTask.DownloadOrUnpackCloudComic)?.comicId
+            val totalQueued = catalogQueue.size + downloadQueue.size
             val currentProgress = _progress.value
             if (currentProgress == null) {
                 _progress.value = BackgroundJobProgress(
@@ -690,24 +809,24 @@ class BackgroundImportService : Service() {
                     title = if (isPrivateTask) "QuadriBox" else first.label,
                     statusText = when {
                         isPrivateTask -> "Sincronizando dados…"
-                        tasks.size > 1 -> "Preparando download (${tasks.size} HQs na fila)…"
-                        else -> "Preparando importação em segundo plano…"
+                        accepted.size > 1 -> "Preparando download (${accepted.size} HQs na fila)…"
+                        else -> "Preparando em segundo plano…"
                     },
                     progress = -1f,
                     isActive = true,
-                    queuedCount = (pendingQueue.size - 1).coerceAtLeast(0),
+                    queuedCount = (totalQueued - 1).coerceAtLeast(0),
                     isPrivate = isPrivateTask,
                     comicId = comicId
                 )
             } else {
-                _progress.value = currentProgress.copy(queuedCount = pendingQueue.size)
+                _progress.value = currentProgress.copy(queuedCount = totalQueued)
             }
             val intent = Intent(context.applicationContext, BackgroundImportService::class.java)
             runCatching {
                 ContextCompat.startForegroundService(context.applicationContext, intent)
             }.onFailure {
                 runCatching { context.applicationContext.startService(intent) }
-                    .onFailure { runQueueInFallbackScope(context) }
+                    .onFailure { runQueuesInFallbackScope(context) }
             }
         }
 
@@ -732,8 +851,12 @@ class BackgroundImportService : Service() {
         }
 
         fun cancelAll(context: Context) {
-            pendingQueue.clear()
-            fallbackJob?.cancel()
+            catalogQueue.clear()
+            downloadQueue.clear()
+            activeOrQueuedKeys.clear()
+            fallbackCatalogJob?.cancel()
+            fallbackDownloadJob?.cancel()
+            activeWorkerCount.set(0)
             _progress.value = null
             DownloadHistoryManager.markAllInProgressCancelled()
             val intent = Intent(context.applicationContext, BackgroundImportService::class.java).apply {

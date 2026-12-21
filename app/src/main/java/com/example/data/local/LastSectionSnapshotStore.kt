@@ -182,8 +182,26 @@ object LastSectionSnapshotStore {
      * binary GZIP file in ~3 ms so Frame 1 NEVER flashes a blank loading spinner.
      */
     fun getOrLoadFast(context: Context): LastSectionSnapshot? {
-        inMemorySnapshot?.let { return it }
-        return readCachedOrLoad(context.applicationContext)
+        val loaded = inMemorySnapshot ?: readCachedOrLoad(context.applicationContext) ?: return null
+        return stripHiddenFromSnapshot(context.applicationContext, loaded)
+    }
+
+    private fun stripHiddenFromSnapshot(context: Context, snapshot: LastSectionSnapshot): LastSectionSnapshot {
+        val cleaned = snapshot.comics.filterNot { HiddenVaultGuard.isSnapshotItemHidden(context, it) }
+        val continueStillAllowed = snapshot.continueReadingComicId?.takeIf { id ->
+            !HiddenVaultGuard.isHiddenLocked(context, id = id)
+        }
+        if (cleaned.size == snapshot.comics.size && continueStillAllowed == snapshot.continueReadingComicId) {
+            return snapshot
+        }
+        val removed = snapshot.comics.size - cleaned.size
+        val sanitized = snapshot.copy(
+            continueReadingComicId = continueStillAllowed,
+            comics = cleaned,
+            totalCatalogCount = (snapshot.totalCatalogCount - removed).coerceAtLeast(cleaned.size)
+        )
+        inMemorySnapshot = sanitized
+        return sanitized
     }
 
     /**
@@ -193,8 +211,12 @@ object LastSectionSnapshotStore {
     fun purgeHiddenIds(context: Context?, hiddenIds: Set<Long>) {
         if (hiddenIds.isEmpty()) return
         val current = inMemorySnapshot ?: context?.let { readCachedOrLoad(it.applicationContext) } ?: return
-        val cleanedComics = current.comics.filterNot { it.id in hiddenIds }
-        val nextContinue = current.continueReadingComicId?.takeIf { it !in hiddenIds }
+        val cleanedComics = current.comics.filterNot { item ->
+            item.id in hiddenIds || HiddenVaultGuard.isSnapshotItemHidden(context, item)
+        }
+        val nextContinue = current.continueReadingComicId?.takeIf { id ->
+            id !in hiddenIds && !HiddenVaultGuard.isHiddenLocked(context, id = id)
+        }
         val updated = current.copy(
             savedAtMs = System.currentTimeMillis(),
             continueReadingComicId = nextContinue,
@@ -209,9 +231,9 @@ object LastSectionSnapshotStore {
     }
 
     fun readCachedOrLoad(context: Context): LastSectionSnapshot? {
-        inMemorySnapshot?.let { return it }
+        inMemorySnapshot?.let { return stripHiddenFromSnapshot(context.applicationContext, it) }
         synchronized(loadLock) {
-            inMemorySnapshot?.let { return it }
+            inMemorySnapshot?.let { return stripHiddenFromSnapshot(context.applicationContext, it) }
             return try {
                 // Clean up obsolete legacy JSON snapshots silently
                 runCatching {
@@ -231,8 +253,9 @@ object LastSectionSnapshotStore {
                     } else {
                         loaded
                     }
-                    inMemorySnapshot = capped
-                    capped
+                    val sanitized = stripHiddenFromSnapshot(context.applicationContext, capped)
+                    inMemorySnapshot = sanitized
+                    sanitized
                 } else {
                     runCatching { file.delete() }
                     null
@@ -291,14 +314,20 @@ object LastSectionSnapshotStore {
 
     fun writeAtomic(context: Context, snapshot: LastSectionSnapshot) {
         try {
-            val cappedComics = if (snapshot.comics.size > LastSectionSnapshot.MAX_SNAPSHOT_COMICS) {
-                snapshot.comics.take(LastSectionSnapshot.MAX_SNAPSHOT_COMICS)
+            val safeComics = snapshot.comics
+                .filterNot { HiddenVaultGuard.isSnapshotItemHidden(context.applicationContext, it) }
+            val cappedComics = if (safeComics.size > LastSectionSnapshot.MAX_SNAPSHOT_COMICS) {
+                safeComics.take(LastSectionSnapshot.MAX_SNAPSHOT_COMICS)
             } else {
-                snapshot.comics
+                safeComics
+            }
+            val safeContinueId = snapshot.continueReadingComicId?.takeIf { id ->
+                !HiddenVaultGuard.isHiddenLocked(context.applicationContext, id = id)
             }
             val normalized = snapshot.copy(
                 version = LastSectionSnapshot.SNAPSHOT_VERSION,
                 savedAtMs = if (snapshot.savedAtMs > 0L) snapshot.savedAtMs else System.currentTimeMillis(),
+                continueReadingComicId = safeContinueId,
                 comics = cappedComics
             )
             inMemorySnapshot = normalized

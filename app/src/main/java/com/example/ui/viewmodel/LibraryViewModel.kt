@@ -1104,6 +1104,8 @@ class LibraryViewModel(
         optimisticDeletedIds.update { it + targetSet }
         selectedComicIds.update { it - targetSet }
         clearTransientUiTracesForHiddenIds(targetSet)
+        com.example.data.local.HiddenVaultGuard.forgetDeletedComics(appContext, listOf(comic), extraIds = targetSet)
+        runCatching { com.example.data.local.LastSectionSnapshotStore.purgeHiddenIds(appContext, targetSet) }
         com.example.data.repository.DownloadHistoryManager.purgeHiddenComics(
             hiddenComicIds = targetSet,
             hiddenTitles = setOf(comic.title),
@@ -1188,6 +1190,8 @@ class LibraryViewModel(
         selectionActionMode.value = null
         selectedComicIds.value = emptySet()
         clearTransientUiTracesForHiddenIds(targetSet)
+        com.example.data.local.HiddenVaultGuard.forgetDeletedComics(appContext, targets, extraIds = targetSet)
+        runCatching { com.example.data.local.LastSectionSnapshotStore.purgeHiddenIds(appContext, targetSet) }
         com.example.data.repository.DownloadHistoryManager.purgeHiddenComics(
             hiddenComicIds = targetSet,
             hiddenTitles = targets.map { it.title }.toSet(),
@@ -1208,12 +1212,20 @@ class LibraryViewModel(
         val targetIds = selectedComicIds.value.toList()
         if (targetIds.isEmpty()) return
         val targetSet = targetIds.toSet()
-        val targetTitles = uiState.value.allComics.filter { it.id in targetSet }.map { it.title }.toSet()
-        // Instant 0ms UI removal + wipe selection, open sheets, downloads, notifications, and snapshot traces
+        val targetComics = uiState.value.allComics.filter { it.id in targetSet }
+        val targetTitles = targetComics.map { it.title }.toSet()
+        // Instant 0ms UI removal + persistent vault lock + wipe selection, open sheets, downloads, notifications, and snapshot traces
         optimisticHiddenOverrides.update { current -> current + targetIds.associateWith { true } }
         selectionActionMode.value = null
         selectedComicIds.value = emptySet()
         clearTransientUiTracesForHiddenIds(targetSet)
+        com.example.data.local.HiddenVaultGuard.markComicsHidden(
+            context = appContext,
+            comics = targetComics,
+            extraIds = targetSet,
+            commitSync = false
+        )
+        runCatching { com.example.data.local.LastSectionSnapshotStore.purgeHiddenIds(appContext, targetSet) }
         com.example.data.repository.DownloadHistoryManager.purgeHiddenComics(
             hiddenComicIds = targetSet,
             hiddenTitles = targetTitles,
@@ -1237,10 +1249,17 @@ class LibraryViewModel(
         if (targetIds.isEmpty()) return
         val targetSet = targetIds.toSet()
         val targetTitles = node.allComics.map { it.title }.toSet()
-        // Instant 0ms UI removal + leave hidden folder + wipe all UI/downloads/notification traces
+        // Instant 0ms UI removal + persistent vault lock + leave hidden folder + wipe all UI/downloads/notification traces
         optimisticHiddenOverrides.update { current -> current + targetIds.associateWith { true } }
         selectedComicIds.update { it - targetSet }
         clearTransientUiTracesForHiddenIds(targetSet)
+        com.example.data.local.HiddenVaultGuard.markComicsHidden(
+            context = appContext,
+            comics = node.allComics,
+            extraIds = targetSet,
+            commitSync = false
+        )
+        runCatching { com.example.data.local.LastSectionSnapshotStore.purgeHiddenIds(appContext, targetSet) }
         com.example.data.repository.DownloadHistoryManager.purgeHiddenComics(
             hiddenComicIds = targetSet,
             hiddenTitles = targetTitles,
@@ -1339,6 +1358,12 @@ class LibraryViewModel(
         val ids = comics.map { it.id }
         val idSet = ids.toSet()
         optimisticHiddenOverrides.update { current -> current + ids.associateWith { false } }
+        com.example.data.local.HiddenVaultGuard.markComicsUnhidden(
+            context = appContext,
+            comics = comics,
+            extraIds = idSet,
+            commitSync = false
+        )
         snackbarMessage.value = "${comics.size} HQ(s) restaurada(s) para a estante."
         viewModelScope.launch {
             comicRepository.setComicsHiddenState(ids, isHidden = false)
@@ -1356,6 +1381,8 @@ class LibraryViewModel(
         val targetSet = comics.map { it.id }.toSet()
         optimisticDeletedIds.update { it + targetSet }
         clearTransientUiTracesForHiddenIds(targetSet)
+        com.example.data.local.HiddenVaultGuard.forgetDeletedComics(appContext, comics, extraIds = targetSet)
+        runCatching { com.example.data.local.LastSectionSnapshotStore.purgeHiddenIds(appContext, targetSet) }
         com.example.data.repository.DownloadHistoryManager.purgeHiddenComics(
             hiddenComicIds = targetSet,
             hiddenTitles = comics.map { it.title }.toSet(),

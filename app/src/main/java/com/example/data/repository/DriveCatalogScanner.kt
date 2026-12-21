@@ -578,7 +578,7 @@ class DriveCatalogScanner(
             val dismissedIds = runCatching { getDismissedDriveIds() }.getOrDefault(emptySet())
             val existingByDriveId = HashMap<String, ComicEntity>()
             val existingByRemoteUrl = HashMap<String, ComicEntity>()
-            comicDao.getAllComicsOnce().forEach { c ->
+            comicDao.getAllComicsSafelyPaged().forEach { c ->
                 c.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { existingByDriveId[it] = c }
                 c.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { existingByRemoteUrl[it] = c }
             }
@@ -1024,7 +1024,7 @@ class DriveCatalogScanner(
             val dismissedIds = runCatching { getDismissedDriveIds() }.getOrDefault(emptySet())
             val existingByDriveId = HashMap<String, ComicEntity>()
             val existingByRemoteUrl = HashMap<String, ComicEntity>()
-            comicDao.getAllComicsOnce().forEach { c ->
+            comicDao.getAllComicsSafelyPaged().forEach { c ->
                 c.driveFileId?.trim()?.takeIf { it.isNotBlank() }?.let { existingByDriveId[it] = c }
                 c.remoteUrl?.trim()?.takeIf { it.isNotBlank() }?.let { existingByRemoteUrl[it] = c }
             }

@@ -184,7 +184,8 @@ class BackgroundImportService : Service() {
 
         if (downloadProcessorJob?.isActive != true && downloadQueue.isNotEmpty()) {
             downloadProcessorJob = serviceScope.launch {
-                val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
+                val lowBandwidth = repo.isLowBandwidthDownloadMode()
+                val downloadSemaphore = Semaphore(if (lowBandwidth) 1 else MAX_CONCURRENT_DOWNLOADS)
                 val activeJobs = mutableListOf<Job>()
                 try {
                     while (true) {
@@ -734,7 +735,8 @@ class BackgroundImportService : Service() {
 
             if (fallbackDownloadJob?.isActive != true && downloadQueue.isNotEmpty()) {
                 fallbackDownloadJob = fallbackScope.launch {
-                    val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
+                    val lowBandwidth = repo.isLowBandwidthDownloadMode()
+                    val downloadSemaphore = Semaphore(if (lowBandwidth) 1 else MAX_CONCURRENT_DOWNLOADS)
                     val jobs = mutableListOf<Job>()
                     while (true) {
                         val task = downloadQueue.poll() ?: break

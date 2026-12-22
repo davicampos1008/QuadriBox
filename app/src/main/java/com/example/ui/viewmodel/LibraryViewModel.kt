@@ -32,6 +32,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
@@ -46,6 +47,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.text.Normalizer
+import java.util.concurrent.ConcurrentHashMap
 
 enum class LibraryFilter(val labelPt: String) {
     ALL("Todos"),
@@ -191,8 +194,10 @@ data class LibraryUiState(
     val activeFranchiseFolder: ComicFranchiseFolder? = null,
     val activeFolderGroup: ComicFolderGroup? = null,
     val continueReadingComic: ComicEntity? = null,
+    val nextFolderComicForContinue: ComicEntity? = null,
     val hiddenContinueReadingComic: ComicEntity? = null,
     val searchQuery: String = "",
+    val isSimilarSearchResults: Boolean = false,
     val filter: LibraryFilter = LibraryFilter.ALL,
     val sort: LibrarySort = LibrarySort.RECENT,
     val groupBySeries: Boolean = true,
@@ -226,6 +231,18 @@ class LibraryViewModel(
 ) : ViewModel() {
 
     private val searchQuery = MutableStateFlow("")
+    /** Un-debounced live search text so OutlinedTextField never drops or resets keystrokes. */
+    val searchInputText: StateFlow<String> = searchQuery.asStateFlow()
+
+    private val folderScrollPositions = ConcurrentHashMap<String, Pair<Int, Int>>()
+
+    fun saveFolderScrollPosition(folderKey: String, index: Int, offset: Int) {
+        folderScrollPositions[folderKey] = index.coerceAtLeast(0) to offset.coerceAtLeast(0)
+    }
+
+    fun getFolderScrollPosition(folderKey: String): Pair<Int, Int>? =
+        folderScrollPositions[folderKey]
+
     private val selectedFilter = MutableStateFlow(
         LibraryFilter.entries.firstOrNull { it.name == initialSnapshot?.libraryFilter } ?: LibraryFilter.ALL
     )
@@ -287,6 +304,7 @@ class LibraryViewModel(
         val pathSegmentsById: Map<Long, List<String>>,
         val franchiseById: Map<Long, String>,
         val continueReadingComic: ComicEntity?,
+        val nextFolderComicForContinue: ComicEntity?,
         val hiddenContinueReadingComic: ComicEntity?,
         val offlineCount: Int,
         val cloudOnlyCount: Int,
@@ -296,6 +314,7 @@ class LibraryViewModel(
     private data class OrganizedCatalogData(
         val base: CollectionBaseData,
         val filteredComics: List<ComicEntity>,
+        val isSimilarSearchResults: Boolean,
         val folderGroups: List<ComicFolderGroup>,
         val franchiseFolders: List<ComicFranchiseFolder>,
         val rootFolderNodes: List<ComicFolderNode>,
@@ -372,7 +391,9 @@ class LibraryViewModel(
         val activeFranchiseFolder: ComicFranchiseFolder? = null,
         val activeFolderGroup: ComicFolderGroup? = null,
         val continueReadingComic: ComicEntity? = null,
+        val nextFolderComicForContinue: ComicEntity? = null,
         val hiddenContinueReadingComic: ComicEntity? = null,
+        val isSimilarSearchResults: Boolean = false,
         val queryConfig: FilterSortConfig = FilterSortConfig("", LibraryFilter.ALL, LibrarySort.RECENT, true),
         val cloudOnlyCount: Int = 0,
         val offlineCount: Int = 0,
@@ -484,6 +505,9 @@ class LibraryViewModel(
                 visibleComics = normalizedComics,
                 fallbackUnreadOffline = firstUnreadOffline
             )
+            val nextFolderComic = publicContinueComic?.let { current ->
+                ComicRepository.findNextComicInSameFolder(current, normalizedComics)
+            }
             val hiddenContinueComic = selectHiddenContinueReadingComic(normalizedHidden)
 
             val hiddenFolderNodes = if (normalizedHidden.isEmpty()) {
@@ -506,6 +530,7 @@ class LibraryViewModel(
                 pathSegmentsById = pathSegmentsById,
                 franchiseById = franchiseById,
                 continueReadingComic = publicContinueComic,
+                nextFolderComicForContinue = nextFolderComic,
                 hiddenContinueReadingComic = hiddenContinueComic,
                 offlineCount = offlineCount,
                 cloudOnlyCount = normalizedComics.size - offlineCount,
@@ -535,11 +560,11 @@ class LibraryViewModel(
             return if (cmpNum != 0) cmpNum else ComicMetadataParser.naturalCompare(a.title, b.title)
         }
 
-        val filteredUnsorted = if (cfg.filter == LibraryFilter.ALL && query.isBlank()) {
+        val filterMatched = if (cfg.filter == LibraryFilter.ALL) {
             comics
         } else {
             comics.filter { comic ->
-                val matchesFilter = when (cfg.filter) {
+                when (cfg.filter) {
                     LibraryFilter.ALL -> true
                     LibraryFilter.CLOUD_ONLY -> comic.isCloudOnly
                     LibraryFilter.OFFLINE -> !comic.isCloudOnly
@@ -547,26 +572,36 @@ class LibraryViewModel(
                     LibraryFilter.FAVORITES -> comic.isFavorite
                     LibraryFilter.COMPLETED -> comic.isCompleted
                 }
-                if (!matchesFilter) return@filter false
-                if (query.isBlank()) return@filter true
-
-                val cleanFolder = cachedFolderName(comic).lowercase()
-                val franchise = base.franchiseById[comic.id].orEmpty().lowercase()
-                comic.title.lowercase().contains(query) ||
-                    comic.seriesName.lowercase().contains(query) ||
-                    cleanFolder.contains(query) ||
-                    franchise.contains(query) ||
-                    comic.folderPath.lowercase().contains(query) ||
-                    comic.author.lowercase().contains(query)
             }
         }
 
-        // Skip sorting thousands of flat rows when browsing the folder tree without a search query,
-        // because buildFolderTree already sorts each folder's directComics & subfolders in place.
-        val filtered = if (cfg.groupBySeries && query.isBlank()) {
-            filteredUnsorted
+        val (filteredUnsorted, usedSimilarFallback) = if (query.isBlank()) {
+            filterMatched to false
         } else {
-            when (cfg.sort) {
+            val primarySearch = searchComicsWithFuzzyFallback(
+                comics = filterMatched,
+                rawQuery = cfg.query,
+                folderById = base.folderById,
+                franchiseById = base.franchiseById
+            )
+            // If active chip filter hid matches, broaden similar fallback to the full visible shelf
+            if (primarySearch.first.isEmpty() && cfg.filter != LibraryFilter.ALL) {
+                searchComicsWithFuzzyFallback(
+                    comics = comics,
+                    rawQuery = cfg.query,
+                    folderById = base.folderById,
+                    franchiseById = base.franchiseById
+                )
+            } else {
+                primarySearch
+            }
+        }
+
+        // Preserve similarity ranking when fuzzy fallback matched; otherwise apply user sort
+        val filtered = when {
+            usedSimilarFallback -> filteredUnsorted
+            cfg.groupBySeries && query.isBlank() -> filteredUnsorted
+            else -> when (cfg.sort) {
                 LibrarySort.RECENT -> filteredUnsorted.sortedByDescending { it.lastReadAt ?: it.addedAt }
                 LibrarySort.TITLE -> filteredUnsorted.sortedWith { a, b -> ComicMetadataParser.naturalCompare(a.title, b.title) }
                 LibrarySort.SERIES -> filteredUnsorted.sortedWith(
@@ -593,6 +628,7 @@ class LibraryViewModel(
         OrganizedCatalogData(
             base = base,
             filteredComics = filtered,
+            isSimilarSearchResults = usedSimilarFallback,
             folderGroups = emptyList(),
             franchiseFolders = emptyList(),
             rootFolderNodes = rootFolderNodes,
@@ -629,7 +665,9 @@ class LibraryViewModel(
             activeFranchiseFolder = activeFranchiseFolder,
             activeFolderGroup = activeFolderGroup,
             continueReadingComic = org.base.continueReadingComic,
+            nextFolderComicForContinue = org.base.nextFolderComicForContinue,
             hiddenContinueReadingComic = org.base.hiddenContinueReadingComic,
+            isSimilarSearchResults = org.isSimilarSearchResults,
             queryConfig = org.filterConfig,
             cloudOnlyCount = org.base.cloudOnlyCount,
             offlineCount = org.base.offlineCount,
@@ -666,8 +704,10 @@ class LibraryViewModel(
             activeFranchiseFolder = catalog.activeFranchiseFolder,
             activeFolderGroup = catalog.activeFolderGroup,
             continueReadingComic = catalog.continueReadingComic,
+            nextFolderComicForContinue = catalog.nextFolderComicForContinue,
             hiddenContinueReadingComic = catalog.hiddenContinueReadingComic,
             searchQuery = catalog.queryConfig.query,
+            isSimilarSearchResults = catalog.isSimilarSearchResults,
             filter = catalog.queryConfig.filter,
             sort = catalog.queryConfig.sort,
             groupBySeries = catalog.queryConfig.groupBySeries,
@@ -999,6 +1039,20 @@ class LibraryViewModel(
 
     fun showMessage(message: String) {
         snackbarMessage.value = message
+    }
+
+    fun downloadComicOfflineInBackground(context: Context, comic: ComicEntity) {
+        if (!comic.isCloudOnly) return
+        BackgroundImportService.enqueue(
+            context = context,
+            task = BackgroundImportTask.DownloadOrUnpackCloudComic(
+                comicId = comic.id,
+                comicTitle = comic.title,
+                openWhenReady = false,
+                isPrivate = comic.isHidden
+            )
+        )
+        snackbarMessage.value = "Baixando próximo volume \"${comic.title}\" em 2º plano…"
     }
 
     fun clearSnackbar() {
@@ -1561,6 +1615,10 @@ class LibraryViewModel(
             }
             val activeNode = resolveFolderNodeByPath(roots, snapshot.folderPath)
 
+            val nextContinueComic = continueComic?.let { current ->
+                ComicRepository.findNextComicInSameFolder(current, comics)
+            }
+
             return LibraryUiState(
                 isLibraryLoaded = true,
                 allComics = comics,
@@ -1569,6 +1627,7 @@ class LibraryViewModel(
                 currentFolderPath = activeNode?.pathSegments ?: emptyList(),
                 activeFolderNode = activeNode,
                 continueReadingComic = continueComic,
+                nextFolderComicForContinue = nextContinueComic,
                 filter = filter,
                 sort = sort,
                 groupBySeries = snapshot.groupBySeries,
@@ -1731,11 +1790,8 @@ class LibraryViewModel(
             }
 
             fun sortFolderNodes(nodes: List<ComicFolderNode>): List<ComicFolderNode> {
-                return when (sort) {
-                    LibrarySort.RECENT -> nodes.sortedByDescending { it.latestTimestamp }
-                    LibrarySort.TITLE, LibrarySort.SERIES -> nodes.sortedWith { a, b ->
-                        ComicMetadataParser.naturalCompare(a.name, b.name)
-                    }
+                return nodes.sortedWith { a, b ->
+                    ComicMetadataParser.naturalCompare(a.name, b.name)
                 }
             }
 
@@ -1824,15 +1880,7 @@ class LibraryViewModel(
             }
 
             val materializedRoots = virtualRoot.children.values.map { materialize(it, emptyList()) }
-            val siteRoot = materializedRoots.firstOrNull {
-                it.name.equals(ComicRepository.SITE_DOWNLOADS_ROOT_FOLDER, ignoreCase = true)
-            }
-            val regularRoots = sortFolderNodes(
-                materializedRoots.filterNot {
-                    it.name.equals(ComicRepository.SITE_DOWNLOADS_ROOT_FOLDER, ignoreCase = true)
-                }
-            )
-            return if (siteRoot != null) listOf(siteRoot) + regularRoots else regularRoots
+            return sortFolderNodes(materializedRoots)
         }
 
         internal fun buildFranchiseFolders(
@@ -1894,15 +1942,8 @@ class LibraryViewModel(
                         averageProgress = mergedGroup.averageProgress
                     )
                 }
-                .let { folders ->
-                    when (sort) {
-                        LibrarySort.RECENT -> folders.sortedByDescending { grp ->
-                            grp.allComics.maxOfOrNull { it.lastReadAt ?: it.addedAt } ?: 0L
-                        }
-                        LibrarySort.TITLE, LibrarySort.SERIES -> folders.sortedWith { a, b ->
-                            ComicMetadataParser.naturalCompare(a.franchiseName, b.franchiseName)
-                        }
-                    }
+                .sortedWith { a, b ->
+                    ComicMetadataParser.naturalCompare(a.franchiseName, b.franchiseName)
                 }
 
             return if (siteSubfolders.isNotEmpty()) {
@@ -1955,6 +1996,150 @@ class LibraryViewModel(
                 }
             }
             return out
+        }
+
+        private val COMBINING_MARKS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+
+        internal fun normalizeForSearch(raw: String): String {
+            if (raw.isBlank()) return ""
+            val nfd = Normalizer.normalize(raw.lowercase(), Normalizer.Form.NFD)
+            val noAccents = COMBINING_MARKS_REGEX.replace(nfd, "")
+            return NON_ALNUM_REGEX.replace(noAccents, " ").trim()
+        }
+
+        private fun buildBigrams(text: String): Set<String> {
+            val compact = text.replace(" ", "")
+            if (compact.length < 2) return if (compact.isEmpty()) emptySet() else setOf(compact)
+            val set = HashSet<String>(compact.length)
+            for (i in 0 until compact.length - 1) {
+                set.add(compact.substring(i, i + 2))
+            }
+            return set
+        }
+
+        private fun diceSimilarity(a: Set<String>, b: Set<String>): Double {
+            if (a.isEmpty() || b.isEmpty()) return 0.0
+            var shared = 0
+            for (item in a) {
+                if (item in b) shared++
+            }
+            return (2.0 * shared) / (a.size + b.size)
+        }
+
+        private fun boundedLevenshtein(a: String, b: String, maxDist: Int = 3): Int {
+            val la = a.length
+            val lb = b.length
+            if (kotlin.math.abs(la - lb) > maxDist) return maxDist + 1
+            if (la == 0) return lb
+            if (lb == 0) return la
+            var prev = IntArray(lb + 1) { it }
+            var curr = IntArray(lb + 1)
+            for (i in 1..la) {
+                curr[0] = i
+                var rowMin = i
+                val ca = a[i - 1]
+                for (j in 1..lb) {
+                    val cost = if (ca == b[j - 1]) 0 else 1
+                    val v = minOf(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+                    curr[j] = v
+                    if (v < rowMin) rowMin = v
+                }
+                if (rowMin > maxDist) return maxDist + 1
+                val tmp = prev
+                prev = curr
+                curr = tmp
+            }
+            return prev[lb]
+        }
+
+        /**
+         * Smart accent- & punctuation-insensitive search with automatic fuzzy/similar-title fallback:
+         * 1) Returns exact normalized substring + multi-token matches (`usedSimilarFallback = false`).
+         * 2) When zero exact matches exist, scores every comic by bigram Dice similarity, token prefix
+         *    overlap, and typo-tolerant Levenshtein distance to return the closest similar titles (`usedSimilarFallback = true`).
+         */
+        internal fun searchComicsWithFuzzyFallback(
+            comics: List<ComicEntity>,
+            rawQuery: String,
+            folderById: Map<Long, String> = emptyMap(),
+            franchiseById: Map<Long, String> = emptyMap(),
+            maxSimilarResults: Int = 40
+        ): Pair<List<ComicEntity>, Boolean> {
+            val normQuery = normalizeForSearch(rawQuery)
+            if (normQuery.isBlank()) return comics to false
+            val queryTokens = normQuery.split(' ').filter { it.isNotBlank() }
+
+            // Tier 1: Accent- & punctuation-insensitive exact / multi-token match
+            val exactMatches = ArrayList<ComicEntity>()
+            for (comic in comics) {
+                val haystack = buildString(128) {
+                    append(normalizeForSearch(comic.title))
+                    append(' ')
+                    append(normalizeForSearch(comic.seriesName))
+                    append(' ')
+                    append(normalizeForSearch(folderById[comic.id].orEmpty()))
+                    append(' ')
+                    append(normalizeForSearch(franchiseById[comic.id].orEmpty()))
+                    append(' ')
+                    append(normalizeForSearch(comic.folderPath))
+                    if (comic.author.isNotBlank()) {
+                        append(' ')
+                        append(normalizeForSearch(comic.author))
+                    }
+                }
+                if (haystack.contains(normQuery) || (queryTokens.size > 1 && queryTokens.all { haystack.contains(it) })) {
+                    exactMatches.add(comic)
+                }
+            }
+            if (exactMatches.isNotEmpty() || normQuery.length < 2) {
+                return exactMatches to false
+            }
+
+            // Tier 2: Similar-title fuzzy fallback (handles typos, partial words, and related titles)
+            val queryBigrams = buildBigrams(normQuery)
+            val scored = ArrayList<Pair<ComicEntity, Double>>()
+            for (comic in comics) {
+                val normTitle = normalizeForSearch(comic.title)
+                val normFolder = normalizeForSearch(folderById[comic.id] ?: comic.seriesName)
+                val normPath = normalizeForSearch(comic.folderPath)
+
+                val titleDice = diceSimilarity(queryBigrams, buildBigrams(normTitle))
+                val folderDice = if (normFolder.isNotBlank()) diceSimilarity(queryBigrams, buildBigrams(normFolder)) else 0.0
+                val pathDice = if (normPath.isNotBlank()) diceSimilarity(queryBigrams, buildBigrams(normPath)) else 0.0
+
+                val candidateWords = ("$normTitle $normFolder").split(' ').filter { it.length >= 2 }
+                var tokenScoreSum = 0.0
+                for (qt in queryTokens) {
+                    var bestWordScore = 0.0
+                    for (cw in candidateWords) {
+                        val s = when {
+                            cw == qt -> 1.0
+                            cw.startsWith(qt) || qt.startsWith(cw) -> 0.85
+                            cw.contains(qt) || qt.contains(cw) -> 0.72
+                            else -> {
+                                val maxD = if (qt.length <= 4) 1 else 2
+                                val dist = boundedLevenshtein(qt, cw, maxD)
+                                if (dist <= maxD) {
+                                    1.0 - (dist.toDouble() / maxOf(qt.length, cw.length).coerceAtLeast(1))
+                                } else 0.0
+                            }
+                        }
+                        if (s > bestWordScore) bestWordScore = s
+                        if (bestWordScore >= 0.99) break
+                    }
+                    tokenScoreSum += bestWordScore
+                }
+                val tokenAvg = if (queryTokens.isNotEmpty()) tokenScoreSum / queryTokens.size else 0.0
+                val combined = maxOf(titleDice, folderDice * 0.96, pathDice * 0.85, tokenAvg * 0.95)
+                if (combined >= 0.34) {
+                    scored.add(comic to combined)
+                }
+            }
+
+            if (scored.isEmpty()) return emptyList<ComicEntity>() to false
+            scored.sortWith(compareByDescending<Pair<ComicEntity, Double>> { it.second }.thenBy { it.first.title })
+            return scored.take(maxSimilarResults).map { it.first } to true
         }
     }
 }

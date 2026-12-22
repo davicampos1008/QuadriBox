@@ -80,6 +80,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -159,6 +161,7 @@ fun LibraryScreen(
     showPrivacyBlackout: Boolean = false
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val searchInputText by viewModel.searchInputText.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val gridState = rememberLazyGridState()
@@ -188,14 +191,58 @@ fun LibraryScreen(
     }
 
     var previousFolderKey by remember { mutableStateOf<String?>(null) }
+    var isRestoringFolderScroll by remember { mutableStateOf(true) }
     val currentFolderKey = remember(uiState.currentFolderPath) {
         uiState.currentFolderPath.joinToString("/")
     }
-    LaunchedEffect(currentFolderKey) {
-        if (previousFolderKey != null && previousFolderKey != currentFolderKey) {
-            gridState.scrollToItem(0)
+    val openFolderPreservingScroll: (com.example.ui.viewmodel.ComicFolderNode) -> Unit = { targetNode ->
+        viewModel.saveFolderScrollPosition(
+            folderKey = currentFolderKey,
+            index = gridState.firstVisibleItemIndex,
+            offset = gridState.firstVisibleItemScrollOffset
+        )
+        viewModel.openFolderNode(targetNode)
+    }
+
+    // Continuously record scroll position for the active folder once restoration completes
+    LaunchedEffect(gridState, currentFolderKey) {
+        snapshotFlow {
+            gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+        }.collect { (idx, offset) ->
+            if (!isRestoringFolderScroll) {
+                viewModel.saveFolderScrollPosition(currentFolderKey, idx, offset)
+            }
         }
-        previousFolderKey = currentFolderKey
+    }
+
+    // Depth-aware scroll restoration:
+    // - Drilling DEEPER into a subfolder starts cleanly at top (0, 0).
+    // - Returning BACK to parent/root OR re-entering LibraryScreen restores exact saved position (e.g. folder #40 of 50).
+    LaunchedEffect(currentFolderKey) {
+        isRestoringFolderScroll = true
+        val prevKey = previousFolderKey
+        val prevDepth = prevKey?.takeIf { it.isNotEmpty() }?.split("/")?.size ?: 0
+        val currDepth = currentFolderKey.takeIf { it.isNotEmpty() }?.split("/")?.size ?: 0
+        try {
+            if (prevKey != null && prevKey != currentFolderKey && currDepth > prevDepth) {
+                gridState.scrollToItem(0, 0)
+            } else {
+                val (savedIdx, savedOffset) = viewModel.getFolderScrollPosition(currentFolderKey) ?: (0 to 0)
+                if (savedIdx > 0 || savedOffset > 0) {
+                    if (gridState.layoutInfo.totalItemsCount <= savedIdx) {
+                        kotlinx.coroutines.withTimeoutOrNull(800L) {
+                            snapshotFlow { gridState.layoutInfo.totalItemsCount }.first { it > savedIdx }
+                        }
+                    }
+                    gridState.scrollToItem(savedIdx, savedOffset)
+                } else if (prevKey != null && prevKey != currentFolderKey) {
+                    gridState.scrollToItem(0, 0)
+                }
+            }
+        } finally {
+            previousFolderKey = currentFolderKey
+            isRestoringFolderScroll = false
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -582,16 +629,19 @@ fun LibraryScreen(
                 }
             }
 
-            // Always-accessible smart search bar (searches local shelf + auto-fallback to Google repositories!)
+            // Always-accessible smart search bar (instant input + fuzzy similar-title fallback + online fallback)
             item(span = { GridItemSpan(maxLineSpan) }) {
                 OutlinedTextField(
-                    value = uiState.searchQuery,
+                    value = searchInputText,
                     onValueChange = viewModel::onSearchChange,
                     placeholder = { Text(stringResource(R.string.library_search_hint)) },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                     trailingIcon = {
-                        if (uiState.searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { viewModel.onSearchChange("") }) {
+                        if (searchInputText.isNotEmpty()) {
+                            IconButton(
+                                onClick = { viewModel.onSearchChange("") },
+                                modifier = Modifier.testTag("library_search_clear_button")
+                            ) {
                                 Icon(Icons.Default.Close, contentDescription = "Limpar busca")
                             }
                         }
@@ -620,7 +670,7 @@ fun LibraryScreen(
                         )
                     }
                 }
-            } else if (uiState.allComics.isEmpty() && uiState.searchQuery.isBlank()) {
+            } else if (uiState.allComics.isEmpty() && searchInputText.isBlank()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     EmptyLibraryShowcase(
                         onPickComicFiles = onPickComicFiles,
@@ -630,12 +680,17 @@ fun LibraryScreen(
                 }
             } else if (uiState.allComics.isNotEmpty()) {
                 // Featured "Continue Reading" Hero Card (hide while actively searching)
-                if (uiState.searchQuery.isBlank()) {
+                if (searchInputText.isBlank()) {
                     uiState.continueReadingComic?.let { heroComic ->
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             ContinueReadingHeroCard(
                                 comic = heroComic,
+                                nextFolderComic = uiState.nextFolderComicForContinue,
                                 onContinue = { onOpenComic(heroComic) },
+                                onOpenNextFolderComic = { next -> onOpenComic(next) },
+                                onDownloadNextFolderComic = { next ->
+                                    viewModel.downloadComicOfflineInBackground(context, next)
+                                },
                                 onFindNextVolumes = { viewModel.openNextVolumesSearch(heroComic) }
                             )
                         }
@@ -702,11 +757,13 @@ fun LibraryScreen(
                 }
 
                 // Comics Grid:
+                // 0) Active search query -> show direct matching HQs immediately (with similar-title banner if fuzzy fallback matched)
                 // 1) Inside any nested folder (Marvel -> Individual -> Homem-Aranha -> HQ) -> Breadcrumbs + Subfolders + Direct HQs
-                // 2) Root Shelf (Pastas mode) -> Root Folder Cards
+                // 2) Root Shelf (Pastas mode) -> Alphabetical Root Folder Cards
                 // 3) Flat All Comics mode -> All ComicCoverCards
+                val isSearching = uiState.searchQuery.isNotBlank()
                 val openedNode = uiState.activeFolderNode
-                if (uiState.groupBySeries && openedNode != null) {
+                if (!isSearching && uiState.groupBySeries && openedNode != null) {
                     item(span = { GridItemSpan(maxLineSpan) }, key = "opened_tree_folder_header") {
                         Surface(
                             shape = MaterialTheme.shapes.large,
@@ -872,7 +929,7 @@ fun LibraryScreen(
                             if (isListMode) {
                                 FolderTreeListRow(
                                     node = childNode,
-                                    onOpenFolder = { viewModel.openFolderNode(childNode) },
+                                    onOpenFolder = { openFolderPreservingScroll(childNode) },
                                     onDownloadFolderOffline = {
                                         onDownloadFolderOffline(childNode.name, childNode.allComics)
                                     },
@@ -884,7 +941,7 @@ fun LibraryScreen(
                             } else {
                                 FolderTreeCard(
                                     node = childNode,
-                                    onOpenFolder = { viewModel.openFolderNode(childNode) },
+                                    onOpenFolder = { openFolderPreservingScroll(childNode) },
                                     onDownloadFolderOffline = {
                                         onDownloadFolderOffline(childNode.name, childNode.allComics)
                                     },
@@ -935,7 +992,7 @@ fun LibraryScreen(
                             }
                         }
                     }
-                } else if (uiState.groupBySeries && uiState.rootFolderNodes.isNotEmpty()) {
+                } else if (!isSearching && uiState.groupBySeries && uiState.rootFolderNodes.isNotEmpty()) {
                     items(
                         items = uiState.rootFolderNodes,
                         key = { "tree_root_${it.fullPathKey}" },
@@ -947,7 +1004,7 @@ fun LibraryScreen(
                         if (isListMode) {
                             FolderTreeListRow(
                                 node = rootNode,
-                                onOpenFolder = { viewModel.openFolderNode(rootNode) },
+                                onOpenFolder = { openFolderPreservingScroll(rootNode) },
                                 onDownloadFolderOffline = {
                                     onDownloadFolderOffline(rootNode.name, rootNode.allComics)
                                 },
@@ -959,7 +1016,7 @@ fun LibraryScreen(
                         } else {
                             FolderTreeCard(
                                 node = rootNode,
-                                onOpenFolder = { viewModel.openFolderNode(rootNode) },
+                                onOpenFolder = { openFolderPreservingScroll(rootNode) },
                                 onDownloadFolderOffline = {
                                     onDownloadFolderOffline(rootNode.name, rootNode.allComics)
                                 },
@@ -971,6 +1028,37 @@ fun LibraryScreen(
                         }
                     }
                 } else if (uiState.filteredComics.isNotEmpty()) {
+                    if (isSearching && uiState.isSimilarSearchResults) {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "similar_search_banner") {
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("library_similar_search_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Nenhum título exato encontrado • Mostrando títulos semelhantes a \"${uiState.searchQuery.trim()}\"",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
                     items(
                         items = uiState.filteredComics,
                         key = { it.id },
@@ -1333,9 +1421,14 @@ private fun LibraryOnlineSearchCard(
 @Composable
 private fun ContinueReadingHeroCard(
     comic: ComicEntity,
+    nextFolderComic: ComicEntity?,
     onContinue: () -> Unit,
+    onOpenNextFolderComic: (ComicEntity) -> Unit,
+    onDownloadNextFolderComic: (ComicEntity) -> Unit,
     onFindNextVolumes: () -> Unit
 ) {
+    val isNearlyOrFullyDone = comic.isCompleted || comic.progressFraction >= 0.85f
+
     Surface(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -1364,77 +1457,182 @@ private fun ContinueReadingHeroCard(
                 )
                 .padding(14.dp)
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(86.dp)
-                        .aspectRatio(0.68f)
-                        .clip(MaterialTheme.shapes.small)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ComicArtworkCover(
-                        comic = comic,
-                        contentDescription = comic.title,
-                        compact = true,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    Box(
+                        modifier = Modifier
+                            .width(86.dp)
+                            .aspectRatio(0.68f)
+                            .clip(MaterialTheme.shapes.small)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    ) {
+                        ComicArtworkCover(
+                            comic = comic,
+                            contentDescription = comic.title,
+                            compact = true,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (comic.isCompleted) {
+                                "EDIÇÃO FINALIZADA"
+                            } else {
+                                stringResource(R.string.action_continue_reading).uppercase()
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = comic.title,
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val pct = (comic.progressFraction * 100).toInt()
+                        Text(
+                            text = "Página ${comic.currentPage + 1} de ${comic.totalPages.coerceAtLeast(1)} • $pct%",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        LinearProgressIndicator(
+                            progress = { comic.progressFraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+
+                        Row(
+                            modifier = Modifier.padding(top = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onContinue,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier.testTag("hero_continue_button")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(if (comic.isCompleted) "Reler" else "Ler Agora")
+                            }
+                            if (nextFolderComic != null && !isNearlyOrFullyDone) {
+                                OutlinedButton(
+                                    onClick = {
+                                        if (nextFolderComic.isCloudOnly) {
+                                            onDownloadNextFolderComic(nextFolderComic)
+                                        } else {
+                                            onOpenNextFolderComic(nextFolderComic)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.testTag("hero_next_folder_quick_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (nextFolderComic.isCloudOnly) Icons.Outlined.CloudDownload else Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(if (nextFolderComic.isCloudOnly) "Baixar Próx." else "Próx. Vol.")
+                                }
+                            } else if (nextFolderComic == null) {
+                                OutlinedButton(
+                                    onClick = onFindNextVolumes,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.testTag("hero_next_volumes_button")
+                                ) {
+                                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Próx. Vol.")
+                                }
+                            }
+                        }
+                    }
                 }
 
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.action_continue_reading).uppercase(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.secondary,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = comic.title,
-                        style = MaterialTheme.typography.titleLarge,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    val pct = (comic.progressFraction * 100).toInt()
-                    Text(
-                        text = "Página ${comic.currentPage + 1} de ${comic.totalPages.coerceAtLeast(1)} • $pct%",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    LinearProgressIndicator(
-                        progress = { comic.progressFraction },
+                // Proactive Next-Volume-in-Folder suggestion whenever current issue is nearly done or completed
+                if (nextFolderComic != null && isNearlyOrFullyDone) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(4.dp)),
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
-                    Row(
-                        modifier = Modifier.padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .testTag("hero_next_folder_suggestion_banner")
                     ) {
-                        Button(
-                            onClick = onContinue,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            modifier = Modifier.testTag("hero_continue_button")
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Ler Agora")
-                        }
-                        OutlinedButton(
-                            onClick = onFindNextVolumes,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            modifier = Modifier.testTag("hero_next_volumes_button")
-                        ) {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Próx. Vol.")
+                            Text(
+                                text = if (!nextFolderComic.isCloudOnly) {
+                                    "Próximo da pasta já baixado: ${nextFolderComic.title}"
+                                } else {
+                                    "Próximo da pasta disponível: ${nextFolderComic.title}"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (!nextFolderComic.isCloudOnly) {
+                                    Button(
+                                        onClick = { onOpenNextFolderComic(nextFolderComic) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("hero_open_next_folder_button")
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Abrir Próximo Volume",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = { onDownloadNextFolderComic(nextFolderComic) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("hero_download_next_folder_button")
+                                    ) {
+                                        Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Baixar Próximo",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = { onOpenNextFolderComic(nextFolderComic) },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("hero_stream_next_folder_button")
+                                    ) {
+                                        Text("Ler Online")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

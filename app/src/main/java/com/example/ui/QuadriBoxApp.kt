@@ -1030,6 +1030,69 @@ fun QuadriBoxApp(
                                             popUpTo(QuadriBoxRoutes.ROUTE_READER) { inclusive = true }
                                         }
                                     },
+                                    onOpenNextFolderComic = { nextComic ->
+                                        if (!nextComic.isCloudOnly) {
+                                            openingHiddenComic = nextComic.isHidden
+                                            navController.navigate(QuadriBoxRoutes.readerRoute(nextComic.id)) {
+                                                popUpTo(QuadriBoxRoutes.ROUTE_READER) { inclusive = true }
+                                            }
+                                        } else if (!isDeviceOnline(context)) {
+                                            Toast.makeText(
+                                                context,
+                                                "Sem internet no momento. Conecte-se para ler ou baixar o próximo volume.",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        } else {
+                                            val url = nextComic.remoteUrl?.takeIf { it.isNotBlank() }
+                                                ?: nextComic.driveFileId?.let { id ->
+                                                    if (nextComic.isDriveAuthRequired) {
+                                                        "https://www.googleapis.com/drive/v3/files/$id?alt=media&supportsAllDrives=true"
+                                                    } else {
+                                                        "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+                                                    }
+                                                }.orEmpty()
+                                            if (url.isNotBlank()) {
+                                                openingHiddenComic = nextComic.isHidden
+                                                readerViewModel.openOnlineStream(
+                                                    OnlineStreamRequest(
+                                                        title = nextComic.title,
+                                                        archiveUrl = url,
+                                                        format = nextComic.format,
+                                                        useDriveAuth = nextComic.isDriveAuthRequired,
+                                                        driveAccountEmail = nextComic.driveAccountEmail,
+                                                        seriesTitle = nextComic.seriesName.ifBlank { null },
+                                                        comicId = nextComic.id,
+                                                        isPrivateHidden = nextComic.isHidden
+                                                    ),
+                                                    autoStartBackgroundDownload = false
+                                                )
+                                                navController.navigate(QuadriBoxRoutes.ROUTE_ONLINE_READER) {
+                                                    popUpTo(QuadriBoxRoutes.ROUTE_READER) { inclusive = true }
+                                                }
+                                            } else {
+                                                navController.popBackStack()
+                                                openComicOrCloud(nextComic)
+                                            }
+                                        }
+                                    },
+                                    onDownloadNextFolderComic = { nextComic ->
+                                        BackgroundImportService.enqueue(
+                                            context,
+                                            BackgroundImportTask.DownloadOrUnpackCloudComic(
+                                                comicId = nextComic.id,
+                                                comicTitle = nextComic.title,
+                                                openWhenReady = false,
+                                                isPrivate = nextComic.isHidden
+                                            )
+                                        )
+                                        if (!nextComic.isHidden) {
+                                            Toast.makeText(
+                                                context,
+                                                "Baixando \"${nextComic.title}\" em 2º plano…",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    },
                                     onSearchNextInDiscover = { query ->
                                         pendingDiscoverQuery = query
                                         navController.popBackStack()
@@ -1050,6 +1113,68 @@ fun QuadriBoxApp(
                                     isOnlineStreamMode = true,
                                     viewModel = readerViewModel,
                                     onNavigateBack = { navController.popBackStack() },
+                                    onOpenAnotherComic = { nextComicId ->
+                                        navController.navigate(QuadriBoxRoutes.readerRoute(nextComicId)) {
+                                            popUpTo(QuadriBoxRoutes.ROUTE_ONLINE_READER) { inclusive = true }
+                                        }
+                                    },
+                                    onOpenNextFolderComic = { nextComic ->
+                                        if (!nextComic.isCloudOnly) {
+                                            openingHiddenComic = nextComic.isHidden
+                                            navController.navigate(QuadriBoxRoutes.readerRoute(nextComic.id)) {
+                                                popUpTo(QuadriBoxRoutes.ROUTE_ONLINE_READER) { inclusive = true }
+                                            }
+                                        } else if (!isDeviceOnline(context)) {
+                                            Toast.makeText(
+                                                context,
+                                                "Sem internet no momento. Conecte-se para ler ou baixar o próximo volume.",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        } else {
+                                            val url = nextComic.remoteUrl?.takeIf { it.isNotBlank() }
+                                                ?: nextComic.driveFileId?.let { id ->
+                                                    if (nextComic.isDriveAuthRequired) {
+                                                        "https://www.googleapis.com/drive/v3/files/$id?alt=media&supportsAllDrives=true"
+                                                    } else {
+                                                        "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+                                                    }
+                                                }.orEmpty()
+                                            if (url.isNotBlank()) {
+                                                openingHiddenComic = nextComic.isHidden
+                                                readerViewModel.openOnlineStream(
+                                                    OnlineStreamRequest(
+                                                        title = nextComic.title,
+                                                        archiveUrl = url,
+                                                        format = nextComic.format,
+                                                        useDriveAuth = nextComic.isDriveAuthRequired,
+                                                        driveAccountEmail = nextComic.driveAccountEmail,
+                                                        seriesTitle = nextComic.seriesName.ifBlank { null },
+                                                        comicId = nextComic.id,
+                                                        isPrivateHidden = nextComic.isHidden
+                                                    ),
+                                                    autoStartBackgroundDownload = false
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onDownloadNextFolderComic = { nextComic ->
+                                        BackgroundImportService.enqueue(
+                                            context,
+                                            BackgroundImportTask.DownloadOrUnpackCloudComic(
+                                                comicId = nextComic.id,
+                                                comicTitle = nextComic.title,
+                                                openWhenReady = false,
+                                                isPrivate = nextComic.isHidden
+                                            )
+                                        )
+                                        if (!nextComic.isHidden) {
+                                            Toast.makeText(
+                                                context,
+                                                "Baixando \"${nextComic.title}\" em 2º plano…",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    },
                                     onSearchNextInDiscover = { query ->
                                         pendingDiscoverQuery = query
                                         navController.popBackStack()

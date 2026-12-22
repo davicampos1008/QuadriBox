@@ -778,17 +778,18 @@ class ExampleUnitTest {
             lastReadAt = 9_000L
         )
 
-        val recentRoots = LibraryViewModel.buildFolderTree(
+        val sortedRoots = LibraryViewModel.buildFolderTree(
             comics = listOf(olderComic, newerComic),
             sort = LibrarySort.RECENT
         )
-        assertEquals(2, recentRoots.size)
-        assertEquals("Marvel", recentRoots[0].name)
-        assertEquals(9_000L, recentRoots[0].latestTimestamp)
-        assertEquals(listOf(202L), recentRoots[0].allComicIds)
-        assertEquals("DC", recentRoots[1].name)
-        assertEquals(1_000L, recentRoots[1].latestTimestamp)
-        assertEquals(listOf(101L), recentRoots[1].allComicIds)
+        assertEquals(2, sortedRoots.size)
+        // Folders are always organized alphabetically (DC before Marvel) while preserving latestTimestamp metadata
+        assertEquals("DC", sortedRoots[0].name)
+        assertEquals(1_000L, sortedRoots[0].latestTimestamp)
+        assertEquals(listOf(101L), sortedRoots[0].allComicIds)
+        assertEquals("Marvel", sortedRoots[1].name)
+        assertEquals(9_000L, sortedRoots[1].latestTimestamp)
+        assertEquals(listOf(202L), sortedRoots[1].allComicIds)
     }
 
     @Test
@@ -1366,5 +1367,64 @@ class ExampleUnitTest {
         assertTrue(guard.resolveMergedHiddenState(lockedLocally = false, explicitlyUnhiddenRecently = false, localIsHidden = false, cloudHidden = true))
         // Normal visible comic stays visible
         assertFalse(guard.resolveMergedHiddenState(lockedLocally = false, explicitlyUnhiddenRecently = false, localIsHidden = false, cloudHidden = false))
+    }
+
+    @Test
+    fun folderTree_alwaysSortsRootAndSubfoldersAlphabeticallyWithAccentsAndNumbers() {
+        val comics = listOf(
+            ComicEntity(id = 1L, title = "Zagor #01", seriesName = "Zagor", format = "CBZ", filePath = "", folderPath = "Zagor", addedAt = 9_000L),
+            ComicEntity(id = 2L, title = "Águia #01", seriesName = "Águia", format = "CBZ", filePath = "", folderPath = "Águia", addedAt = 1_000L),
+            ComicEntity(id = 3L, title = "Batman #01", seriesName = "Batman", format = "CBZ", filePath = "", folderPath = "Batman", addedAt = 2_000L),
+            ComicEntity(id = 4L, title = "Saga 10 #01", seriesName = "Saga 10", format = "CBZ", filePath = "", folderPath = "Marvel / Saga 10", addedAt = 8_000L),
+            ComicEntity(id = 5L, title = "Saga 2 #01", seriesName = "Saga 2", format = "CBZ", filePath = "", folderPath = "Marvel / Saga 2", addedAt = 3_000L),
+            ComicEntity(id = 6L, title = "Épico #01", seriesName = "Épico", format = "CBZ", filePath = "", folderPath = "Marvel / Épico", addedAt = 4_000L)
+        )
+
+        val roots = LibraryViewModel.buildFolderTree(comics, LibrarySort.RECENT)
+        assertEquals(listOf("Águia", "Batman", "Marvel", "Zagor"), roots.map { it.name })
+
+        val marvelSubs = roots.first { it.name == "Marvel" }.subfolders
+        assertEquals(listOf("Épico", "Saga 2", "Saga 10"), marvelSubs.map { it.name })
+    }
+
+    @Test
+    fun homeSearch_matchesAccentsPunctuationAndFallsBackToSimilarTitles() {
+        val catalog = listOf(
+            ComicEntity(id = 1L, title = "Invencível #01", seriesName = "Invencível", format = "CBZ", filePath = "", folderPath = "Image / Invencível"),
+            ComicEntity(id = 2L, title = "Homem-Aranha #12", seriesName = "Homem-Aranha", format = "CBZ", filePath = "", folderPath = "Marvel / Homem-Aranha"),
+            ComicEntity(id = 3L, title = "Batman: Ano Um", seriesName = "Batman", format = "CBZ", filePath = "", folderPath = "DC / Batman"),
+            ComicEntity(id = 4L, title = "Sandman #01", seriesName = "Sandman", format = "CBZ", filePath = "", folderPath = "Vertigo / Sandman")
+        )
+
+        // Accent-insensitive exact match
+        val (accentRes, accentSimilar) = LibraryViewModel.searchComicsWithFuzzyFallback(catalog, "invencivel")
+        assertFalse(accentSimilar)
+        assertEquals(listOf(1L), accentRes.map { it.id })
+
+        // Punctuation-insensitive exact match
+        val (punctRes, punctSimilar) = LibraryViewModel.searchComicsWithFuzzyFallback(catalog, "homem aranha")
+        assertFalse(punctSimilar)
+        assertEquals(listOf(2L), punctRes.map { it.id })
+
+        // Typo triggers similar-title fallback instead of empty screen
+        val (typoRes, typoSimilar) = LibraryViewModel.searchComicsWithFuzzyFallback(catalog, "batmam")
+        assertTrue(typoSimilar)
+        assertEquals(3L, typoRes.firstOrNull()?.id)
+    }
+
+    @Test
+    fun nextComicInSameFolder_returnsImmediateNextVolumeAndIsolatesHiddenVault() {
+        val v1 = ComicEntity(id = 1L, title = "Batman #01", seriesName = "Batman", volumeNumber = 1, format = "CBZ", filePath = "/tmp/b1.cbz", isDownloaded = true, folderPath = "DC / Batman")
+        val v2 = ComicEntity(id = 2L, title = "Batman #02", seriesName = "Batman", volumeNumber = 2, format = "CBZ", filePath = "", isDownloaded = false, folderPath = "dc / batman")
+        val v3 = ComicEntity(id = 3L, title = "Batman #03", seriesName = "Batman", volumeNumber = 3, format = "CBZ", filePath = "", isDownloaded = false, folderPath = "DC / Batman")
+        val hiddenV2 = ComicEntity(id = 99L, title = "Batman #02 Secret", seriesName = "Batman", volumeNumber = 2, format = "CBZ", filePath = "", isDownloaded = false, folderPath = "DC / Batman", isHidden = true)
+        val otherFolder = ComicEntity(id = 4L, title = "Superman #01", seriesName = "Superman", volumeNumber = 1, format = "CBZ", filePath = "", isDownloaded = false, folderPath = "DC / Superman")
+
+        val catalog = listOf(v3, otherFolder, hiddenV2, v1, v2)
+        assertEquals(2L, com.example.data.repository.ComicRepository.findNextComicInSameFolder(v1, catalog)?.id)
+        assertEquals(3L, com.example.data.repository.ComicRepository.findNextComicInSameFolder(v2, catalog)?.id)
+        assertNull(com.example.data.repository.ComicRepository.findNextComicInSameFolder(v3, catalog))
+        // Hidden comic never suggests public volumes and vice versa
+        assertNull(com.example.data.repository.ComicRepository.findNextComicInSameFolder(hiddenV2, catalog))
     }
 }

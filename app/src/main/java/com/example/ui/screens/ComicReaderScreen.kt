@@ -146,6 +146,8 @@ fun ComicReaderScreen(
     viewModel: ReaderViewModel,
     onNavigateBack: () -> Unit,
     onOpenAnotherComic: (Long) -> Unit = {},
+    onOpenNextFolderComic: (com.example.data.local.ComicEntity) -> Unit = {},
+    onDownloadNextFolderComic: (com.example.data.local.ComicEntity) -> Unit = {},
     onSearchNextInDiscover: (String) -> Unit = {},
     onOpenOnlineStreamStep: (OnlineStreamRequest, Boolean) -> Unit = { _, _ -> }
 ) {
@@ -163,7 +165,8 @@ fun ComicReaderScreen(
     var showUnlockOverlay by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showPagesGridSheet by remember { mutableStateOf(false) }
-    var dismissedEndCard by remember(comicId, isOnlineStreamMode) { mutableStateOf(false) }
+    val activeReadyIdentity = (state as? ReaderLoadState.Ready)?.let { "${it.comic?.id ?: -1L}|${it.title}" }
+    var dismissedEndCard by remember(comicId, isOnlineStreamMode, activeReadyIdentity) { mutableStateOf(false) }
 
     val immersiveActive = isFullscreenMode || isTouchLocked
 
@@ -676,6 +679,14 @@ fun ComicReaderScreen(
                     EndOfIssueOverlayCard(
                         ready = current,
                         onDismiss = { dismissedEndCard = true },
+                        onOpenNextFolderComic = { nextComic ->
+                            viewModel.flushCurrentProgress()
+                            onOpenNextFolderComic(nextComic)
+                        },
+                        onDownloadNextFolderComic = { nextComic ->
+                            viewModel.markNextFolderComicDownloadStarted()
+                            onDownloadNextFolderComic(nextComic)
+                        },
                         onOpenNextTrailStep = { nextStep ->
                             when {
                                 nextStep.linkedComicId != null -> onOpenAnotherComic(nextStep.linkedComicId)

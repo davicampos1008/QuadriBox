@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.PlayArrow
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -547,6 +549,8 @@ private fun PageThumbnailCell(
 fun EndOfIssueOverlayCard(
     ready: ReaderLoadState.Ready,
     onDismiss: () -> Unit,
+    onOpenNextFolderComic: (com.example.data.local.ComicEntity) -> Unit = {},
+    onDownloadNextFolderComic: (com.example.data.local.ComicEntity) -> Unit = {},
     onOpenNextTrailStep: (ReadingTrailStepEntity) -> Unit,
     onSearchNextVolume: (String) -> Unit,
     onDeleteCompletedComic: () -> Unit,
@@ -629,12 +633,112 @@ fun EndOfIssueOverlayCard(
                 }
             }
 
+            val nextFolderComic = ready.nextFolderComic
             val nextStep = ready.nextTrailStep
-            if (nextStep != null) {
+            if (nextFolderComic != null) {
+                Text(
+                    text = if (!nextFolderComic.isCloudOnly) {
+                        "Próximo da pasta (já baixado): ${nextFolderComic.title}"
+                    } else {
+                        "Próximo volume da pasta: ${nextFolderComic.title}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFD0D8EA),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (!nextFolderComic.isCloudOnly) {
+                    Button(
+                        onClick = { onOpenNextFolderComic(nextFolderComic) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("reader_open_next_folder_comic_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Abrir Próximo: ${nextFolderComic.title}",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    if (ready.isNextFolderComicDownloading) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Baixando próximo volume em 2º plano…",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    } else {
+                        Button(
+                            onClick = { onDownloadNextFolderComic(nextFolderComic) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("reader_download_next_folder_comic_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CloudDownload,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Baixar Próximo Volume",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { onOpenNextFolderComic(nextFolderComic) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("reader_stream_next_folder_comic_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Ler Próximo Online",
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            } else if (nextStep != null) {
                 Button(
                     onClick = { onOpenNextTrailStep(nextStep) },
                     modifier = Modifier
                         .fillMaxWidth()
+                        .height(48.dp)
                         .testTag("reader_next_trail_step_button")
                 ) {
                     Icon(
@@ -658,6 +762,7 @@ fun EndOfIssueOverlayCard(
                     onClick = { onSearchNextVolume(nextSearchQuery) },
                     modifier = Modifier
                         .fillMaxWidth()
+                        .height(48.dp)
                         .testTag("reader_search_next_volume_button")
                 ) {
                     Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(18.dp))

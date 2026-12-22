@@ -720,6 +720,7 @@ class ComicRepository(
      * batched Room write, with zero progress-banner churn and zero network requests for cloud items.
      */
     suspend fun extractMissingOfflineCoversQuietly(maxPerPass: Int = 12): Int = withContext(Dispatchers.IO) {
+        if (_activeTransfers.value.isNotEmpty()) return@withContext 0
         if (!isEnrichingCovers.compareAndSet(false, true)) return@withContext 0
         try {
             val candidates = comicDao.getAllComicsSafelyPaged().filter { comic ->
@@ -790,6 +791,8 @@ class ComicRepository(
         discoveryRepository: DiscoveryRepository,
         maxSeriesPerPass: Int = 12
     ): Int = withContext(Dispatchers.IO) {
+        // Yield 100% of bandwidth & disk I/O to active downloads (especially critical in Economy Mode)
+        if (_activeTransfers.value.isNotEmpty()) return@withContext 0
         if (!isEnrichingCovers.compareAndSet(false, true)) return@withContext 0
         try {
             val allComics = comicDao.getAllComicsSafelyPaged().filter { !it.isHidden }
@@ -1885,6 +1888,7 @@ class ComicRepository(
             ?: DriveLinkAndHtmlParser.extractAnyDriveFileId(rawUrl)
         val resourceKey = DriveLinkAndHtmlParser.extractResourceKey(rawUrl)
 
+        val lowBandwidth = isLowBandwidthDownloadMode()
         val partFile = File(destFile.parentFile, "${destFile.name}.part")
         var resolvedServerFileName: String? = null
 
@@ -1894,7 +1898,7 @@ class ComicRepository(
             extraResourceKeyHeader: String?,
             depth: Int = 0
         ): Pair<Boolean, Int> {
-            val maxRetries = 2
+            val maxRetries = if (lowBandwidth) 3 else 2
             var lastCode = 500
             for (retry in 0 until maxRetries) {
                 val existingBytes = if (partFile.exists()) partFile.length().coerceAtLeast(0L) else 0L
@@ -1902,6 +1906,7 @@ class ComicRepository(
                     .url(attemptUrl)
                     .header("User-Agent", DriveCatalogScanner.DESKTOP_CHROME_UA)
                     .header("Accept", "*/*")
+                    .header("Connection", "keep-alive")
                 extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
                 if (!authHeader.isNullOrBlank()) {
                     reqBuilder.header("Authorization", authHeader)
@@ -1924,7 +1929,7 @@ class ComicRepository(
                         if (!response.isSuccessful) {
                             lastCode = response.code
                             if (response.code in 500..599 && retry < maxRetries - 1) {
-                                delay(350L * (retry + 1))
+                                delay(if (lowBandwidth) 200L * (retry + 1) else 300L * (retry + 1))
                                 return@use
                             }
                             // Fast-fail on deterministic 401/403/404 instead of wasting retry loops
@@ -3112,11 +3117,13 @@ class ComicRepository(
         val tempFile = File(archiveEngine.comicsDir, "cbz_${UUID.randomUUID()}.tmp")
         try {
             var writtenPages = 0
-            val concurrency = if (lowBandwidth) 2 else 4
-            val batchSize = concurrency * 3
+            // Economy Mode uses 3 warm keep-alive sockets (zero image quality reduction, skips redundant deflate)
+            val concurrency = if (lowBandwidth) 3 else 5
+            val batchSize = concurrency * 4
             val completedPages = AtomicInteger(0)
             ZipOutputStream(BufferedOutputStream(FileOutputStream(tempFile), 64 * 1024)).use { zos ->
-                // Download in bounded parallel windows so RAM stays low while cutting download time ~3-4x
+                // Comic images (JPG/PNG/WEBP) are already compressed — STORED/level-0 avoids CPU waste & speeds up CBZ creation ~5x
+                zos.setLevel(java.util.zip.Deflater.NO_COMPRESSION)
                 for (batchStart in safeUrls.indices step batchSize) {
                     val batchEnd = (batchStart + batchSize).coerceAtMost(safeUrls.size)
                     val semaphore = Semaphore(concurrency)
@@ -3131,6 +3138,7 @@ class ComicRepository(
                                         val req = Request.Builder()
                                             .url(pageUrl)
                                             .header("User-Agent", DriveCatalogScanner.DESKTOP_CHROME_UA)
+                                            .header("Connection", "keep-alive")
                                             .build()
                                         val fetched = runCatching {
                                             NetworkModule.downloadOkHttpClient.newCall(req).execute().use { resp ->
@@ -3142,7 +3150,7 @@ class ComicRepository(
                                             break
                                         }
                                         if (attempt < maxAttempts - 1) {
-                                            delay(300L * (attempt + 1))
+                                            delay(180L * (attempt + 1))
                                         }
                                     }
                                     val doneNow = completedPages.incrementAndGet()
@@ -3151,7 +3159,7 @@ class ComicRepository(
                                         fullTitle,
                                         doneNow.toFloat() / safeUrls.size.toFloat(),
                                         if (lowBandwidth) {
-                                            "Modo economia (qualidade original) • pág. $doneNow de ${safeUrls.size}…"
+                                            "Modo economia rápido (qualidade original) • pág. $doneNow de ${safeUrls.size}…"
                                         } else {
                                             "Baixando página $doneNow de ${safeUrls.size}…"
                                         }
@@ -3893,9 +3901,58 @@ class ComicRepository(
         }
     }
 
+    suspend fun isLowBandwidthDownloadMode(): Boolean = runCatching {
+        readerPreferences.settingsFlow.first().lowBandwidthDownloadMode
+    }.getOrDefault(false)
+
+    suspend fun findNextComicInSameFolder(currentComic: ComicEntity): ComicEntity? {
+        val catalog = runCatching { allComicsFlow.first() }.getOrNull() ?: return null
+        return findNextComicInSameFolder(currentComic, catalog)
+    }
+
     companion object {
         const val SITE_DOWNLOADS_ROOT_FOLDER = "Downloads dos Sites"
         private val SAFE_DRIVE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{10,80}$")
+
+        /**
+         * Finds the immediate next volume/issue inside the exact same folder as [currentComic]
+         * (strictly preserving hidden vs. public isolation so hidden volumes never leak).
+         */
+        fun findNextComicInSameFolder(
+            currentComic: ComicEntity,
+            catalog: List<ComicEntity>
+        ): ComicEntity? {
+            if (catalog.isEmpty()) return null
+            val currentSegments = ComicMetadataParser.extractFolderPathSegments(
+                folderPath = currentComic.folderPath,
+                fallbackSeries = currentComic.seriesName.ifBlank {
+                    ComicMetadataParser.extractCleanFolderName(currentComic.title)
+                }
+            )
+            val currentKey = currentSegments.joinToString("/").lowercase()
+            if (currentKey.isBlank()) return null
+
+            val siblings = catalog.filter { candidate ->
+                candidate.isHidden == currentComic.isHidden &&
+                    ComicMetadataParser.extractFolderPathSegments(
+                        folderPath = candidate.folderPath,
+                        fallbackSeries = candidate.seriesName.ifBlank {
+                            ComicMetadataParser.extractCleanFolderName(candidate.title)
+                        }
+                    ).joinToString("/").equals(currentKey, ignoreCase = true)
+            }
+            if (siblings.size <= 1) return null
+
+            val ordered = siblings.sortedWith { a, b ->
+                val numA = ComicMetadataParser.extractSortableIssueNumber(a.title, a.volumeNumber)
+                val numB = ComicMetadataParser.extractSortableIssueNumber(b.title, b.volumeNumber)
+                val cmp = numA.compareTo(numB)
+                if (cmp != 0) cmp else ComicMetadataParser.naturalCompare(a.title, b.title)
+            }
+            val currentIdx = ordered.indexOfFirst { it.id == currentComic.id }
+            if (currentIdx < 0 || currentIdx + 1 >= ordered.size) return null
+            return ordered[currentIdx + 1]
+        }
     }
 
     private fun extractFilenameFromHeader(header: String?): String? {

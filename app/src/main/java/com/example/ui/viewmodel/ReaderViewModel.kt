@@ -65,6 +65,8 @@ sealed interface ReaderLoadState {
         val backgroundSavedMessage: String? = null,
         val canSaveOffline: Boolean = false,
         val comic: ComicEntity? = null,
+        val nextFolderComic: ComicEntity? = null,
+        val isNextFolderComicDownloading: Boolean = false,
         val nextTrailStep: ReadingTrailStepEntity? = null
     ) : ReaderLoadState
     data class Error(val message: String) : ReaderLoadState
@@ -94,6 +96,33 @@ class ReaderViewModel(
     private var activeStreamRequest: OnlineStreamRequest? = null
     private var activeResolvedPageUrls: List<String>? = null
     private var prefetchJob: Job? = null
+    private var nextFolderObserverJob: Job? = null
+
+    private fun observeNextFolderComicUpdates(nextComicId: Long?) {
+        nextFolderObserverJob?.cancel()
+        if (nextComicId == null || nextComicId <= 0L) return
+        nextFolderObserverJob = viewModelScope.launch {
+            comicRepository.allComicsFlow.collect { list ->
+                val freshNext = list.firstOrNull { it.id == nextComicId } ?: return@collect
+                _state.update { current ->
+                    val ready = current as? ReaderLoadState.Ready ?: return@update current
+                    if (ready.nextFolderComic?.id != nextComicId) return@update current
+                    val downloadedNow = !freshNext.isCloudOnly
+                    ready.copy(
+                        nextFolderComic = freshNext,
+                        isNextFolderComicDownloading = if (downloadedNow) false else ready.isNextFolderComicDownloading
+                    )
+                }
+            }
+        }
+    }
+
+    fun markNextFolderComicDownloadStarted() {
+        _state.update { current ->
+            val ready = current as? ReaderLoadState.Ready ?: return@update current
+            ready.copy(isNextFolderComicDownloading = true)
+        }
+    }
 
     fun openComic(comicId: Long) {
         viewModelScope.launch {
@@ -116,6 +145,7 @@ class ReaderViewModel(
                 val clampedPage = comic.currentPage.coerceIn(0, (indexed.pageEntries.size - 1).coerceAtLeast(0))
                 val mode = ReadingMode.fromString(comic.readingMode)
                 val nextStep = trailRepository.findNextStepForComic(comic.id)
+                val nextInFolder = comicRepository.findNextComicInSameFolder(comic)
 
                 // Pre-decode the opening page into memory BEFORE emitting Ready so it appears on Frame 0 with zero loading spinner
                 if (indexed.pageEntries.isNotEmpty()) {
@@ -139,8 +169,10 @@ class ReaderViewModel(
                     isOnlineStream = false,
                     isPrivateHiddenComic = comic.isHidden,
                     comic = comic.copy(totalPages = indexed.pageEntries.size),
+                    nextFolderComic = nextInFolder,
                     nextTrailStep = nextStep
                 )
+                observeNextFolderComicUpdates(nextInFolder?.id)
                 prefetchAround(clampedPage)
                 comicRepository.updateReadingProgress(comic.id, clampedPage, indexed.pageEntries.size)
                 if (!comic.isHidden) {
@@ -239,6 +271,8 @@ class ReaderViewModel(
                 val startPage = maxOf(savedOnlinePage, linkedComic?.currentPage ?: 0)
                     .coerceIn(0, (totalPages - 1).coerceAtLeast(0))
 
+                val nextInFolder = linkedComic?.let { comicRepository.findNextComicInSameFolder(it) }
+
                 _state.value = ReaderLoadState.Ready(
                     title = linkedComic?.title ?: request.title,
                     formatLabel = "${request.format} • ONLINE",
@@ -253,8 +287,10 @@ class ReaderViewModel(
                         request.archiveUrl.isNotBlank() ||
                         linkedComic != null,
                     comic = linkedComic?.copy(totalPages = totalPages),
+                    nextFolderComic = nextInFolder,
                     nextTrailStep = linkedComic?.let { trailRepository.findNextStepForComic(it.id) }
                 )
+                observeNextFolderComicUpdates(nextInFolder?.id)
 
                 if (linkedComic != null) {
                     comicRepository.updateReadingProgress(linkedComic.id, startPage, totalPages)
@@ -409,6 +445,7 @@ class ReaderViewModel(
      */
     fun clearActiveComicForPrivacy() {
         prefetchJob?.cancel()
+        nextFolderObserverJob?.cancel()
         flushCurrentProgress()
         activeComicFile = null
         activeArchive = null
@@ -539,6 +576,7 @@ class ReaderViewModel(
     override fun onCleared() {
         super.onCleared()
         prefetchJob?.cancel()
+        nextFolderObserverJob?.cancel()
         onlineStreamer.clearCache()
         comicRepository.archiveEngine.closeActiveSession()
         comicRepository.archiveEngine.clearOnlineStreamCache()

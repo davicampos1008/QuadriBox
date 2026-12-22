@@ -44,8 +44,9 @@ object NetworkModule {
     }
 
     /**
-     * Dedicated OkHttpClient with an isolated Dispatcher for comic file downloads so browsing
-     * covers/thumbnails or Drive API cataloging can NEVER starve or stall active downloads.
+     * Dedicated OkHttpClient with an isolated Dispatcher & warm ConnectionPool for comic downloads
+     * so browsing covers/thumbnails or Drive API cataloging can NEVER starve active downloads and
+     * weak/economy-mode networks reuse live TLS sockets instead of re-handshaking every page/chunk.
      */
     val downloadOkHttpClient: OkHttpClient by lazy {
         val dispatcher = okhttp3.Dispatcher().apply {
@@ -54,7 +55,8 @@ object NetworkModule {
         }
         OkHttpClient.Builder()
             .dispatcher(dispatcher)
-            .connectTimeout(20, TimeUnit.SECONDS)
+            .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .connectTimeout(18, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)
             .writeTimeout(45, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
